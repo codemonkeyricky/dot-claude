@@ -327,6 +327,51 @@ def _find(args):
     return True, ""
 
 
+AWK_TEXT_BAD = ("system", "getline", ">", "|", "@")  # command run, file read, output redirect or pipe, gawk directive
+GH_READ = {"pr": {"view", "list", "checks", "diff", "status"}, "run": {"view", "list"},
+           "issue": {"view", "list"}, "repo": {"view"}}
+GH_API_BAD_LONG = ("--method", "--field", "--raw-field", "--input")  # each makes gh api write or read stdin
+
+
+def _awk(args):
+    """awk for reading only. Options: -F and -v (attached or separate value) only, so -i, -f, -e, -E and
+    -l are refused. The program may not contain system, getline, > (also >>), | or @ (gawk directives).
+    The remaining operands are input files or var=value assignments."""
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "-":
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if a[:2] in ("-F", "-v"):
+            i += 1 if len(a) > 2 else 2
+            continue
+        return False, "awk option %s not allowed (only -F and -v)" % a
+    if i >= len(args):
+        return False, "awk needs a program"
+    prog = args[i]
+    if any(bad in prog for bad in AWK_TEXT_BAD):
+        return False, "awk program uses system, getline, a redirect, a pipe or @"
+    return True, ""
+
+
+def _gh(args):
+    """Read-only gh: pr view|list|checks|diff|status, run view|list, issue view|list, repo view, and
+    gh api only for GET (no -X/--method, -f/-F/--field/--raw-field, --input). The subcommand must be the first word."""
+    if len(args) >= 2 and args[1] in GH_READ.get(args[0], ()):
+        return True, ""
+    if args[:1] == ["api"]:
+        for a in args[1:]:
+            if a.startswith("--"):
+                name = a.split("=", 1)[0]
+                if any(full.startswith(name) for full in GH_API_BAD_LONG):
+                    return False, "gh api %s makes a write or reads a body (GET only)" % a
+            elif a.startswith("-") and a != "-" and any(ch in "XfF" for ch in a[1:]):
+                return False, "gh api %s is not GET only" % a
+        return True, ""
+    return False, "gh %s is not on the read-only list" % " ".join(args[:2])
+
+
 SED_FLAGS = {"-n", "-E", "-r", "--quiet", "--silent", "--regexp-extended"}
 
 
@@ -436,6 +481,10 @@ def _segment(tokens):
         return _find(args)
     if cmd == "sed":
         return _sed(args)
+    if cmd == "awk":
+        return _awk(args)
+    if cmd == "gh":
+        return _gh(args)
     if cmd in SIMPLE_CMDS:
         return _simple(cmd, args)
     return False, "command %s is not in the read-only allowlist" % cmd
