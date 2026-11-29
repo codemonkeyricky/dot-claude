@@ -153,11 +153,65 @@ REJECTED = [
     "git fetch ext::sh", "git branch newname", "git branch -m a b", "git stash drop", "git remote add a b",
     "git reflog expire --all", "git config user.x y", "git -c core.pager=sh log", "curl https://a https://b",
     "curl -s file:///etc/passwd", "curl --config c https://a", "find . -exec rm {} +", "find . -fprint x",
-    "sed -n 1w/tmp/x p", "sed -n '1e id' f", "sed 1p f", "awk '{print}' f", "bash status.sh", "bash -c ls",
+    "sed -n 1w/tmp/x p", "sed -n '1e id' f", "sed 1p f", "bash status.sh", "bash -c ls",
     "bash /home/test/proj/scripts/status.sh --evil", "sort -o x y", "rg --pre sh x", "node a.js",
     "python3 a.py", "npm test", "date -s x", "uniq a b", "tail -F x", "", "ls |", "cat 'unterminated",
     "bash /home/test/proj/scripts/../../evil/scripts/status.sh",
 ]
+
+# Read-only shapes added with awk, gh and cd (main session and reviewers share is_readonly_command).
+NEW_ALLOWED = [
+    "awk '{print}' f", "awk -F: '{print $1}' /etc/passwd", "awk -F : 'NR<=3' f", "awk -vn=3 'NR<=n' f",
+    "awk -- 'BEGIN{x=1} END{print x}' f", "awk 'BEGIN{print ENVIRON[\"HOME\"]}'", "cat f | awk '{print NF}'",
+    "gh pr view 12", "gh pr view 12 --json number,title", "gh pr list --state open --limit 5",
+    "gh pr checks 12", "gh pr diff 12 --patch", "gh pr status", "gh run view 123 --log", "gh run list -L 5",
+    "gh issue view 5", "gh issue list", "gh repo view", "gh api repos/o/r/pulls", "gh api -H 'Accept: application/json' repos/o/r",
+    "gh api --paginate repos/o/r/issues?per_page=5", "gh api repos/o/r --jq '.name'",
+    "ss -ltn", "cat f | tr a-z A-Z", "cat f | cut -d: -f1", "cat f | column -t",
+    "basename /a/b.txt", "dirname /a/b.txt", "realpath x", "stat f", "file f", "du -sh .", "df -h",
+    "git merge-base main HEAD", "git ls-remote origin", "git rev-parse HEAD", "git cat-file -p HEAD",
+    "git branch --contains HEAD", "git branch -a", "git branch -vv", "git worktree list",
+]
+NEW_REJECTED = [
+    "awk '{system(\"rm x\")}'", "awk 'BEGIN{system(\"id\")}'", "awk -i inplace '{print}' f", "awk -iinplace '{print}' f",
+    "awk --include=inplace f", "awk -f prog.awk f", "awk -E prog.awk f", "awk -l foo '{print}' f",
+    "awk 'BEGIN{print > \"x\"}'", "awk '{print >> \"x\"}' f", "awk '{print | \"sh\"}' f", "awk 'BEGIN{getline x < \"f\"}'",
+    "awk '{print \"x\" | \"cat\"}' f", "awk '@load \"ext\"'", "awk '{print}' f > out", "awk",
+    "awk -- ", "gh api -X POST repos/o/r", "gh api -XPOST repos/o/r", "gh api -f a=b repos/o/r",
+    "gh api -F a=b repos/o/r", "gh api --method POST repos/o/r", "gh api --method=DELETE x", "gh api --input - x",
+    "gh api --raw-field a=b x", "gh api --field a=b x", "gh api graphql -f query='mutation{x}'", "gh pr merge 1",
+    "gh pr ready 1", "gh pr create --draft", "gh pr comment 1 -b hi", "gh pr close 1", "gh issue create -t x",
+    "gh repo delete o/r", "gh run download 1", "gh -R o/r pr view 1", "gh auth token", "gh",
+    "git branch -D x", "git branch -d x", "git branch newname", "git branch -a -D x",
+    "rm -rf /", "sed -i s/a/b/ f", "echo hi", "python3 -c 'print(1)'",
+]
+
+
+class ReadOnlyShapes(unittest.TestCase):
+    def test_new_allowed(self):
+        for c in NEW_ALLOWED:
+            ok, why = mr.is_readonly_command(c)
+            self.assertTrue(ok, "%r: %s" % (c, why))
+
+    def test_new_rejected(self):
+        for c in NEW_REJECTED:
+            ok, why = mr.is_readonly_command(c)
+            self.assertFalse(ok, c)
+            self.assertTrue(why)
+
+    def test_end_to_end_new_shapes(self):
+        d = tempfile.mkdtemp()
+        try:
+            pl = lambda c: {"tool_name": "Bash", "tool_input": {"command": c}, "cwd": d}
+            self.assertEqual(run(pl("gh pr view 12")), "allow")
+            self.assertEqual(run(pl("awk '{print}' f")), "allow")
+            self.assertEqual(run(pl("gh pr merge 1")), "deny")
+            self.assertEqual(run(pl("gh api -f a=b repos/o/r")), "deny")
+            self.assertEqual(run(pl("awk '{system(\"rm x\")}'")), "deny")
+            self.assertEqual(run(pl("git branch -D x")), "deny")
+            self.assertIn("Read-only commands", reason(pl("gh pr ready 1")))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class Allowlist(unittest.TestCase):
