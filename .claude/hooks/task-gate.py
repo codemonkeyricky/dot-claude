@@ -144,7 +144,7 @@ is a kill switch for the task/DAG gates (ownership, round cap, escalation proof)
 pass the type gate and the reviewer rule, and only Haiku executors run (Sonnet and Opus are denied), and diagnosers are denied.
 Agent|Task calls whose subagent_type is in EXEMPT_TYPES
 (read-only helper agents: web-fetch, claude-code-guide, Explore) are allowed
-without a task, only with a model omitted or haiku-family (any other model is denied). They all apply to the gates only; recording always runs. Agent|Task from a subagent (agent_id present) is always denied; other subagent payloads are never gated. Fails open on any exception or unparseable input.
+without a task, only with an explicit haiku-family model (omitted or any other model is denied). They all apply to the gates only; recording always runs. Agent|Task from a subagent (agent_id present) is always denied; other subagent payloads are never gated. Fails open on any exception or unparseable input.
 Denials are logged to ~/.claude/hooks/task-gate.log (Agent denials tagged model-gate=type or
 model-gate=escalation when the model gate refused them). Plan is no longer exempt: it runs on the
 parent's model, so it is gated like any other non-executor type.
@@ -402,8 +402,8 @@ def allowed_type(subagent, allow_types):
 
 
 def exempt_decision(subagent, raw, ts, sid):
-    """None to allow an EXEMPT_TYPES dispatch: its model must be omitted or haiku-family. Else (reason, log_line)."""
-    if raw in (None, "") or is_haiku(raw):
+    """None to allow an EXEMPT_TYPES dispatch: its model must be an explicit haiku-family model (omitted inherits the parent, e.g. Opus). Else (reason, log_line)."""
+    if is_haiku(raw):
         return None
     return (EXEMPT_DENY % subagent[:100],
             "%s DENY Agent session=%s subagent=%s model-gate=exempt model=%s" % (
@@ -423,7 +423,8 @@ def allow_types_decision(subagent, raw, ts, sid):
 TYPE_DENY = ('Subagent type "%s" is not allowed from the main session. Dispatch a Haiku executor instead: '
              'one whose agent file in ~/.claude/agents has model: haiku (qorvax-tel, zyrene-vosk, thal-ummir, '
              '...), with a task it owns. general-purpose, fork, claude and other types are not dispatchable.')
-EXEMPT_DENY = "Exempt type %s must run on Haiku (model omitted or haiku)"
+EXEMPT_DENY = ('Exempt type %s must run on Haiku: pass an explicit model: "haiku" (omitted is not enough: '
+               'it inherits the parent model, e.g. Opus).')
 ALLOW_TYPES_DENY = ('Subagent type "%s" is listed in model_gate.allow_types, so it runs only with an explicit '
                     'model: haiku (omitted is not enough: it can inherit the parent model, e.g. Opus).')
 ESCALATE_HINT = ('Next step after a Haiku round fails: split the task into smaller Haiku tasks; for verify-only '

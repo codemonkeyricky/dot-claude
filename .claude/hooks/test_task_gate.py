@@ -355,9 +355,15 @@ class T(unittest.TestCase):
     # 25
     def test_25_exempt_subagent_types_allowed_without_task(self):
         for sub in ["web-fetch", "Explore"]:
-            r = self.pre(sub)
+            r = self.pre(sub, ti_extra={"model": "haiku"})
             self.assertEqual(decision(r), "allow", sub)
             self.assertEqual(r.stdout, "", sub)
+
+    def test_25b_exempt_type_omitted_model_denied(self):
+        for sub in ["web-fetch", "Explore"]:
+            r = self.pre(sub)
+            self.assertEqual(decision(r), "deny", sub)
+            self.assertIn('model: "haiku"', json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"], sub)
 
     # 26
     def test_26_require_task_kill_switch_allows_agent(self):
@@ -655,7 +661,7 @@ class SendMessageTracking(T):
 
     def test_46_exempt_type_unaffected_by_autoclaim(self):
         self.create(3)
-        r = self.pre("Explore", ti_extra={"description": "task #3"})
+        r = self.pre("Explore", ti_extra={"description": "task #3", "model": "haiku"})
         self.assertEqual(r.stdout, "")
         self.assertEqual(self.sA_state()["3"]["status"], "pending")
 
@@ -841,7 +847,8 @@ class ModelGate(unittest.TestCase):
 
     def test_mg08_explore_and_helper_types_still_exempt(self):
         for sub in ["Explore", "web-fetch", "claude-code-guide"]:
-            self.assertEqual(decision(self.pre(sub)), "allow", sub)
+            self.assertEqual(decision(self.pre(sub, ti_extra={"model": "haiku"})), "allow", sub)
+            self.assertEqual(decision(self.pre(sub)), "deny", sub)  # omitted model inherits Opus
 
     def test_mg09_custom_agent_needs_allow_types(self):
         self.create(1)
@@ -1094,12 +1101,14 @@ class ModelGate(unittest.TestCase):
         self.assertIn("(cap 3)", self.reason(r))
 
 
-    def test_mg32_exempt_types_haiku_or_omitted_only(self):
-        self.assertEqual(decision(self.pre("Explore")), "allow")
+    def test_mg32_exempt_types_explicit_haiku_only(self):
+        self.assertEqual(decision(self.pre("Explore")), "deny")
+        r = self.pre("Explore")
+        self.assertIn('Exempt type Explore must run on Haiku: pass an explicit model: "haiku"', self.reason(r))
         self.assertEqual(decision(self.pre("Explore", ti_extra={"model": "haiku"})), "allow")
         r = self.pre("Explore", ti_extra={"model": "opus"})
         self.assertEqual(decision(r), "deny")
-        self.assertIn("Exempt type Explore must run on Haiku (model omitted or haiku)", self.reason(r))
+        self.assertIn('model: "haiku"', self.reason(r))
         self.assertEqual(decision(self.pre("web-fetch", ti_extra={"model": "sonnet"})), "deny")
         self.assertEqual(decision(self.pre("claude-code-guide", ti_extra={"model": "opus[1m]"})), "deny")
         self.assertIn("model-gate=exempt", self.log_text())
