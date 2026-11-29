@@ -667,16 +667,15 @@ function cardHtml(x: LiveSession, now: number): string {
     `<div class="card" data-id="${esc(x.id)}" data-last="${x.lastActivity}">` +
     `<span class="dot" aria-hidden="true"></span>` +
     `<div class="card-main">` +
-    `<a class="card-link" href="/?session=${encodeURIComponent(x.id)}&amp;live=1"><span class="ctitle">${esc(shorten(x.title, 120))}</span></a>` +
-    `<div class="muted small card-meta">${esc(x.projectDir)} · <span class="ago"></span></div>` +
+    `<a class="card-link" href="/?session=${encodeURIComponent(x.id)}&amp;live=1"><span class="ctitle" title="${esc(x.title)}">${esc(x.title)}</span></a>` +
+    `<div class="muted small card-meta">${esc(x.projectDir)} · <span class="ago"></span> · ${esc(counts)}</div>` +
     toggle +
     `</div>` +
     branchesBlock(x, now) +
     `<div class="card-ctx">` +
     `<div class="ctxrow"><span title="${esc(modelFull)}">${esc(modelShort)}</span>` +
-    `<span class="mono${level}">${hasMain ? `${kTok(x.mainCtx)}/200k` : "—"}</span></div>` +
+    `<span class="mono${level}"${hasMain ? ` title="${kTok(x.mainCtx)} of 200k context used"` : ""}>${hasMain ? `${Math.round(pct)}%` : "—"}</span></div>` +
     `<div class="gauge"><i style="${gaugeStyle}"></i></div>` +
-    `<div class="muted small">${counts}</div>` +
     `</div>` +
     `<div class="card-figs">${figures}<div class="card-bars">${bars}</div></div>` +
     subsBlock +
