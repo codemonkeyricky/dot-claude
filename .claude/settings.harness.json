@@ -3,7 +3,7 @@
     "CLAUDE_CODE_SUBAGENT_MODEL": "claude-haiku-5-5"
   },
   "model": "opus",
-  "autoCompactWindow": 200000,
+  "autoCompactWindow": 120000,
   "statusLine": {
     "type": "command",
     "command": "python3 -I ~/.claude/statusline.py",
@@ -125,6 +125,11 @@
           {
             "type": "command",
             "command": "python3 -I ~/.claude/hooks/dispatch-stop.py",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/handoff-nudge.py",
             "timeout": 10
           }
         ]

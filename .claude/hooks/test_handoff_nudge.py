@@ -163,6 +163,65 @@ class HandoffNudgeTests(unittest.TestCase):
         hso = self.parse_output(self.fire(extra_env=env))
         self.assertIn("Dispatch big reads", hso["additionalContext"])
 
+    # Stop mode -------------------------------------------------------------
+
+    def stop(self, sid="sess-1", extra=None, extra_env=None):
+        payload = {"session_id": sid, "hook_event_name": "Stop"}
+        if extra:
+            payload.update(extra)
+        return self.run_raw(json.dumps(payload).encode("utf-8"), extra_env)
+
+    def stop_blocked(self, proc):
+        if not proc.stdout.strip():
+            return None
+        out = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(out["decision"], "block")
+        return out["reason"]
+
+    def test_p_stop_count_three_does_not_block(self):
+        self.write_state(3, None)
+        self.assertEqual(self.stop().stdout, b"")
+
+    def test_q_stop_count_four_blocks_once(self):
+        self.write_state(4, None)
+        reason = self.stop_blocked(self.stop())
+        self.assertIsNotNone(reason)
+        self.assertIn("compacted 4 times", reason)
+        self.assertIn("Write a handoff", reason)
+        self.assertEqual(self.stop().stdout, b"")
+
+    def test_r_stop_blocks_again_after_next_compaction(self):
+        self.write_state(4, None)
+        self.assertIsNotNone(self.stop_blocked(self.stop()))
+        self.assertEqual(self.stop().stdout, b"")
+        self.write_state(5, None)
+        reason = self.stop_blocked(self.stop())
+        self.assertIsNotNone(reason)
+        self.assertIn("compacted 5 times", reason)
+
+    def test_s_stop_subagent_payload_does_not_block(self):
+        self.write_state(4, None)
+        self.assertEqual(self.stop(extra={"agent_id": "a1"}).stdout, b"")
+        self.assertEqual(self.stop(extra={"agent_type": "Explore"}).stdout, b"")
+
+    def test_t_stop_hook_active_does_not_block(self):
+        self.write_state(4, None)
+        self.assertEqual(self.stop(extra={"stop_hook_active": True}).stdout, b"")
+
+    def test_u_stop_kill_switch_does_not_block(self):
+        self.write_state(4, None)
+        proc = self.stop(extra_env={"CLAUDE_HANDOFF_NUDGE": "0"})
+        self.assertEqual(proc.stdout, b"")
+
+    def test_v_stop_without_state_file_is_silent(self):
+        self.assertEqual(self.stop().stdout, b"")
+        self.assertFalse(os.path.exists(self.state_file()))
+
+    def test_w_stop_block_after_env(self):
+        self.write_state(2, None)
+        self.assertEqual(self.stop(extra_env={"HANDOFF_BLOCK_AFTER": "3"}).stdout, b"")
+        self.assertIsNotNone(self.stop_blocked(self.stop(extra_env={"HANDOFF_BLOCK_AFTER": "2"})))
+
 
 if __name__ == "__main__":
     unittest.main()
