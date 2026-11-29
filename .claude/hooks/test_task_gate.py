@@ -1851,5 +1851,144 @@ class AdHoc(unittest.TestCase):
         self.assertGreater(e["dispatch_pending_at"], time.time() - 100)
 
 
+def hook_module():
+    """task-gate.py loaded as a module (for the pure parse_report); the hook runs as a subprocess elsewhere."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("task_gate_under_test", HOOK)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def report_block(checks, scope="done", fo="none", blocker="none"):
+    lines = ["REPORT"] + ["CHECK %s: %s" % (n, v) for n, v in checks] + [
+        "FILES: none", "COMMIT: none", "SCOPE: " + scope, "FAILING-OUTPUT: " + fo, "BLOCKER: " + blocker,
+        "END-REPORT"]
+    return "\n".join(lines)
+
+
+class ReportGate(unittest.TestCase):
+    """Executor REPORT: parse_report, SubagentStop's last_report, the once-only ladder hint on the main session's
+    next PostToolUse, and the completion warning. Borrows T's harness helpers without inheriting T's tests."""
+    setUp = T.setUp
+    tearDown = T.tearDown
+    _run = T._run
+    post = T.post
+    create = T.create
+    update = T.update
+
+    def pre(self, subagent="qorvax-tel", ti_extra=None):
+        extra = {"run_in_background": True}
+        extra.update(ti_extra or {})
+        return T.pre(self, subagent, ti_extra=extra)
+
+    def dispatch(self, tid=1, sub="qorvax-tel"):
+        self.create(tid)
+        self.update(tid, status="in_progress", owner=sub)
+        self.assertEqual(self.pre(sub, ti_extra={"description": "task #%d" % tid}).stdout, "")
+
+    def stop(self, text, agent_type="qorvax-tel", sid="sA"):
+        """SubagentStop carrying the executor's final message."""
+        return self._run(json.dumps({"session_id": sid, "hook_event_name": "SubagentStop",
+                                     "agent_type": agent_type, "agent_id": "a1",
+                                     "last_assistant_message": text}))
+
+    def sA_state(self, sid="sA"):
+        with open(os.path.join(self.state, sid + ".json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def ctx(self, r):
+        return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"] if r.stdout.strip() else ""
+
+    def test_parse_all_pass(self):
+        r = hook_module().parse_report(report_block([("unit", "PASS"), ("lint", "PASS (0 errors)")]))
+        self.assertEqual(r["checks"], [("unit", "PASS"), ("lint", "PASS")])
+        self.assertEqual((r["scope"], r["failing_output"], r["blocker"]), ("done", None, None))
+
+    def test_parse_one_fail(self):
+        r = hook_module().parse_report(report_block([("unit", "PASS"), ("lint", "failed")],
+                                                    scope="partial", fo="E501 too long"))
+        self.assertEqual(r["checks"], [("unit", "PASS"), ("lint", "FAIL")])
+        self.assertEqual((r["scope"], r["failing_output"]), ("partial", "E501 too long"))
+
+    def test_parse_missing_block_is_none(self):
+        m = hook_module()
+        self.assertIsNone(m.parse_report("I finished the work."))
+        self.assertIsNone(m.parse_report("CHECK a: PASS\nEND-REPORT"))  # no REPORT line
+        self.assertIsNone(m.parse_report("REPORT\nCHECK a: PASS"))  # no END-REPORT line
+        self.assertIsNone(m.parse_report(None))
+        self.assertIsNone(m.parse_report(42))
+
+    def test_parse_two_blocks_last_wins(self):
+        text = report_block([("x", "FAIL")]) + "\nchatter\n" + report_block([("y", "PASS")])
+        self.assertEqual(hook_module().parse_report(text)["checks"], [("y", "PASS")])
+
+    def test_parse_garbage_never_raises(self):
+        m = hook_module()
+        self.assertIsNone(m.parse_report("\x00\xff REPORT END-REPORT random\n:::"))
+        self.assertIsInstance(m.parse_report("REPORT\n\x00CHECK:::\nEND-REPORT"), dict)
+
+    def test_passing_report_stores_no_fail_and_no_hint(self):
+        self.dispatch(1)
+        self.assertEqual(self.stop(report_block([("unit", "PASS")])).stdout, "")
+        self.assertEqual(self.sA_state()["1"]["last_report"], {"fail": False})
+        self.assertEqual(self.create(9).stdout, "")
+
+    def test_missing_block_stores_fail_asking_for_it(self):
+        self.dispatch(1)
+        self.stop("I did the work.")
+        lr = self.sA_state()["1"]["last_report"]
+        self.assertTrue(lr["fail"])
+        self.assertIn("no REPORT block", lr["step"])
+
+    def test_round1_fail_hints_once_with_effort_high(self):
+        self.dispatch(1)
+        self.stop(report_block([("lint", "FAIL")], scope="partial", fo="E501"))
+        lr = self.sA_state()["1"]["last_report"]
+        self.assertEqual((lr["fail"], lr["failed_checks"]), (True, ["lint"]))
+        ctx = self.ctx(self.create(9))
+        self.assertIn("Executor REPORT for #1 failed: lint; next: retry the same executor at effort high", ctx)
+        self.assertEqual(self.create(10).stdout, "")  # once only
+        self.assertTrue(self.sA_state()["1"]["last_report"]["hinted"])
+
+    def test_round2_fail_hint_names_diagnoser(self):
+        self.dispatch(1)
+        self.stop(report_block([("lint", "FAIL")]))
+        self.assertEqual(self.pre("qorvax-tel", ti_extra={"description": "task #1"}).stdout, "")  # round 2
+        self.stop(report_block([("lint", "FAIL")]))
+        self.assertIn("diagnoser-1", self.ctx(self.create(9)))
+
+    def test_no_edits_scope_says_split(self):
+        self.dispatch(1)
+        self.stop(report_block([], scope="no-edits", blocker="could not find the module"))
+        lr = self.sA_state()["1"]["last_report"]
+        self.assertTrue(lr["fail"])
+        self.assertIn("split", lr["step"])
+
+    def test_completed_failed_task_warns_and_is_not_denied(self):
+        self.dispatch(1)
+        self.stop(report_block([("lint", "FAIL")]))
+        r = self.update(1, status="completed")
+        hso = json.loads(r.stdout)["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", hso)
+        ctx = hso["additionalContext"]
+        self.assertIn("Task #1 was marked completed but its last executor REPORT failed (lint)", ctx)
+        self.assertIn("next ladder step: retry the same executor at effort high", ctx)
+        self.assertIn("Reopen it if the failure was real.", ctx)
+        self.assertEqual(self.create(9).stdout, "")  # the warning already gave the hint
+
+    def test_adhoc_run_gets_last_report_and_hint(self):
+        r = self.pre("qorvax-tel", ti_extra={"description": "Qorvax Tel · #new fix the parser"})
+        self.assertEqual(r.stdout, "")
+        self.stop(report_block([("lint", "FAIL")]))
+        self.assertTrue(self.sA_state()["adhoc-1"]["last_report"]["fail"])
+        self.assertIn("Executor REPORT for #adhoc-1 failed", self.ctx(self.create(9)))
+
+    def test_non_executor_stop_leaves_tasks_alone(self):
+        self.dispatch(1)
+        self.stop(report_block([("lint", "FAIL")]), agent_type="X")
+        self.assertNotIn("last_report", self.sA_state()["1"])
+
+
 if __name__ == "__main__":
     unittest.main()

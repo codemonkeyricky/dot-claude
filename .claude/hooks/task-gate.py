@@ -138,6 +138,13 @@ Nudges (PostToolUse, main agent only):
   SubagentStop (any agent)     agent_type's in_progress tasks with a start and no finish get finished_at = now.
                                No output; fails open.
 
+Executor REPORT: at SubagentStop of an executor, its final text (last_assistant_message, else the transcript's
+last assistant text) is parsed for the last REPORT ... END-REPORT block (parse_report). Its in_progress tasks
+get last_report {fail, failed_checks, scope, step}, where step is the next escalation rung (split; retry at
+effort high; or diagnoser-1 from the second round), or a request for a missing block. The main session's next
+task-gate PostToolUse hints once (last_report.hinted); a TaskUpdate completed on a failed task gets a warning.
+Never denies.
+
 Payload shapes, probed on Claude Code 2.1.319:
   PreToolUse Agent:       tool_input {description, prompt, subagent_type, run_in_background}
   PostToolUse TaskCreate: tool_input {subject, description, metadata?};
@@ -1225,14 +1232,137 @@ def mark_launched(sid, subagent, now):
             save(sid, state)
 
 
-def finish_agent(sid, agent_type, now):
+REPORT_NEXT_SPLIT = "split: create 2-3 smaller tasks"
+REPORT_NEXT_RETRY = "retry the same executor at effort high with FAILING-OUTPUT pasted"
+REPORT_NEXT_DIAGNOSE = "set metadata escalate_reason + escalate_class and dispatch diagnoser-1"
+REPORT_NEXT_NONE = "no REPORT block: ask the executor for it via SendMessage"
+
+
+def _none_or(v):
+    v = (v or "").strip()
+    return None if v.lower() in ("", "none") else v
+
+
+def parse_report(text):
+    """The LAST executor REPORT block in text (its REPORT line through the nearest END-REPORT line), as
+    {checks: [(name, "PASS"|"FAIL")], scope, failing_output, blocker}; None when there is no block. A CHECK
+    counts as FAIL unless its value starts with PASS. Pure and tolerant: never raises."""
+    try:
+        if not isinstance(text, str):
+            return None
+        lines = [ln.strip() for ln in text.splitlines()]
+        end = next((i for i in range(len(lines) - 1, -1, -1) if lines[i] == "END-REPORT"), None)
+        if end is None:
+            return None
+        start = next((i for i in range(end - 1, -1, -1) if lines[i] == "REPORT"), None)
+        if start is None:
+            return None
+        checks, scope, fo, blocker, key = [], None, None, None, None
+        for ln in lines[start + 1:end]:
+            if ln.startswith("CHECK "):
+                head, sep, value = ln[len("CHECK "):].rpartition(":")
+                if not sep:
+                    head, value = value, ""
+                value = value.strip()
+                checks.append((head.strip() or "(unnamed)", "PASS" if value.startswith("PASS") else "FAIL"))
+                key = None
+                continue
+            m = re.match(r"^([A-Z][A-Z-]*):(.*)$", ln)
+            if m:
+                key, v = m.group(1), m.group(2).strip()
+                if key == "SCOPE":
+                    scope = v
+                elif key == "FAILING-OUTPUT":
+                    fo = v
+                elif key == "BLOCKER":
+                    blocker = v
+                continue
+            if key == "FAILING-OUTPUT" and ln:
+                fo = (fo + "\n" + ln) if fo else ln
+        scope = _none_or(scope)
+        return {"checks": checks, "scope": scope.lower() if scope else None,
+                "failing_output": _none_or(fo), "blocker": _none_or(blocker)}
+    except Exception:
+        return None
+
+
+def text_of_entry(entry):
+    """The text of an assistant transcript entry, or None when it has no text."""
+    if not isinstance(entry, dict) or entry.get("type") != "assistant":
+        return None
+    msg = entry.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return content or None
+    if isinstance(content, list):
+        texts = [b["text"] for b in content
+                 if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+        if texts:
+            return "\n".join(texts)
+    return None
+
+
+def executor_final_text(p):
+    """The subagent's final text: last_assistant_message, else the last assistant text in its transcript
+    (agent_transcript_path), else ''. Same method as review-record.py. Never raises."""
+    try:
+        lam = p.get("last_assistant_message")
+        if isinstance(lam, str) and lam:
+            return lam
+        path = p.get("agent_transcript_path")
+        if not isinstance(path, str) or not path:
+            return ""
+        last = ""
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                t = text_of_entry(entry)
+                if t is not None:
+                    last = t
+        return last
+    except Exception:
+        return ""
+
+
+def report_what(lr):
+    checks = ", ".join(lr.get("failed_checks") or [])
+    if checks:
+        return checks
+    return ("scope " + lr["scope"]) if lr.get("scope") else "no REPORT block"
+
+
+def last_report_of(text, rounds):
+    """The last_report dict for an executor's run: {"fail": False} when it passed, else fail true with
+    failed_checks, scope and the next ladder step. rounds = the task's executor rounds so far."""
+    rep = parse_report(text)
+    if rep is None:
+        return {"fail": True, "failed_checks": [], "scope": None, "step": REPORT_NEXT_NONE}
+    failed = [n for n, v in rep["checks"] if v == "FAIL"]
+    scope = rep["scope"]
+    if scope == "no-edits" or (scope == "partial" and not failed):
+        step = REPORT_NEXT_SPLIT
+    elif failed:
+        step = REPORT_NEXT_DIAGNOSE if rounds >= 2 else REPORT_NEXT_RETRY
+    else:
+        return {"fail": False}
+    return {"fail": True, "failed_checks": failed, "scope": scope, "step": step}
+
+
+def finish_agent(sid, agent_type, now, p=None):
     """SubagentStop: the in_progress tasks owned by agent_type that have a start and no finish get
-    finished_at = now."""
+    finished_at = now. An executor's in_progress tasks also get last_report from its final REPORT block."""
+    final = executor_final_text(p or {}) if agent_type in executors() else None
     with Lock(sid):
         state = load(sid)
         changed = False
         done = []
         for k, e in entries(state):
+            if final is not None and e.get("owner") == agent_type and e.get("status") == "in_progress":
+                e["last_report"] = last_report_of(final, len(rounds_of(e)))
+                changed = True
             if (e.get("owner") == agent_type and e.get("status") == "in_progress"
                     and start_of(e) is not None and not is_finished(e)):
                 e["finished_at"] = now
@@ -1360,11 +1490,36 @@ def post_update(sid, ti, main_agent, p=None):
                     state[x] = other
                 other["blockedBy"] = str_list((other.get("blockedBy") or []) + [tid])
         if main_agent and status == "completed":
-            text = completion_text(state, tid)
+            lr = state[tid].get("last_report")
+            warn = None
+            if isinstance(lr, dict) and lr.get("fail") is True:
+                lr["hinted"] = True
+                warn = ("Task #%s was marked completed but its last executor REPORT failed (%s); next ladder "
+                        "step: %s. Reopen it if the failure was real." % (tid, report_what(lr), lr.get("step")))
+            text = " ".join(x for x in (warn, completion_text(state, tid)) if x) or None
         save(sid, state)
         if record:
             log_completion(record)
     return text
+
+
+HINT_TOOLS = {"TaskUpdate", "TaskCreate", "Agent", "Task", "SendMessage"}
+
+
+def report_hint(sid):
+    """Main session, after a failing executor REPORT: one hint per failed run (last_report.hinted)."""
+    with Lock(sid):
+        state = load(sid)
+        lines, changed = [], False
+        for k, e in entries(state):
+            lr = e.get("last_report")
+            if isinstance(lr, dict) and lr.get("fail") is True and not lr.get("hinted"):
+                lr["hinted"] = True
+                changed = True
+                lines.append("Executor REPORT for #%s failed: %s; next: %s." % (k, report_what(lr), lr.get("step")))
+        if changed:
+            save(sid, state)
+    return " ".join(lines) or None
 
 
 def dispatch_nudge(sid):
@@ -1642,6 +1797,8 @@ def main():
         main_agent = not p.get("agent_id")
         if event == "PostToolUse":
             text = post(sid, tool, ti, p.get("tool_response"), main_agent, p)
+            if main_agent and tool in HINT_TOOLS:
+                text = " ".join(x for x in (text, report_hint(sid)) if x) or None
             sweep()
             if text:
                 print(json.dumps({"hookSpecificOutput": {
@@ -1650,7 +1807,7 @@ def main():
         if event == "SubagentStop":
             agent_type = p.get("agent_type")
             if isinstance(agent_type, str) and agent_type:
-                finish_agent(sid, agent_type, time.time())
+                finish_agent(sid, agent_type, time.time(), p)
             return
         if event != "PreToolUse" or (tool not in GATED_TOOLS and tool != "SendMessage"):
             return
