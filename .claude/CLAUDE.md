@@ -50,7 +50,7 @@ Full per-hook detail is in the README "Hooks" section.
 - `agent-names.py`: names each subagent. Kill switch `CLAUDE_AGENT_NAMES=0`.
 - `result-capture.py`: appends each final `result:` line to `completed-work.jsonl`.
 - `agent-budget.py`: caps subagent tool calls (soft 150, hard 200; reviewers 80/110; diagnosers 40/60). Kill switch `CLAUDE_AGENT_BUDGET=0`.
-- `handoff-nudge.py`: on compaction, nudges toward a handoff from the 3rd compaction and flags thrash; its Stop mode blocks the stop once per compaction from 4 (`HANDOFF_BLOCK_AFTER`). autoCompactWindow is 120000. Kill switch `CLAUDE_HANDOFF_NUDGE=0`.
+- `handoff-nudge.py`: on compaction, nudges toward a handoff from the 3rd compaction and flags thrash; its Stop mode blocks the stop once per compaction from 4 (`HANDOFF_BLOCK_AFTER`). autoCompactWindow is 200000. Kill switch `CLAUDE_HANDOFF_NUDGE=0`.
 - `read-nudge.py`: on every 3rd consecutive main Read/Grep/Glob/Bash without an Agent dispatch, adds a reminder to delegate. It never blocks. Kill switch `CLAUDE_READ_NUDGE=0`.
 - `statusline.py`: one-line status (model, context, cache, cost, wall time).
 - `local-mode.py`: with `CLAUDE_LOCAL=1` (set by claude-local) main-readonly and task-gate are exempt via `exempt_env` and the model works directly; the executor/task/review rules don't apply. Hybrid (`LOCAL_DISPATCH=1`, `claude-hybrid`) keeps the rules on with Haiku executors on the local model; `LOCAL_DISPATCH=all` runs everything local. Dispatch local executors one at a time.

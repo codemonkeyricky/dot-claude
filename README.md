@@ -37,7 +37,7 @@ An orchestration harness for Claude Code. The main session plans a task DAG and 
 | `.claude/hooks/result-capture.py` | Stop. Appends each `result:` line of the final message to `hooks/state/completed-work.jsonl` (under the installed `~/.claude`). |
 | `.claude/hooks/session-repo.py` | Titles each session `[repo] branch` followed by its title, and buckets sessions by repo. |
 | `.claude/hooks/sessions-by-repo.py` | Report CLI over those per-repo session buckets. |
-| `.claude/settings.harness.json` | Hook registrations, `CLAUDE_CODE_SUBAGENT_MODEL=claude-haiku-5-5`, model effort settings (Haiku `medium`, Sonnet `high`, Opus `medium`, plus `qwen3.8:27b` `high` so the local-model main session runs at high effort), `"model": "opusplan"` (Opus in plan mode, Sonnet otherwise) for the main session, and `autoCompactWindow` 120000. Merged into the installed `settings.json` by `deploy.sh`. |
+| `.claude/settings.harness.json` | Hook registrations, `CLAUDE_CODE_SUBAGENT_MODEL=claude-haiku-5-5`, model effort settings (Haiku `medium`, Sonnet `high`, Opus `medium`, plus `qwen3.8:27b` `high` so the local-model main session runs at high effort), `"model": "opusplan"` (Opus in plan mode, Sonnet otherwise) for the main session, and `autoCompactWindow` 200000. Merged into the installed `settings.json` by `deploy.sh`. |
 | `.claude/scripts/` | Executor and reviewer templates, plus `gen_executors.py` (`--check` reports stale agent files). |
 | `deploy.sh` | Installer (repo root). Installs the contents of `.claude/` into `~/.claude`, described below. |
 | `tools/session-plot/` | Session plot tool: main and subagent context/fork timeline from a session jsonl. |
