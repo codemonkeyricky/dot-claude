@@ -143,7 +143,8 @@ def is_ready(state, tid):
     e = state[tid]
     return (e.get("status") == "pending" and not e.get("owner")
             and not open_among(state, e.get("blockedBy") or [])
-            and e["metadata"].get("dispatch") is not False)
+            and e["metadata"].get("dispatch") is not False
+            and e["metadata"].get("adhoc") is not True)
 
 
 def is_num(v):

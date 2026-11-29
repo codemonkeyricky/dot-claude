@@ -49,6 +49,18 @@ Gates (PreToolUse, main agent only):
                 in_progress, owner=subagent, dispatched=True, metadata.auto_claimed=True. The
                 call is then allowed. A named task that is not ready keeps the denial, with a
                 sentence saying why the auto-claim failed (e.g. "#7 is blocked by #3, #4").
+  Ad-hoc #new   (Agent|Task, main agent, executors only) a description naming '· #new' or 'task #new' (the same forms
+                and case rules as '#<n>'; '#new' is never a number) creates a synthetic task adhoc-<n> (n one more than
+                the highest adhoc number in state): subject = the description, status in_progress, owner=subagent,
+                dispatched=True, metadata {"adhoc": true}, no blockers. The later gates then run as they would for a
+                claim (round cap, pool cap, background rule). An executor that already owns an in_progress task is
+                refused, and a refused call saves nothing, so no adhoc task is left behind. The call's PostToolUse
+                announces the id. When the executor's run ends (SubagentStop, agent_type = owner) its adhoc task is
+                marked completed and a completion log line is written. Adhoc tasks are never ready (task-gate and
+                dispatch-stop), cannot be blocked or used as a blocker (TaskUpdate edges denied), are not plan entries,
+                and count toward the pool while running. An adhoc task whose launch never posted (no dispatched_at once
+                its pending window has passed) is dropped by the next #new from its executor. Under
+                CLAUDE_REQUIRE_TASK=0 the ungated path creates nothing.
   Model gate    (Agent|Task, main agent) an executor is a subagent whose agent file
                 <agents dir>/<name>.md has frontmatter model: haiku (agents dir ~/.claude/agents, or
                 TASK_GATE_AGENTS_DIR; the name must match [A-Za-z0-9_-]+, so no path is read outside it).
@@ -126,6 +138,13 @@ Nudges (PostToolUse, main agent only):
   SubagentStop (any agent)     agent_type's in_progress tasks with a start and no finish get finished_at = now.
                                No output; fails open.
 
+Executor REPORT: at SubagentStop of an executor, its final text (last_assistant_message, else the transcript's
+last assistant text) is parsed for the last REPORT ... END-REPORT block (parse_report). Its in_progress tasks
+get last_report {fail, failed_checks, scope, step}, where step is the next escalation rung (split; retry at
+effort high; or diagnoser-1 from the second round), or a request for a missing block. The main session's next
+task-gate PostToolUse hints once (last_report.hinted); a TaskUpdate completed on a failed task gets a warning.
+Never denies.
+
 Payload shapes, probed on Claude Code 2.1.319:
   PreToolUse Agent:       tool_input {description, prompt, subagent_type, run_in_background}
   PostToolUse TaskCreate: tool_input {subject, description, metadata?};
@@ -144,7 +163,7 @@ is a kill switch for the task/DAG gates (ownership, round cap, escalation proof)
 pass the type gate and the reviewer rule, and only Haiku executors run (Sonnet and Opus are denied), and diagnosers are denied.
 Agent|Task calls whose subagent_type is in EXEMPT_TYPES
 (read-only helper agents: web-fetch, claude-code-guide, Explore) are allowed
-without a task, only with a model omitted or haiku-family (any other model is denied). They all apply to the gates only; recording always runs. Agent|Task from a subagent (agent_id present) is always denied; other subagent payloads are never gated. Fails open on any exception or unparseable input.
+without a task, only with an explicit haiku-family model (omitted or any other model is denied). They all apply to the gates only; recording always runs. Agent|Task from a subagent (agent_id present) is always denied; other subagent payloads are never gated. Fails open on any exception or unparseable input.
 Denials are logged to ~/.claude/hooks/task-gate.log (Agent denials tagged model-gate=type or
 model-gate=escalation when the model gate refused them). Plan is no longer exempt: it runs on the
 parent's model, so it is gated like any other non-executor type.
@@ -402,8 +421,8 @@ def allowed_type(subagent, allow_types):
 
 
 def exempt_decision(subagent, raw, ts, sid):
-    """None to allow an EXEMPT_TYPES dispatch: its model must be omitted or haiku-family. Else (reason, log_line)."""
-    if raw in (None, "") or is_haiku(raw):
+    """None to allow an EXEMPT_TYPES dispatch: its model must be an explicit haiku-family model (omitted inherits the parent, e.g. Opus). Else (reason, log_line)."""
+    if is_haiku(raw):
         return None
     return (EXEMPT_DENY % subagent[:100],
             "%s DENY Agent session=%s subagent=%s model-gate=exempt model=%s" % (
@@ -423,7 +442,8 @@ def allow_types_decision(subagent, raw, ts, sid):
 TYPE_DENY = ('Subagent type "%s" is not allowed from the main session. Dispatch a Haiku executor instead: '
              'one whose agent file in ~/.claude/agents has model: haiku (qorvax-tel, zyrene-vosk, thal-ummir, '
              '...), with a task it owns. general-purpose, fork, claude and other types are not dispatchable.')
-EXEMPT_DENY = "Exempt type %s must run on Haiku (model omitted or haiku)"
+EXEMPT_DENY = ('Exempt type %s must run on Haiku: pass an explicit model: "haiku" (omitted is not enough: '
+               'it inherits the parent model, e.g. Opus).')
 ALLOW_TYPES_DENY = ('Subagent type "%s" is listed in model_gate.allow_types, so it runs only with an explicit '
                     'model: haiku (omitted is not enough: it can inherit the parent model, e.g. Opus).')
 ESCALATE_HINT = ('Next step after a Haiku round fails: split the task into smaller Haiku tasks; for verify-only '
@@ -704,7 +724,7 @@ def is_ready(state, tid):
     meta = e.get("metadata") or {}
     return (e.get("status") == "pending" and not e.get("owner")
             and not open_among(state, e.get("blockedBy") or [])
-            and meta.get("dispatch") is not False)
+            and meta.get("dispatch") is not False and not is_adhoc(e))
 
 
 def ready_ids(state):
@@ -842,6 +862,11 @@ def check_task_update(sid, ti):
     status = ti.get("status")
     edges = ([(tid, b) for b in str_list(ti.get("addBlockedBy"))]
              + [(x, tid) for x in str_list(ti.get("addBlocks"))])
+    for a, b in edges:
+        for x in (a, b):
+            if is_adhoc(state.get(x)):
+                return ("Ad-hoc task #%s cannot be blocked or used as a blocker (only a #new Agent call creates one)."
+                        % x)
     err, work = apply_edges(state, edges)
     if err:
         return err
@@ -862,6 +887,9 @@ def check_task_update(sid, ti):
 # Only these forms name a task, and only in the description: '· #<n>' (middle dot, optional spaces)
 # or 'task #<n>' (case-insensitive). A '#<n>' elsewhere (e.g. "review PR #5") names nothing.
 TASK_REF = re.compile(r"(?:\u00b7\s*|\btask )#(\d+)\b", re.IGNORECASE)
+# '#new' in the same forms: an ad-hoc dispatch that gets a synthetic adhoc-<n> task (see the docstring)
+ADHOC_REF = re.compile(r"(?:\u00b7\s*|\btask )#new\b", re.IGNORECASE)
+ADHOC_PREFIX = "adhoc-"
 
 
 def task_ref(ti):
@@ -869,6 +897,40 @@ def task_ref(ti):
     v = ti.get("description")
     m = TASK_REF.search(v) if isinstance(v, str) else None
     return m.group(1) if m else None
+
+
+def is_adhoc_request(ti):
+    """True when the Agent call's description names '· #new' or 'task #new' (the prompt is never read)."""
+    v = ti.get("description")
+    return isinstance(v, str) and ADHOC_REF.search(v) is not None
+
+
+def is_adhoc(e):
+    """True for a synthetic ad-hoc task (metadata.adhoc is true)."""
+    return isinstance(e, dict) and (e.get("metadata") or {}).get("adhoc") is True
+
+
+def next_adhoc_id(state):
+    nums = [int(k[len(ADHOC_PREFIX):]) for k, _ in entries(state)
+            if k.startswith(ADHOC_PREFIX) and k[len(ADHOC_PREFIX):].isdigit()]
+    return "%s%d" % (ADHOC_PREFIX, max(nums, default=0) + 1)
+
+
+def adhoc_entry(subject, subagent):
+    """A new ad-hoc task, already claimed by the executor (in_progress, dispatched, no blockers)."""
+    e = new_entry(subject if isinstance(subject, str) else None)
+    e.update(status="in_progress", owner=subagent, dispatched=True, metadata={"adhoc": True})
+    return e
+
+
+def prune_orphan_adhoc(state, subagent, now):
+    """Drop this executor's ad-hoc task whose Agent call never posted (no dispatched_at) once its pending window
+    has passed, so a stuck launch cannot block the executor's next #new."""
+    for k, e in entries(state):
+        if (is_adhoc(e) and e.get("owner") == subagent and e.get("status") == "in_progress"
+                and not is_num(e.get("dispatched_at"))
+                and (not is_num(e.get("dispatch_pending_at")) or now - e["dispatch_pending_at"] >= PENDING_WINDOW)):
+            state.pop(k)
 
 
 def is_stale_claim(e):
@@ -1058,7 +1120,8 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
     the call names is auto-claimed when ready; note says why the auto-claim failed."""
     ti = ti or {}
     out = {"ok": False, "owned": [], "note": "", "cap": None, "pool": None, "model_problem": None, "escalation": None,
-           "diagnosis": None, "diag_problem": None}
+           "diagnosis": None, "diag_problem": None,
+           "adhoc_problem": None}
     note = ""
     max_rounds = load_max_rounds()
     execs = executors()
@@ -1072,10 +1135,26 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
                 return out
         ok, owned = owned_status(state, subagent)
         out["owned"] = owned
-        tid = task_ref(ti)
+        adhoc = subagent in execs and is_adhoc_request(ti)
+        tid = None if adhoc else task_ref(ti)
         own = state.get(tid) if tid is not None else None
         claimed = None
-        if (tool_use_id and isinstance(own, dict) and is_stale_claim(own) and own.get("owner") == subagent
+        adhoc_id = None
+        if adhoc:
+            # '#new': a synthetic in_progress task for this executor, unless it already owns one (refused)
+            prune_orphan_adhoc(state, subagent, now)
+            ok, owned = owned_status(state, subagent)
+            out["owned"] = owned
+            if owned:
+                out["adhoc_problem"] = ("Ad-hoc #new refused: %s already owns in_progress %s; one in-progress task per "
+                                        "executor. Wait for it to finish, then retry."
+                                        % (subagent, ", ".join("#" + k for k in owned)))
+                ok = False
+            else:
+                adhoc_id = next_adhoc_id(state)
+                state[adhoc_id] = adhoc_entry(ti.get("description"), subagent)
+                claimed, ok = adhoc_id, True
+        elif (tool_use_id and isinstance(own, dict) and is_stale_claim(own) and own.get("owner") == subagent
                 and not open_among(state, own.get("blockedBy") or [])):
             # the same executor re-dispatching its own stuck auto-claim (its earlier call was denied or
             # never ran): the new call's marker replaces the old one
@@ -1115,6 +1194,8 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
                         state[k]["dispatch_pending_at"] = now
                     if round_rec:
                         state[k].setdefault("rounds", []).append(dict(round_rec))
+                if adhoc_id is not None and tool_use_id:
+                    state.setdefault("_autoclaims", {})[tool_use_id] = {"task": adhoc_id, "subagent": subagent}
                 if model is not None and round_rec:
                     # built before clear_escalation: the log keeps the reason and class this round was bought with
                     out["escalation"] = {"kind": "escalation", "ts": round_rec.get("ts"), "session_id": sid,
@@ -1126,6 +1207,8 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
                     out["diagnosis"] = diag
                     apply_diagnosis(state, diag)
                 save(sid, state)
+        if adhoc_id is not None and not ok:
+            state.pop(adhoc_id, None)  # refused: nothing was saved, and the in-memory ad-hoc task is dropped
     out["ok"], out["note"] = ok, note
     return out
 
@@ -1149,19 +1232,148 @@ def mark_launched(sid, subagent, now):
             save(sid, state)
 
 
-def finish_agent(sid, agent_type, now):
+REPORT_NEXT_SPLIT = "split: create 2-3 smaller tasks"
+REPORT_NEXT_RETRY = "retry the same executor at effort high with FAILING-OUTPUT pasted"
+REPORT_NEXT_DIAGNOSE = "set metadata escalate_reason + escalate_class and dispatch diagnoser-1"
+REPORT_NEXT_NONE = "no REPORT block: ask the executor for it via SendMessage"
+
+
+def _none_or(v):
+    v = (v or "").strip()
+    return None if v.lower() in ("", "none") else v
+
+
+def parse_report(text):
+    """The LAST executor REPORT block in text (its REPORT line through the nearest END-REPORT line), as
+    {checks: [(name, "PASS"|"FAIL")], scope, failing_output, blocker}; None when there is no block. A CHECK
+    counts as FAIL unless its value starts with PASS. Pure and tolerant: never raises."""
+    try:
+        if not isinstance(text, str):
+            return None
+        lines = [ln.strip() for ln in text.splitlines()]
+        end = next((i for i in range(len(lines) - 1, -1, -1) if lines[i] == "END-REPORT"), None)
+        if end is None:
+            return None
+        start = next((i for i in range(end - 1, -1, -1) if lines[i] == "REPORT"), None)
+        if start is None:
+            return None
+        checks, scope, fo, blocker, key = [], None, None, None, None
+        for ln in lines[start + 1:end]:
+            if ln.startswith("CHECK "):
+                head, sep, value = ln[len("CHECK "):].rpartition(":")
+                if not sep:
+                    head, value = value, ""
+                value = value.strip()
+                checks.append((head.strip() or "(unnamed)", "PASS" if value.startswith("PASS") else "FAIL"))
+                key = None
+                continue
+            m = re.match(r"^([A-Z][A-Z-]*):(.*)$", ln)
+            if m:
+                key, v = m.group(1), m.group(2).strip()
+                if key == "SCOPE":
+                    scope = v
+                elif key == "FAILING-OUTPUT":
+                    fo = v
+                elif key == "BLOCKER":
+                    blocker = v
+                continue
+            if key == "FAILING-OUTPUT" and ln:
+                fo = (fo + "\n" + ln) if fo else ln
+        scope = _none_or(scope)
+        return {"checks": checks, "scope": scope.lower() if scope else None,
+                "failing_output": _none_or(fo), "blocker": _none_or(blocker)}
+    except Exception:
+        return None
+
+
+def text_of_entry(entry):
+    """The text of an assistant transcript entry, or None when it has no text."""
+    if not isinstance(entry, dict) or entry.get("type") != "assistant":
+        return None
+    msg = entry.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return content or None
+    if isinstance(content, list):
+        texts = [b["text"] for b in content
+                 if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+        if texts:
+            return "\n".join(texts)
+    return None
+
+
+def executor_final_text(p):
+    """The subagent's final text: last_assistant_message, else the last assistant text in its transcript
+    (agent_transcript_path), else ''. Same method as review-record.py. Never raises."""
+    try:
+        lam = p.get("last_assistant_message")
+        if isinstance(lam, str) and lam:
+            return lam
+        path = p.get("agent_transcript_path")
+        if not isinstance(path, str) or not path:
+            return ""
+        last = ""
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                t = text_of_entry(entry)
+                if t is not None:
+                    last = t
+        return last
+    except Exception:
+        return ""
+
+
+def report_what(lr):
+    checks = ", ".join(lr.get("failed_checks") or [])
+    if checks:
+        return checks
+    return ("scope " + lr["scope"]) if lr.get("scope") else "no REPORT block"
+
+
+def last_report_of(text, rounds):
+    """The last_report dict for an executor's run: {"fail": False} when it passed, else fail true with
+    failed_checks, scope and the next ladder step. rounds = the task's executor rounds so far."""
+    rep = parse_report(text)
+    if rep is None:
+        return {"fail": True, "failed_checks": [], "scope": None, "step": REPORT_NEXT_NONE}
+    failed = [n for n, v in rep["checks"] if v == "FAIL"]
+    scope = rep["scope"]
+    if scope == "no-edits" or (scope == "partial" and not failed):
+        step = REPORT_NEXT_SPLIT
+    elif failed:
+        step = REPORT_NEXT_DIAGNOSE if rounds >= 2 else REPORT_NEXT_RETRY
+    else:
+        return {"fail": False}
+    return {"fail": True, "failed_checks": failed, "scope": scope, "step": step}
+
+
+def finish_agent(sid, agent_type, now, p=None):
     """SubagentStop: the in_progress tasks owned by agent_type that have a start and no finish get
-    finished_at = now."""
+    finished_at = now. An executor's in_progress tasks also get last_report from its final REPORT block."""
+    final = executor_final_text(p or {}) if agent_type in executors() else None
     with Lock(sid):
         state = load(sid)
         changed = False
-        for _, e in entries(state):
+        done = []
+        for k, e in entries(state):
+            if final is not None and e.get("owner") == agent_type and e.get("status") == "in_progress":
+                e["last_report"] = last_report_of(final, len(rounds_of(e)))
+                changed = True
             if (e.get("owner") == agent_type and e.get("status") == "in_progress"
                     and start_of(e) is not None and not is_finished(e)):
                 e["finished_at"] = now
                 changed = True
+                if is_adhoc(e):
+                    e["status"] = "completed"  # an ad-hoc task ends with its executor's run
+                    done.append(completion_record(sid, k, e, {"agent_type": agent_type}))
         if changed:
             save(sid, state)
+    for rec in done:
+        log_completion(rec)
 
 
 # ---- PostToolUse recording and nudges -----------------------------------
@@ -1278,11 +1490,36 @@ def post_update(sid, ti, main_agent, p=None):
                     state[x] = other
                 other["blockedBy"] = str_list((other.get("blockedBy") or []) + [tid])
         if main_agent and status == "completed":
-            text = completion_text(state, tid)
+            lr = state[tid].get("last_report")
+            warn = None
+            if isinstance(lr, dict) and lr.get("fail") is True:
+                lr["hinted"] = True
+                warn = ("Task #%s was marked completed but its last executor REPORT failed (%s); next ladder "
+                        "step: %s. Reopen it if the failure was real." % (tid, report_what(lr), lr.get("step")))
+            text = " ".join(x for x in (warn, completion_text(state, tid)) if x) or None
         save(sid, state)
         if record:
             log_completion(record)
     return text
+
+
+HINT_TOOLS = {"TaskUpdate", "TaskCreate", "Agent", "Task", "SendMessage"}
+
+
+def report_hint(sid):
+    """Main session, after a failing executor REPORT: one hint per failed run (last_report.hinted)."""
+    with Lock(sid):
+        state = load(sid)
+        lines, changed = [], False
+        for k, e in entries(state):
+            lr = e.get("last_report")
+            if isinstance(lr, dict) and lr.get("fail") is True and not lr.get("hinted"):
+                lr["hinted"] = True
+                changed = True
+                lines.append("Executor REPORT for #%s failed: %s; next: %s." % (k, report_what(lr), lr.get("step")))
+        if changed:
+            save(sid, state)
+    return " ".join(lines) or None
 
 
 def dispatch_nudge(sid):
@@ -1481,6 +1718,10 @@ def agent_gate(sid, ti, tool_use_id, ts):
     if res["cap"]:
         # the cap refusal stands alone: no ownership prefix, no blocker suffix
         return (res["cap"], "%s DENY Agent session=%s subagent=%s" % (ts, sid[:36], subagent[:100]))
+    if res["adhoc_problem"]:
+        # the #new refusal stands alone too
+        return (res["adhoc_problem"], "%s DENY Agent session=%s subagent=%s adhoc=owned" % (
+            ts, sid[:36], subagent[:100]))
     return (deny_reason(subagent, res["owned"], res["note"]),
             "%s DENY Agent session=%s subagent=%s" % (ts, sid[:36], subagent[:100]))
 
@@ -1556,6 +1797,8 @@ def main():
         main_agent = not p.get("agent_id")
         if event == "PostToolUse":
             text = post(sid, tool, ti, p.get("tool_response"), main_agent, p)
+            if main_agent and tool in HINT_TOOLS:
+                text = " ".join(x for x in (text, report_hint(sid)) if x) or None
             sweep()
             if text:
                 print(json.dumps({"hookSpecificOutput": {
@@ -1564,7 +1807,7 @@ def main():
         if event == "SubagentStop":
             agent_type = p.get("agent_type")
             if isinstance(agent_type, str) and agent_type:
-                finish_agent(sid, agent_type, time.time())
+                finish_agent(sid, agent_type, time.time(), p)
             return
         if event != "PreToolUse" or (tool not in GATED_TOOLS and tool != "SendMessage"):
             return
