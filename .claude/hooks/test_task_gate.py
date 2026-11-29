@@ -1720,5 +1720,136 @@ class DiagnoserGate(unittest.TestCase):
         self.assertEqual(self.sA_state()["_diagnoses"], 1)
 
 
+class AdHoc(unittest.TestCase):
+    """'#new' ad-hoc dispatch (synthetic adhoc-<n> tasks): creation, refusals, completion, readiness, edges and
+    orphaned launches. Borrows T's harness helpers without inheriting T's tests."""
+    setUp = T.setUp
+    tearDown = T.tearDown
+    _run = T._run
+    post = T.post
+    create = T.create
+    update = T.update
+
+    def pre(self, subagent="qorvax-tel", sid="sA", env=None, ti_extra=None, omit_bg=False, agent_id=None):
+        """Agent PreToolUse; run_in_background is true unless the test sets it."""
+        extra = dict(ti_extra or {})
+        if not omit_bg:
+            extra.setdefault("run_in_background", True)
+        return T.pre(self, subagent, sid=sid, env=env, ti_extra=extra, omit_bg=omit_bg, agent_id=agent_id)
+
+    def sA_state(self, sid="sA"):
+        with open(os.path.join(self.state, sid + ".json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def reason(self, r):
+        return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+
+    def ctx(self, r):
+        return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"] if r.stdout.strip() else ""
+
+    def pool(self, n):
+        return {"TASK_GATE_POOL_SIZE": str(n)}
+
+    def launch(self, owner, env=None):
+        """The executor's Agent PostToolUse (the launch posted)."""
+        return self.post("Agent", {"description": "d", "prompt": "p", "subagent_type": owner}, {}, env=env)
+
+    def stop(self, agent_type, sid="sA"):
+        """SubagentStop: the executor's run ended."""
+        return self._run(json.dumps({"session_id": sid, "hook_event_name": "SubagentStop",
+                                     "agent_type": agent_type, "agent_id": "a1"}))
+
+    def edit(self, fn, sid="sA"):
+        path = os.path.join(self.state, sid + ".json")
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        fn(st)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+
+    def test_adhoc_01_middle_dot_new_creates_adhoc_1(self):
+        r = self.pre("qorvax-tel", ti_extra={"description": "Qorvax Tel · #new fix the parser"})
+        self.assertEqual(r.stdout, "")
+        e = self.sA_state()["adhoc-1"]
+        self.assertEqual((e["status"], e["owner"], e["dispatched"]), ("in_progress", "qorvax-tel", True))
+        self.assertEqual(e["metadata"], {"adhoc": True})
+        self.assertEqual(e["subject"], "Qorvax Tel · #new fix the parser")
+        self.assertEqual(e["blockedBy"], [])
+
+    def test_adhoc_02_second_executor_gets_adhoc_2_and_task_form_is_case_insensitive(self):
+        self.assertEqual(self.pre("qorvax-tel", ti_extra={"description": "TASK #NEW one"}).stdout, "")
+        self.assertEqual(self.pre("zyrene-vosk", ti_extra={"description": "task #new two"}).stdout, "")
+        st = self.sA_state()
+        self.assertEqual((st["adhoc-1"]["owner"], st["adhoc-2"]["owner"]), ("qorvax-tel", "zyrene-vosk"))
+
+    def test_adhoc_03_executor_owning_in_progress_task_is_refused(self):
+        self.create(1)
+        self.update(1, status="in_progress", owner="qorvax-tel")
+        r = self.pre("qorvax-tel", ti_extra={"description": "· #new"})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("already owns in_progress #1", self.reason(r))
+        self.assertNotIn("adhoc-1", self.sA_state())
+
+    def test_adhoc_04_completion_marks_completed_and_frees_pool_slot(self):
+        env = self.pool(1)
+        self.assertEqual(self.pre("qorvax-tel", env=env, ti_extra={"description": "· #new"}).stdout, "")
+        self.launch("qorvax-tel", env)
+        r = self.pre("zyrene-vosk", env=env, ti_extra={"description": "· #new"})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("Executor pool full: 1 of 1 running (#adhoc-1)", self.reason(r))
+        self.assertNotIn("adhoc-2", self.sA_state())
+        self.assertEqual(self.stop("qorvax-tel").stdout, "")
+        self.assertEqual(self.sA_state()["adhoc-1"]["status"], "completed")
+        self.assertEqual(self.pre("zyrene-vosk", env=env, ti_extra={"description": "· #new"}).stdout, "")
+        self.assertEqual(self.sA_state()["adhoc-2"]["owner"], "zyrene-vosk")
+        with open(self.clog, encoding="utf-8") as f:
+            recs = [json.loads(x) for x in f if x.strip()]
+        self.assertIn(("adhoc-1", "qorvax-tel"), [(x["task_id"], x["owner"]) for x in recs])
+
+    def test_adhoc_05_never_ready_even_when_reset_to_pending(self):
+        self.create(1)
+        self.create(2)
+        self.assertEqual(self.pre("qorvax-tel", ti_extra={"description": "· #new"}).stdout, "")
+        self.update("adhoc-1", status="pending", owner="")
+        self.assertEqual(self.sA_state()["adhoc-1"]["status"], "pending")
+        text = self.ctx(self.update(1, status="completed"))
+        self.assertIn("#2", text)
+        self.assertNotIn("adhoc-1", text)
+
+    def test_adhoc_06_later_gate_refusal_leaves_no_adhoc_task(self):
+        self.create(1)  # a ready task: a foreground #new is refused while it waits
+        r = self.pre("qorvax-tel", ti_extra={"description": "· #new", "run_in_background": False})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("run_in_background: true", self.reason(r))
+        self.assertNotIn("adhoc-1", self.sA_state())
+        r = self.pre("qorvax-tel", ti_extra={"description": "· #new", "model": "sonnet"})
+        self.assertEqual(decision(r), "deny")
+        self.assertNotIn("adhoc-1", self.sA_state())
+        self.assertEqual(self.sA_state()["1"]["status"], "pending")
+
+    def test_adhoc_07_subagent_payload_denied(self):
+        r = self.pre("qorvax-tel", agent_id="a1", ti_extra={"description": "· #new"})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("Subagents may not dispatch agents", self.reason(r))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "sA.json")))
+
+    def test_adhoc_08_adhoc_id_cannot_be_blocked_or_a_blocker(self):
+        self.create(1)
+        self.assertEqual(self.pre("qorvax-tel", ti_extra={"description": "· #new"}).stdout, "")
+        for ti in ({"taskId": "1", "addBlockedBy": ["adhoc-1"]}, {"taskId": "adhoc-1", "addBlockedBy": ["1"]}):
+            r = self._run(json.dumps({"session_id": "sA", "hook_event_name": "PreToolUse",
+                                      "tool_name": "TaskUpdate", "tool_input": ti, "cwd": self.root}))
+            self.assertEqual(decision(r), "deny")
+            self.assertIn("cannot be blocked or used as a blocker", self.reason(r))
+
+    def test_adhoc_09_stuck_launch_is_dropped_by_the_next_new(self):
+        self.assertEqual(self.pre("qorvax-tel", ti_extra={"description": "· #new"}).stdout, "")
+        self.edit(lambda st: st["adhoc-1"].update(dispatch_pending_at=time.time() - 200))  # no launch ever posted
+        self.assertEqual(self.pre("qorvax-tel", ti_extra={"description": "· #new"}).stdout, "")
+        e = self.sA_state()["adhoc-1"]
+        self.assertEqual(e["owner"], "qorvax-tel")
+        self.assertGreater(e["dispatch_pending_at"], time.time() - 100)
+
+
 if __name__ == "__main__":
     unittest.main()
