@@ -1850,6 +1850,26 @@ class AdHoc(unittest.TestCase):
         self.assertEqual(e["owner"], "qorvax-tel")
         self.assertGreater(e["dispatch_pending_at"], time.time() - 100)
 
+    def test_adhoc_10_orphan_new_is_pruned_by_the_next_numbered_dispatch(self):
+        self.create(5)
+        self.assertEqual(self.pre("qorvax-tel", ti_extra={"description": "· #new"}).stdout, "")  # no PostToolUse
+        self.assertEqual(self.pre("qorvax-tel", ti_extra={"description": "qorvax-tel · #5"}).stdout, "")
+        st = self.sA_state()
+        self.assertNotIn("adhoc-1", st)
+        self.assertEqual((st["5"]["status"], st["5"]["owner"]), ("in_progress", "qorvax-tel"))
+        self.assertEqual(len(st["5"]["rounds"]), 1)
+
+    def test_adhoc_11_live_adhoc_run_refuses_a_numbered_dispatch(self):
+        self.create(5)
+        self.assertEqual(self.pre("qorvax-tel", ti_extra={"description": "· #new"}).stdout, "")
+        self.launch("qorvax-tel")  # the launch posted: the ad-hoc run is live
+        before = self.sA_state()["adhoc-1"]
+        r = self.pre("qorvax-tel", ti_extra={"description": "· #5"})
+        self.assertIn("already owns in_progress #adhoc-1", self.reason(r))
+        st = self.sA_state()
+        self.assertEqual(st["adhoc-1"], before)
+        self.assertEqual(st["5"]["status"], "pending")
+
 
 def hook_module():
     """task-gate.py loaded as a module (for the pure parse_report); the hook runs as a subprocess elsewhere."""
@@ -1927,6 +1947,28 @@ class ReportGate(unittest.TestCase):
         m = hook_module()
         self.assertIsNone(m.parse_report("\x00\xff REPORT END-REPORT random\n:::"))
         self.assertIsInstance(m.parse_report("REPORT\n\x00CHECK:::\nEND-REPORT"), dict)
+
+    def test_parse_check_result_is_first_colon_pass_or_fail(self):
+        m = hook_module()
+        r = m.parse_report("REPORT\nCHECK pytest: PASS: 42 passed\nCHECK t: PASS (3:12)\n"
+                           "CHECK u: FAIL (3:12)\nCHECK v: fail\nEND-REPORT")
+        self.assertEqual(r["checks"], [("pytest", "PASS"), ("t", "PASS"), ("u", "FAIL"), ("v", "FAIL")])
+
+    def test_parse_check_without_pass_or_fail_is_fail(self):
+        r = hook_module().parse_report("REPORT\nCHECK a: maybe 3 of 4\nCHECK b\nEND-REPORT")
+        self.assertEqual(r["checks"], [("a", "FAIL"), ("b", "FAIL")])
+
+    def test_parse_markdown_decorated_report_lines(self):
+        m = hook_module()
+        text = "**REPORT**\n- CHECK a: PASS\n* CHECK b: FAIL\n**CHECK c:** PASS\n`CHECK d: PASS`\n" \
+               "**SCOPE:** done\n**FAILING-OUTPUT:** none\n**BLOCKER**: none\n`END-REPORT`"
+        r = m.parse_report(text)
+        self.assertEqual(r["checks"], [("a", "PASS"), ("b", "FAIL"), ("c", "PASS"), ("d", "PASS")])
+        self.assertEqual((r["scope"], r["failing_output"], r["blocker"]), ("done", None, None))
+
+    def test_parse_decorated_end_report_only_block(self):
+        r = hook_module().parse_report("__REPORT__\n- CHECK x: PASS\n**END-REPORT**")
+        self.assertEqual(r["checks"], [("x", "PASS")])
 
     def test_passing_report_stores_no_fail_and_no_hint(self):
         self.dispatch(1)

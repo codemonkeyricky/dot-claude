@@ -924,13 +924,21 @@ def adhoc_entry(subject, subagent):
 
 
 def prune_orphan_adhoc(state, subagent, now):
-    """Drop this executor's ad-hoc task whose Agent call never posted (no dispatched_at) once its pending window
-    has passed, so a stuck launch cannot block the executor's next #new."""
+    """Drop this executor's ad-hoc task whose Agent call never posted: no dispatched_at (PostToolUse sets it on
+    a launch that posted). Such a task is orphaned when its own pending auto-claim record is still saved (the
+    call never reached PostToolUse, the same signal is_stale_claim reads) or when its pending window has passed
+    (a call without a tool_use_id leaves no record). A launch that posted is never pruned, so a live background
+    run keeps its task. The pruned task's record is dropped with it."""
+    claims = state.get("_autoclaims")
+    claims = claims if isinstance(claims, dict) else {}
+    pending = {v.get("task") for v in claims.values() if isinstance(v, dict)}
     for k, e in entries(state):
         if (is_adhoc(e) and e.get("owner") == subagent and e.get("status") == "in_progress"
                 and not is_num(e.get("dispatched_at"))
-                and (not is_num(e.get("dispatch_pending_at")) or now - e["dispatch_pending_at"] >= PENDING_WINDOW)):
+                and (k in pending or not is_num(e.get("dispatch_pending_at"))
+                     or now - e["dispatch_pending_at"] >= PENDING_WINDOW)):
             state.pop(k)
+            drop_autoclaim_records(state, k)
 
 
 def is_stale_claim(e):
@@ -1133,18 +1141,22 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
             out["model_problem"], tgt, reason, cls = escalation_problem(state, subagent, ti, model)
             if out["model_problem"]:
                 return out
+        if subagent in execs:
+            # every executor dispatch: an ad-hoc task whose launch never posted must not block it
+            prune_orphan_adhoc(state, subagent, now)
         ok, owned = owned_status(state, subagent)
         out["owned"] = owned
         adhoc = subagent in execs and is_adhoc_request(ti)
         tid = None if adhoc else task_ref(ti)
         own = state.get(tid) if tid is not None else None
+        # a numbered dispatch claims its own task: a live ad-hoc run never satisfies it, so it is refused
+        live_adhoc = tid is not None and any(is_adhoc(state.get(k)) for k in owned)
+        if live_adhoc:
+            ok = False
         claimed = None
         adhoc_id = None
         if adhoc:
             # '#new': a synthetic in_progress task for this executor, unless it already owns one (refused)
-            prune_orphan_adhoc(state, subagent, now)
-            ok, owned = owned_status(state, subagent)
-            out["owned"] = owned
             if owned:
                 out["adhoc_problem"] = ("Ad-hoc #new refused: %s already owns in_progress %s; one in-progress task per "
                                         "executor. Wait for it to finish, then retry."
@@ -1155,7 +1167,7 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
                 state[adhoc_id] = adhoc_entry(ti.get("description"), subagent)
                 claimed, ok = adhoc_id, True
         elif (tool_use_id and isinstance(own, dict) and is_stale_claim(own) and own.get("owner") == subagent
-                and not open_among(state, own.get("blockedBy") or [])):
+                and not open_among(state, own.get("blockedBy") or []) and not live_adhoc):
             # the same executor re-dispatching its own stuck auto-claim (its earlier call was denied or
             # never ran): the new call's marker replaces the old one
             claim(state, tid, subagent, tool_use_id)
@@ -1243,14 +1255,30 @@ def _none_or(v):
     return None if v.lower() in ("", "none") else v
 
 
+CHECK_VALUE = re.compile(r":[\s*_`]*(PASS|FAIL)\b", re.IGNORECASE)
+
+
+def _undecorate(ln):
+    """A REPORT line without markdown decoration: surrounding whitespace, a leading '- ' or '* ' bullet, and
+    surrounding '**', '__' or backticks (so '**REPORT**', '`END-REPORT`', '- CHECK a: PASS' all read plainly)."""
+    s = re.sub(r"^[-*]\s+", "", ln.strip())
+    for _ in range(3):
+        m = re.match(r"^(\*\*|__|`)(.*)\1$", s)
+        if not m:
+            break
+        s = m.group(2).strip()
+    return s.strip().strip("*_`").strip()
+
+
 def parse_report(text):
     """The LAST executor REPORT block in text (its REPORT line through the nearest END-REPORT line), as
-    {checks: [(name, "PASS"|"FAIL")], scope, failing_output, blocker}; None when there is no block. A CHECK
-    counts as FAIL unless its value starts with PASS. Pure and tolerant: never raises."""
+    {checks: [(name, "PASS"|"FAIL")], scope, failing_output, blocker}; None when there is no block. A CHECK's
+    result is the first ':' followed by PASS or FAIL (whole word, case-insensitive) on its line; no match
+    counts as FAIL. Markdown decoration is tolerated (see _undecorate). Pure and tolerant: never raises."""
     try:
         if not isinstance(text, str):
             return None
-        lines = [ln.strip() for ln in text.splitlines()]
+        lines = [_undecorate(ln) for ln in text.splitlines()]
         end = next((i for i in range(len(lines) - 1, -1, -1) if lines[i] == "END-REPORT"), None)
         if end is None:
             return None
@@ -1260,16 +1288,15 @@ def parse_report(text):
         checks, scope, fo, blocker, key = [], None, None, None, None
         for ln in lines[start + 1:end]:
             if ln.startswith("CHECK "):
-                head, sep, value = ln[len("CHECK "):].rpartition(":")
-                if not sep:
-                    head, value = value, ""
-                value = value.strip()
-                checks.append((head.strip() or "(unnamed)", "PASS" if value.startswith("PASS") else "FAIL"))
+                body = ln[len("CHECK "):]
+                m = CHECK_VALUE.search(body)
+                head, value = (body[:m.start()], m.group(1).upper()) if m else (body.split(":", 1)[0], "FAIL")
+                checks.append((head.strip().strip("*_`").strip() or "(unnamed)", value))
                 key = None
                 continue
-            m = re.match(r"^([A-Z][A-Z-]*):(.*)$", ln)
+            m = re.match(r"^([A-Z][A-Z-]*)[*_`]*:(.*)$", ln)
             if m:
-                key, v = m.group(1), m.group(2).strip()
+                key, v = m.group(1), m.group(2).strip().strip("*_`").strip()
                 if key == "SCOPE":
                     scope = v
                 elif key == "FAILING-OUTPUT":
