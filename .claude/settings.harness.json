@@ -80,6 +80,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "Read|Grep|Glob|Bash|Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/read-nudge.py",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PostToolUse": [
