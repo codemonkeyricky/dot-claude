@@ -22,6 +22,12 @@ Output: a ``hookSpecificOutput.additionalContext`` message when the count thresh
 reached or the rapid signal fires with count >= 2. Otherwise nothing is printed.
 Bad or empty env values fall back to the defaults.
 
+Stop mode (``hook_event_name == "Stop"``): once the count reaches ``HANDOFF_BLOCK_AFTER``
+(default 4) the stop is blocked with a reason asking for a handoff. It fires once per
+compaction count: the state file records ``blocked_at`` = the count it blocked at, so a
+repeat Stop at the same count is silent and the next compaction (count + 1) blocks again.
+Subagent payloads (``agent_id`` or ``agent_type``) and ``stop_hook_active`` are skipped.
+
 Kill switch: ``CLAUDE_HANDOFF_NUDGE=0``. Fails open: any error or bad JSON exits 0
 silently.
 """
@@ -35,6 +41,7 @@ import time
 DEFAULT_STATE_DIR = os.path.expanduser("~/.claude/hooks/state/handoff-nudge")
 DEFAULT_AFTER = 3
 DEFAULT_RAPID_MIN = 20
+DEFAULT_BLOCK_AFTER = 4
 STATE_TTL_SECONDS = 14 * 24 * 3600
 
 
@@ -56,6 +63,27 @@ def _rapid_min():
         return float(raw) if raw not in (None, "") else DEFAULT_RAPID_MIN
     except ValueError:
         return DEFAULT_RAPID_MIN
+
+
+def _block_after():
+    raw = os.environ.get("HANDOFF_BLOCK_AFTER")
+    try:
+        return int(raw) if raw not in (None, "") else DEFAULT_BLOCK_AFTER
+    except ValueError:
+        return DEFAULT_BLOCK_AFTER
+
+
+def _blocked_at(path):
+    """The compaction count the Stop hook last blocked at, or None."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        v = data.get("blocked_at") if isinstance(data, dict) else None
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+    except Exception:
+        pass
+    return None
 
 
 def _load_state(path):
@@ -88,19 +116,42 @@ def _prune(state_dir):
         pass
 
 
+def _stop(payload, state_dir, sid):
+    """Stop mode: block once per compaction count at or above HANDOFF_BLOCK_AFTER."""
+    if payload.get("agent_id") or payload.get("agent_type"):
+        return
+    if payload.get("stop_hook_active") is True:
+        return
+    state_path = os.path.join(state_dir, _safe_sid(sid) + ".json")
+    count, last_ts = _load_state(state_path)
+    if count < 1 or count < _block_after() or _blocked_at(state_path) == count:
+        return
+    tmp = state_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"compactions": count, "last_ts": last_ts, "blocked_at": count}, fh)
+    os.replace(tmp, state_path)
+    reason = (f"This session has compacted {count} times. Write a handoff now (current state, "
+              "branch/worktree, PR, next step) to the repo's .claude/plan/ dir or "
+              "$CLAUDE_JOB_DIR/tmp, then tell the user to continue in a fresh session.")
+    sys.stdout.write(json.dumps({"decision": "block", "reason": reason}) + "\n")
+
+
 def main():
     if os.environ.get("CLAUDE_HANDOFF_NUDGE") == "0":
         return
     payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     if not isinstance(payload, dict):
         return
-    if payload.get("source") != "compact":
-        return
     sid = payload.get("session_id")
     if not isinstance(sid, str) or not sid:
         return
-
     state_dir = os.environ.get("HANDOFF_NUDGE_STATE_DIR") or DEFAULT_STATE_DIR
+    if payload.get("hook_event_name") == "Stop":
+        _stop(payload, state_dir, sid)
+        return
+    if payload.get("source") != "compact":
+        return
+
     os.makedirs(state_dir, exist_ok=True)
     _prune(state_dir)
 
