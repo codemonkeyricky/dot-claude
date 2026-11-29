@@ -116,7 +116,7 @@
   .card-link::after { content: ""; position: absolute; inset: 0; border-radius: 8px; }
   .card-link:focus-visible { outline: 2px solid var(--m1); outline-offset: 2px; }
   .card:hover .ctitle, .card-link:focus-visible .ctitle { text-decoration: underline; }
-  .ctitle { display: block; font-weight: 600; word-break: break-word; min-width: 0; }
+  .ctitle { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; font-weight: 600; word-break: break-word; min-width: 0; }
   .card-meta { margin-top: 2px; min-width: 0; word-break: break-word; }
   .card-branches { grid-column: 2 / -1; grid-row: 2; position: relative; z-index: 1; min-width: 0; }
   .card-ctx { grid-column: 2 / -1; grid-row: 3; min-width: 0; }
@@ -186,7 +186,7 @@
      The active subagents list is a second line under the row. */
   @media (min-width: 760px) {
     .card {
-      grid-template-columns: 9px minmax(180px, 1.2fr) 140px minmax(260px, 2.4fr) minmax(240px, 260px);
+      grid-template-columns: 9px minmax(220px, 2fr) 84px minmax(240px, 1.8fr) minmax(240px, 260px);
       column-gap: 14px; row-gap: 4px; align-items: center;
     }
     .card .dot { align-self: center; margin-top: 0; }
@@ -194,7 +194,7 @@
     .card-branches { grid-column: 4; grid-row: 1; align-self: center; }
     .card-figs { grid-column: 5; grid-row: 1; }
     .card-subs { grid-column: 1 / -1; grid-row: 2; }
-    .card-meta, .ctitle { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: normal; }
+    .card-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: normal; }
   }
   .foot { margin-top: 18px; font-size: 12px; }
 </style>

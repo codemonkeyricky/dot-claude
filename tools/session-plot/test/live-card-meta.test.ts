@@ -457,3 +457,30 @@ test("a focused title link is restored when its card is rebuilt", async () => {
   assert.equal(focused?.closest(".card")?.getAttribute("data-id"), "m2");
   assert.equal(focused?.isConnected, true);
 });
+
+test("a long session title renders in full, and the full title is the tooltip", async () => {
+  await loaded;
+  const long = `${"long-title-segment ".repeat(8)}END-OF-TITLE`;
+  push(snapshot([{ ...session("t1", 5_000), title: long }]));
+  const t = w.document.querySelector<HTMLElement>(`.card[data-id="t1"] .ctitle`)!;
+  assert.equal(t.textContent, long);
+  assert.equal(t.getAttribute("title"), long);
+});
+
+test("the context column shows main context as a percentage, with the token count as a tooltip", async () => {
+  await loaded;
+  push(snapshot([{ ...session("t2", 5_000), mainCtx: 130000 }]));
+  const ctx = w.document.querySelector<HTMLElement>(`.card[data-id="t2"] .ctxrow .mono`)!;
+  assert.equal(ctx.textContent, "65%");
+  assert.equal(ctx.getAttribute("title"), "130k of 200k context used");
+});
+
+test("turn and subagent counts sit in the meta line, not the context column", async () => {
+  await loaded;
+  push(snapshot([{ ...session("t3", 5_000), mainTurns: 7, subagentCount: 3 }]));
+  const card = w.document.querySelector<HTMLElement>(`.card[data-id="t3"]`)!;
+  const meta = card.querySelector(".card-meta")?.textContent ?? "";
+  assert.match(meta, /7 turns · /);
+  assert.match(meta, /subagents/);
+  assert.doesNotMatch(card.querySelector(".card-ctx")?.textContent ?? "", /subagents/);
+});

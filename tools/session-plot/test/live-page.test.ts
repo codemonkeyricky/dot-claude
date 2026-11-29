@@ -48,3 +48,17 @@ test("the live page has no figures toggle and no card-mode storage", () => {
     assert.doesNotMatch(text, /mode-toggle|mode-btn|session-plot\.cardMode|cardMode/);
   }
 });
+
+// Session titles are shown in full (the title is clamped by CSS, not cut in the script).
+test("the card title is not shortened in the script", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(join(here, "..", "src", "livepage.ts"), "utf8");
+  assert.doesNotMatch(src, /shorten\(x\.title/);
+});
+
+// The title wraps to two lines; the card-meta rule may not force nowrap onto the title.
+test("the card title clamps to two lines and is not forced onto one line", () => {
+  const css = liveCss();
+  assert.match(css, /\.ctitle \{[^}]*-webkit-line-clamp: 2/);
+  assert.doesNotMatch(css, /\.card-meta, \.ctitle/);
+});
