@@ -29,6 +29,14 @@ export interface BashPairMeta {
 export interface BashPairer {
   // Feed one parsed JSONL line (a JSON string is also accepted). Returns spans completed by this line.
   push(line: unknown): BashSpan[];
+  // True when a Bash tool call with this id is still waiting for its result.
+  awaits(id: string): boolean;
+}
+
+// A session's own extent in epoch ms (first to last activity over its transcripts).
+export interface SessionSpan {
+  start: number;
+  end: number;
 }
 
 const DEFAULT_TOOL_TIMEOUT_MS = 120_000;
@@ -494,6 +502,9 @@ export function createBashPairer(meta: BashPairMeta): BashPairer {
       }
       return out;
     },
+    awaits(id: string): boolean {
+      return pending.has(id);
+    },
   };
 }
 
@@ -607,8 +618,20 @@ function toCall(s: BashSpan): BashCall {
   };
 }
 
-// The /live payload for the spans of one window.
-export function buildLiveBashStats(spans: readonly BashSpan[], windowStart: number, windowEnd: number): LiveBashStats {
+// The /live payload for the spans of one window. busyPct divides by the session's own extent clipped
+// to the window: the union of its sessionSpans entry (when given) and its Bash spans. Without an
+// entry, the extent is the min start to max end of its Bash spans.
+export function buildLiveBashStats(
+  spans: readonly BashSpan[],
+  windowStart: number,
+  windowEnd: number,
+  sessionSpans?: Map<string, SessionSpan> | Record<string, SessionSpan>,
+): LiveBashStats {
+  const spanOf = (id: string): SessionSpan | undefined => {
+    if (!sessionSpans) return undefined;
+    if (sessionSpans instanceof Map) return sessionSpans.get(id);
+    return Object.prototype.hasOwnProperty.call(sessionSpans, id) ? sessionSpans[id] : undefined;
+  };
   const groups = aggregate(spans);
   let totalMs = 0;
   for (const g of groups) totalMs += g.totalMs;
@@ -622,7 +645,16 @@ export function buildLiveBashStats(spans: readonly BashSpan[], windowStart: numb
   }
   const perSession: Record<string, BashSessionStats> = {};
   bySession.forEach((list, id) => {
-    const b = busyShare(list, windowStart, windowEnd);
+    const given = spanOf(id);
+    let lo = given ? given.start : Number.POSITIVE_INFINITY;
+    let hi = given ? given.end : Number.NEGATIVE_INFINITY;
+    for (const s of list) {
+      if (s.start < lo) lo = s.start;
+      if (s.start + s.ms > hi) hi = s.start + s.ms;
+    }
+    const a = Math.max(lo, windowStart);
+    const z = Math.min(hi, windowEnd);
+    const b = z > a ? busyShare(list, a, z) : { busyMs: 0, share: 0 };
     // defineProperty keeps an id such as "__proto__" as an ordinary key.
     Object.defineProperty(perSession, id, {
       value: { busyPct: b.share * 100, bashMs: b.busyMs, calls: list.length },

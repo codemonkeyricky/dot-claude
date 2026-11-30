@@ -318,7 +318,8 @@ test("buildLiveBashStats reports per-session busy share and the call count", () 
     span(0, 10 * MIN, { sessionId: "a", key: "npm test", cmd: "npm test" }),
     span(0, 5 * MIN, { sessionId: "b", agentId: "qorvax-tel", key: "npm run gates", cmd: "npm run gates" }),
   ];
-  const stats = buildLiveBashStats(spans, 0, 20 * MIN);
+  // Session "a" is given the whole 20 min window as its extent, so its 10 min of Bash is 50%.
+  const stats = buildLiveBashStats(spans, 0, 20 * MIN, { a: { start: 0, end: 20 * MIN } });
   assert.equal(stats.calls, 2);
   assert.equal(stats.totalMs, 15 * MIN);
   assert.equal(stats.perSession["a"]?.busyPct, 50);
@@ -332,4 +333,30 @@ test("a session id of __proto__ stays an ordinary key", () => {
   const stats = buildLiveBashStats([span(0, MIN, { sessionId: "__proto__" })], 0, 10 * MIN);
   assert.equal(Object.keys(stats.perSession).length, 1);
   assert.equal(stats.perSession["__proto__"]?.calls, 1);
+});
+
+// ---- busyPct uses the session's own extent ----
+
+test("a 1 h session that is 100% in Bash shows about 100 in a 24 h window (given span)", () => {
+  const H = 60 * MIN;
+  const spans = [span(23 * H, H, { sessionId: "one-hour" })];
+  const stats = buildLiveBashStats(spans, 0, 24 * H, { "one-hour": { start: 23 * H, end: 24 * H } });
+  assert.equal(stats.perSession["one-hour"]?.busyPct, 100);
+  assert.equal(stats.perSession["one-hour"]?.bashMs, H);
+});
+
+test("a 1 h session that is 100% in Bash shows about 100 without a given span (Bash extent)", () => {
+  const H = 60 * MIN;
+  const spans = [span(23 * H, H, { sessionId: "one-hour" })];
+  const stats = buildLiveBashStats(spans, 0, 24 * H);
+  assert.equal(stats.perSession["one-hour"]?.busyPct, 100);
+});
+
+test("busyPct stays within 0..100 when Bash spans run past the given session span", () => {
+  const H = 60 * MIN;
+  const spans = [span(22 * H, 2 * H, { sessionId: "s" })];
+  const stats = buildLiveBashStats(spans, 0, 24 * H, { s: { start: 23 * H, end: 23.5 * H } });
+  const pct = stats.perSession["s"]?.busyPct ?? -1;
+  assert.ok(pct >= 0 && pct <= 100, `busyPct ${pct}`);
+  assert.equal(pct, 100);
 });

@@ -140,6 +140,7 @@ export interface LiveSnapshot {
   };
   perMinute: LiveMinute[]; // oldest first, windowMin entries
   sessions: LiveSession[]; // most recent activity first, active within 24 h (totals cover 7 days)
+  bash?: LiveBashStats; // Bash tool calls of the last 24 h, main and subagent transcripts (see bashstats.ts)
 }
 
 // ---- live bash (see bashstats.ts) ----

@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { turnCost } from "./cost";
+import { buildLiveBashStats, createBashPairer, type BashPairer, type BashSpan, type SessionSpan } from "./bashstats";
 import {
   agentTypeOf,
   num,
@@ -98,6 +99,9 @@ interface FileState {
   peakCtx: number; // all-time peak context
   last: Last | null; // newest non-synthetic assistant message
   lastActivity: number; // epoch ms, newest timestamp seen
+  firstActivity: number; // epoch ms, oldest timestamp seen (0 when none)
+  bash: BashPairer; // pairs Bash tool calls with their results across reads; reset with the file
+  bashSpans: BashSpan[]; // completed Bash spans of the last DAY (pruned in prune)
   anon: number;
   custom?: string; // last custom-title seen
   summary?: string;
@@ -141,6 +145,18 @@ function locate(root: string, path: string): Locator | null {
     if (m) return { projectDir: rel[0], sessionId: rel[1], agentId: m[1] };
   }
   return null;
+}
+
+// Cheap prefilter for Bash lines: a Bash tool_use names "Bash" (transcripts are compact JSON).
+const BASH_USE = '"name":"Bash"';
+
+// True when the line has a tool_result whose tool_use is a Bash call still waiting for its result.
+function awaitsBash(st: FileState, line: string): boolean {
+  if (!line.includes('"tool_use_id"')) return false;
+  for (const m of line.matchAll(/"tool_use_id":"([^"]+)"/g)) {
+    if (st.bash.awaits(m[1] ?? "")) return true;
+  }
+  return false;
 }
 
 function sessionFiles(sess: SessionRec): FileState[] {
@@ -296,8 +312,10 @@ export class LiveIndex extends EventEmitter {
   // window and untracked.
   private prune(): void {
     const cutoff = Date.now() - RETAIN;
+    const dayCutoff = Date.now() - DAY;
     for (const st of this.files.values()) {
       for (const [key, m] of st.msgs) if (m.t < cutoff) st.msgs.delete(key);
+      if (st.bashSpans.length > 0) st.bashSpans = st.bashSpans.filter((s) => s.end >= dayCutoff);
     }
     for (const [key, sess] of this.sessions) {
       const files = sessionFiles(sess);
@@ -449,6 +467,9 @@ export class LiveIndex extends EventEmitter {
       peakCtx: 0,
       last: null,
       lastActivity: 0,
+      firstActivity: 0,
+      bash: createBashPairer({ sessionId: loc.sessionId, agentId: loc.agentId }),
+      bashSpans: [],
       anon: 0,
       label: loc.agentId ?? "main",
       metaLoaded: loc.agentId === null,
@@ -484,6 +505,9 @@ export class LiveIndex extends EventEmitter {
       st.peakCtx = 0;
       st.last = null;
       st.lastActivity = 0;
+      st.firstActivity = 0;
+      st.bash = createBashPairer({ sessionId: st.sessionId, agentId: st.agentId });
+      st.bashSpans = [];
       st.anon = 0;
       st.custom = undefined;
       st.summary = undefined;
@@ -528,9 +552,12 @@ export class LiveIndex extends EventEmitter {
       line.includes('"custom-title"') ||
       (st.summary === undefined && line.includes('"summary"'));
 
+    // Bash lines go to the pairer: a Bash tool_use, or a tool_result for a Bash call still pending.
+    const wantsBash = line.includes(BASH_USE) || awaitsBash(st, line);
+
     // Lines we parse take the top-level timestamp. Other lines fall back to a regex, which can
     // match a nested "timestamp" (e.g. inside tool_use input), so it is only used when unparsed.
-    const o = assistant || wantsTitle ? parseLine(line) : null;
+    const o = assistant || wantsTitle || wantsBash ? parseLine(line) : null;
     let ts = NaN;
     if (o) {
       ts = typeof o.timestamp === "string" ? Date.parse(o.timestamp) : NaN;
@@ -539,6 +566,9 @@ export class LiveIndex extends EventEmitter {
       ts = tsm ? Date.parse(tsm[1]) : NaN;
     }
     if (Number.isFinite(ts) && ts > st.lastActivity) st.lastActivity = ts;
+    if (Number.isFinite(ts) && (st.firstActivity === 0 || ts < st.firstActivity)) st.firstActivity = ts;
+    // The parsed object is reused; the pairer parses a string only when the line was not parsed above.
+    if (wantsBash) for (const s of st.bash.push(o ?? line)) st.bashSpans.push(s);
 
     if (!assistant && !wantsTitle) return;
     if (!o) return;
@@ -627,6 +657,8 @@ export class LiveIndex extends EventEmitter {
     };
     const totals: LiveSnapshot["totals"] = { costToday: 0, costLastHour: 0, outLastHour: 0, outToday: 0, cost7d: 0, costByDay };
     const sessions: LiveSession[] = [];
+    const bashSpans: BashSpan[] = [];
+    const bashSessionSpans = new Map<string, SessionSpan>();
 
     for (const sess of this.sessions.values()) {
       const files = sessionFiles(sess);
@@ -642,6 +674,22 @@ export class LiveIndex extends EventEmitter {
         }
       }
       if (lastActivity < dayAgo) continue;
+
+      // Bash spans of the window, and the session's own extent (first to last activity) for busyPct.
+      let firstAct = 0;
+      for (const f of files) {
+        if (f.firstActivity > 0 && (firstAct === 0 || f.firstActivity < firstAct)) firstAct = f.firstActivity;
+        for (const s of f.bashSpans) bashSpans.push(s);
+      }
+      if (firstAct > 0) {
+        const prev = bashSessionSpans.get(sess.id);
+        bashSessionSpans.set(
+          sess.id,
+          prev
+            ? { start: Math.min(prev.start, firstAct), end: Math.max(prev.end, lastActivity) }
+            : { start: firstAct, end: lastActivity },
+        );
+      }
 
       let costToday = 0;
       let costLastHour = 0;
@@ -756,6 +804,7 @@ export class LiveIndex extends EventEmitter {
     sessions.sort((a, b) => b.lastActivity - a.lastActivity);
     // Summed from costByDay so cost7d equals the sum of the per-day figures exactly.
     totals.cost7d = costByDay.reduce((sum, b) => sum + b.cost, 0);
-    return { now, windowMin: WINDOW_MIN, totals, perMinute, sessions };
+    const bash = buildLiveBashStats(bashSpans, dayAgo, now, bashSessionSpans);
+    return { now, windowMin: WINDOW_MIN, totals, perMinute, sessions, bash };
   }
 }
