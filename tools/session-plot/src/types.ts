@@ -141,3 +141,52 @@ export interface LiveSnapshot {
   perMinute: LiveMinute[]; // oldest first, windowMin entries
   sessions: LiveSession[]; // most recent activity first, active within 24 h (totals cover 7 days)
 }
+
+// ---- live bash (see bashstats.ts) ----
+
+// "run": the command did work. "wait": the command only polled or slept (see waitsOn).
+export type BashKind = "run" | "wait";
+
+// One Bash tool call as the live payload carries it.
+export interface BashCall {
+  sessionId: string;
+  agentId: string | null; // null = main session
+  start: number; // epoch ms, tool_use line
+  ms: number; // duration (0 for background launches excluded from totals)
+  key: string; // normalized command key, e.g. "npm run gates" or "loop: node b.mjs"
+  cmd: string; // first 500 chars of the command
+  isError: boolean;
+  capped: boolean; // duration is at a timeout limit: real runtime unknown
+  kind: BashKind;
+  waitsOn: string | null; // key of the background launch being waited on
+}
+
+// One command key (or "(wait, unattributed)") aggregated over a window.
+export interface BashGroup {
+  key: string;
+  count: number; // run calls only (wait time does not add to count or percentiles)
+  runMs: number;
+  waitMs: number; // wait spans charged to this key via waitsOn
+  totalMs: number; // runMs + waitMs
+  p50: number; // over run calls
+  p90: number;
+  max: number; // longest run call
+  errors: number; // run calls with is_error
+  capped: number; // run calls flagged capped
+  sample: string; // cmd of the slowest call in the group
+}
+
+export interface BashSessionStats {
+  busyPct: number; // 0-100, union of non-gap, non-bg Bash time over the window
+  bashMs: number; // that union, in ms
+  calls: number; // Bash calls in the window, background launches included
+}
+
+export interface LiveBashStats {
+  groups: BashGroup[]; // top 12 by totalMs
+  slowest: BashCall[]; // top 20 non-gap, non-bg by ms
+  stalled: BashCall[]; // gap spans, longest first, max 20
+  perSession: Record<string, BashSessionStats>;
+  calls: number; // all Bash calls passed in
+  totalMs: number; // sum of groups totalMs
+}
