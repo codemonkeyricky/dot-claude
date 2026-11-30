@@ -1,7 +1,7 @@
 // Browser client for /live. No external libraries; the charts are hand-built SVG.
 import { isTokenKind, minuteTokens, minuteTokenTotal, TOKEN_KIND_LABELS, tokensOf, type TokenKind } from "./tokens";
 import type { LiveBranches, LiveMinute, LiveSession, LiveSnapshot } from "./types";
-import { compressAxis } from "./livebranches";
+import { AXIS_W, compressAxis } from "./livebranches";
 import { fmtOutPerUsd, outPerUsd } from "./cost";
 import { stableOrder } from "./order";
 
@@ -485,6 +485,7 @@ const BR_PITCH = 6; // px between lanes
 const BR_H = 2 * 3 * BR_PITCH + 8; // 44: three lanes each side, plus margin
 const BR_CURVE = 6; // horizontal extent of the fork and merge curves
 const BR_WINDOW_MS = 8 * 3_600_000; // the branch graph shows at most the last 8 h
+const BR_BREAK_PX = 0.03 * AXIS_W; // width of a compressed idle gap, BREAK_FRAC in livebranches.ts
 
 function durText(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -572,7 +573,10 @@ function branchesSvg(x: LiveSession, now: number): string {
         `fill="none" stroke-width="1" style="stroke:var(--muted)" vector-effect="non-scaling-stroke"/>`,
     );
   }
-  if (clipped) {
+  // A window that starts inside a long idle gap already has that gap's break at the left edge, centred
+  // at BR_BREAK_PX / 2; the cut glyph would overlap it, so it is drawn only when no such break exists.
+  const edgeBreak = axis.breaks.some((bx) => bx <= BR_BREAK_PX / 2 + 1e-6);
+  if (clipped && !edgeBreak) {
     // Marks the cut at the left edge, in the same style as the idle breaks.
     out.push(
       `<path class="br-break" d="M1 ${f(mid + 4)}L3 ${f(mid - 4)}M5 ${f(mid + 4)}L7 ${f(mid - 4)}" ` +

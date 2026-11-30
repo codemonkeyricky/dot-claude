@@ -486,3 +486,107 @@ test("turn and subagent counts sit in the meta line, not the context column", as
   assert.match(meta, /subagents/);
   assert.doesNotMatch(card.querySelector(".card-ctx")?.textContent ?? "", /subagents/);
 });
+
+// Branch graph window (last 8 h). The axis end A is minute-aligned, so the graph's end is exactly A.
+const MIN = 60_000;
+function minutesBefore(a: number, m: number): number {
+  return a - m * MIN;
+}
+function windowCard(id: string, branches: LiveSession["branches"]): HTMLElement {
+  push(snapshot([{ ...session(id, 1_000), branches }]));
+  return w.document.querySelector<HTMLElement>(`.card[data-id="${id}"]`)!;
+}
+// The x values of a break or cut glyph path: its d holds x,y pairs, so the x values are the even numbers.
+function glyphXs(el: Element): number[] {
+  const nums = (el.getAttribute("d") ?? "").match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+  return nums.filter((_, i) => i % 2 === 0);
+}
+
+test("a session longer than 8 h draws only its last 8 h, with a cut glyph at the left edge", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const ago = (m: number): number => minutesBefore(A, m);
+  const card = windowCard("w1", {
+    start: ago(540),
+    end: A,
+    // The first trunk segment ends before the window (8 h = 480 min back); the second runs through it.
+    trunk: [
+      [ago(540), ago(510)],
+      [ago(504), A],
+    ],
+    branches: [
+      // Merged before the window: not drawn.
+      { id: "w1-old", label: "old exec", model: "model-a", fork: ago(510), merge: ago(492), lane: 1, active: false },
+      // Straddles the window edge: drawn, starting at the left edge.
+      { id: "w1-edge", label: "edge exec", model: "model-a", fork: ago(486), merge: ago(450), lane: 1, active: false },
+      // Inside the window: drawn.
+      { id: "w1-in", label: "inside exec", model: "model-b", fork: ago(180), merge: ago(120), lane: -1, active: false },
+    ],
+    agenticMs: 0,
+    activeMs: 0,
+    maxLane: 1,
+    mainTurns: 4,
+    agenticTurns: 1,
+  });
+  const svg = card.querySelector<SVGElement>("svg.branches")!;
+  assert.match(svg.getAttribute("aria-label") ?? "", /, last 8 h$/, "aria-label names the window");
+  assert.equal(card.querySelectorAll(".br-trunk").length, 1, "the trunk segment wholly before the window is not drawn");
+  const paths = [...card.querySelectorAll<SVGPathElement>(".br-branch")];
+  assert.equal(paths.length, 2, "the branch merged before the window is not drawn");
+  const titles = paths.map((p) => p.querySelector("title")?.textContent ?? "");
+  assert.ok(!titles.some((t) => t.startsWith("old exec")), "no path for the branch merged before the window");
+  const edge = paths.find((p) => p.querySelector("title")?.textContent?.startsWith("edge exec"));
+  assert.ok(edge, "the straddling branch is drawn");
+  assert.match(edge.getAttribute("d") ?? "", /^M0\.00 /, "the straddling branch starts at the left edge");
+  assert.ok(titles.some((t) => t.startsWith("inside exec")), "the branch inside the window is drawn");
+  const breaks = card.querySelectorAll(".br-break");
+  assert.equal(breaks.length, 1, "exactly one break mark: the cut glyph");
+  assert.ok(glyphXs(breaks[0]).every((x) => x < 12), "the cut glyph sits at the left edge");
+});
+
+test("a window that starts inside an idle gap longer than 10 min keeps exactly one break, at the left edge", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const ago = (m: number): number => minutesBefore(A, m);
+  // The window starts at ago(480), inside the idle gap between ago(510) and ago(468) (42 min).
+  const card = windowCard("w2", {
+    start: ago(540),
+    end: A,
+    trunk: [
+      [ago(540), ago(510)],
+      [ago(468), A],
+    ],
+    branches: [],
+    agenticMs: 0,
+    activeMs: 0,
+    maxLane: 0,
+    mainTurns: 4,
+    agenticTurns: 0,
+  });
+  const svg = card.querySelector<SVGElement>("svg.branches")!;
+  assert.match(svg.getAttribute("aria-label") ?? "", /, last 8 h$/, "aria-label names the window");
+  const breaks = card.querySelectorAll(".br-break");
+  assert.equal(breaks.length, 1, "one break mark, the gap's own break, with no cut glyph on top of it");
+  assert.ok(glyphXs(breaks[0]).every((x) => x < 12), "the break sits at the left edge");
+});
+
+test("a session shorter than 8 h has no cut glyph and no window suffix", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const ago = (m: number): number => minutesBefore(A, m);
+  const card = windowCard("w3", {
+    start: ago(180),
+    end: A,
+    trunk: [[ago(180), A]],
+    branches: [{ id: "w3-b", label: "short exec", model: "model-a", fork: ago(120), merge: ago(60), lane: 1, active: false }],
+    agenticMs: 0,
+    activeMs: 0,
+    maxLane: 1,
+    mainTurns: 4,
+    agenticTurns: 1,
+  });
+  const svg = card.querySelector<SVGElement>("svg.branches")!;
+  assert.doesNotMatch(svg.getAttribute("aria-label") ?? "", /last 8 h/, "no window suffix");
+  assert.equal(card.querySelectorAll(".br-break").length, 0, "no cut glyph");
+  assert.equal(card.querySelectorAll(".br-branch").length, 1, "the branch is drawn");
+});
