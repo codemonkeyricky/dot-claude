@@ -484,6 +484,7 @@ const BR_W = 400; // viewBox width
 const BR_PITCH = 6; // px between lanes
 const BR_H = 2 * 3 * BR_PITCH + 8; // 44: three lanes each side, plus margin
 const BR_CURVE = 6; // horizontal extent of the fork and merge curves
+const BR_WINDOW_MS = 8 * 3_600_000; // the branch graph shows at most the last 8 h
 
 function durText(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -552,8 +553,11 @@ function branchesSvg(x: LiveSession, now: number): string {
   // The axis runs to now while the session is recent, and to its last message once it is older.
   // The rounded clock can trail the last message by up to a minute, so the end never precedes it.
   const x1 = axisNow - b.end < 3_600_000 ? Math.max(axisNow, b.end) : b.end;
+  // Only the last 8 h are drawn; an older start is clipped to the left edge (x0 > b.start).
+  const x0 = Math.max(b.start, x1 - BR_WINDOW_MS);
+  const clipped = x0 > b.start;
   // Long idle gaps are compressed to a fixed-width break; every x below goes through this mapper.
-  const axis = compressAxis(b, x1);
+  const axis = compressAxis(b, x1, undefined, x0);
   const X = axis.x;
   const f = (n: number): string => n.toFixed(2);
   const trunkColor = x.mainModel ? colorOf(x.mainModel) : "var(--muted)";
@@ -568,7 +572,15 @@ function branchesSvg(x: LiveSession, now: number): string {
         `fill="none" stroke-width="1" style="stroke:var(--muted)" vector-effect="non-scaling-stroke"/>`,
     );
   }
+  if (clipped) {
+    // Marks the cut at the left edge, in the same style as the idle breaks.
+    out.push(
+      `<path class="br-break" d="M1 ${f(mid + 4)}L3 ${f(mid - 4)}M5 ${f(mid + 4)}L7 ${f(mid - 4)}" ` +
+        `fill="none" stroke-width="1" style="stroke:var(--muted)" vector-effect="non-scaling-stroke"/>`,
+    );
+  }
   for (const [a, c] of b.trunk) {
+    if (c < x0) continue;
     let xa = X(a);
     let xc = X(c);
     if (xc - xa < 1.5) {
@@ -581,6 +593,7 @@ function branchesSvg(x: LiveSession, now: number): string {
     );
   }
   for (const br of b.branches) {
+    if (!br.active && br.merge < x0) continue;
     const fx = X(br.fork);
     const mx = X(br.merge);
     const ly = mid - br.lane * BR_PITCH;
@@ -611,7 +624,9 @@ function branchesSvg(x: LiveSession, now: number): string {
     );
   }
   const share = branchShare(b);
-  const label = `Branches: ${b.branches.length} subagents, ${share ? `agentic ${share.p}%` : "no activity"}`;
+  const label =
+    `Branches: ${b.branches.length} subagents, ${share ? `agentic ${share.p}%` : "no activity"}` +
+    (clipped ? ", last 8 h" : "");
   return (
     `<svg class="branches" viewBox="0 0 ${BR_W} ${BR_H}" preserveAspectRatio="none" role="img" ` +
     `aria-label="${esc(label)}">${out.join("")}</svg>`

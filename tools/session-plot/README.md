@@ -100,6 +100,7 @@ requests whose `Host` header is `127.0.0.1:<port>`, `localhost:<port>` or `[::1]
   where main is the trunk and each subagent forks off and merges back, cumulative cost, table,
   hover, live refresh).
 - `src/branches.ts`: pure lane layout for the Branches panel (`branchLanes`).
+  The `/live` branch graph shows only the last 8 h; older activity is clipped at the left edge.
 - `src/livepage.ts`: browser client for `/live`.
 - `src/bundle.ts`: esbuild bundling of the browser clients.
 - `server.ts`: HTTP server on port 4395 (`/api/sessions`, `/api/session/:id`,

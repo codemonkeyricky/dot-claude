@@ -153,6 +153,33 @@ test("compressAxis is monotonic and stays within [0, AXIS_W]", () => {
   }
 });
 
+test("axisStart clips the left: times before it map to 0, the end maps to AXIS_W, and the mapping is monotonic", () => {
+  // Trunk: an old run [0, 1 min], a run [60, 61 min] and a recent run [180, 181 min]; a subagent [150, 170 min].
+  const b = buildLiveBranches([0, MIN, 60 * MIN, 61 * MIN, 180 * MIN, 181 * MIN], [sub("a", [150 * MIN, 170 * MIN])], NOW);
+  const axis = compressAxis(b, 181 * MIN, undefined, 120 * MIN);
+  assert.equal(axis.x(120 * MIN), 0);
+  assert.equal(axis.x(181 * MIN), AXIS_W);
+  assert.equal(axis.x(MIN), 0);
+  assert.equal(axis.x(60 * MIN), 0);
+  let prev = -Infinity;
+  for (let t = 0; t <= 190 * MIN; t += 0.5 * MIN) {
+    const px = axis.x(t);
+    assert.ok(px >= 0 && px <= AXIS_W, `x(${t}) = ${px} is within the axis`);
+    assert.ok(px >= prev, `x is non-decreasing at ${t}`);
+    prev = px;
+  }
+  // The 120 to 150 min idle stretch is longer than breakMs, so it is one compressed break.
+  assert.equal(axis.breaks.length, 1);
+});
+
+test("without the 4th argument, compressAxis matches passing axisStart = b.start", () => {
+  const b = buildLiveBranches([0, MIN, 60 * MIN, 61 * MIN], [sub("a", [30 * MIN, 90 * MIN])], NOW);
+  const implicit = compressAxis(b, 61 * MIN);
+  const explicit = compressAxis(b, 61 * MIN, 600_000, b.start);
+  assert.deepEqual(implicit.knots, explicit.knots);
+  assert.deepEqual(implicit.breaks, explicit.breaks);
+});
+
 test("a gap within breakMs stays linear: no break mark, and time maps proportionally", () => {
   const b = buildLiveBranches([0, 2 * MIN, 4 * MIN], [], NOW);
   const axis = compressAxis(b, 4 * MIN);

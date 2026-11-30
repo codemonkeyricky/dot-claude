@@ -176,8 +176,10 @@ export interface AxisMap {
 // break width (BREAK_FRAC of the axis); the rest of the time is linear, so the active spans share
 // the remaining width. Active spans: the trunk segments and the subagent intervals, with an active
 // branch extended to axisEnd.
-export function compressAxis(b: LiveBranches, axisEnd: number, breakMs = 600_000): AxisMap {
-  const x0 = b.start;
+// axisStart (default b.start) clips the axis on the left: time before it maps to px 0, and spans
+// wholly before it are dropped (mergeSpans discards the inverted spans that clamping leaves).
+export function compressAxis(b: LiveBranches, axisEnd: number, breakMs = 600_000, axisStart = b.start): AxisMap {
+  const x0 = Math.max(b.start, axisStart);
   const end = axisEnd > x0 ? axisEnd : x0 + 1;
   const raw: Span[] = [...b.trunk];
   for (const br of b.branches) raw.push([br.fork, br.active ? end : br.merge]);
