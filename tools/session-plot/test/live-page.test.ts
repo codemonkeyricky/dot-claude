@@ -155,6 +155,18 @@ function groupOf(key: string, over: Partial<BashGroup> = {}): BashGroup {
     errors: 1,
     capped: 0,
     sample: `${key} --verbose`,
+    example: {
+      cwd: "/home/example/work/app",
+      transcript: "/home/example/.claude/projects/-home-example-app/sess-a.jsonl",
+      sessionId: "sess-a",
+      agentId: null,
+      start: T0 - 3_600_000,
+      ms: 90_000,
+      capped: false,
+      kind: "run",
+      cmd: `${key} --verbose`,
+      cmdTruncated: false,
+    },
     ...over,
   };
 }
@@ -291,4 +303,77 @@ test("with no bash field the panel stays hidden, renders nothing, and the sessio
   assert.equal(doc().querySelector("#bash")?.innerHTML, "");
   assert.equal(doc().querySelector('.card[data-id="sess-a"] .bash-chip'), null);
   assert.ok(doc().querySelector('.card[data-id="sess-a"]'), "the session row is still drawn");
+});
+
+// Replaces navigator in the page's global scope (the page reads it at click time).
+function stubClipboard(writeText: ((text: string) => Promise<void>) | undefined): void {
+  const clipboard = writeText ? { writeText } : undefined;
+  Object.defineProperty(globalThis, "navigator", { value: { clipboard }, configurable: true, writable: true });
+}
+
+// Lets the promise from the clipboard call settle.
+function settle(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function clickEl(el: Element): void {
+  el.dispatchEvent(new pageWin.MouseEvent("click", { bubbles: true, detail: 1 }));
+}
+
+test("copy button: one per attributed group row, none on the unattributed row", async () => {
+  await livePage;
+  const payload = bashPayload({ groups: [groupOf("npm run gates"), groupOf("(wait, unattributed)")] });
+  push(snapshotWith([sessionRow("sess-a", "Session A")], payload));
+  const rows = doc().querySelectorAll<HTMLElement>("#bash .bash-group");
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0]?.querySelectorAll("button.bash-copy").length, 1, "attributed group has the button");
+  assert.equal(rows[0]?.querySelector("button.bash-copy")?.textContent, "Copy for investigation");
+  assert.equal(rows[1]?.querySelectorAll("button.bash-copy").length, 0, "unattributed group has none");
+});
+
+test("copy click: the investigation text goes to navigator.clipboard and the button reads Copied across a re-render", async () => {
+  await livePage;
+  const writeText = mock.fn(async (_text: string) => {});
+  stubClipboard(writeText);
+  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
+  clickEl(doc().querySelector("#bash button.bash-copy")!);
+  assert.equal(writeText.mock.callCount(), 1, "one clipboard write");
+  const text = writeText.mock.calls[0]?.arguments[0] ?? "";
+  assert.ok(text.startsWith("Find out why `npm run gates` is slow. Last 24 h: 3 runs,"), text);
+  assert.ok(text.includes("Working directory: /home/example/work/app (it may be a worktree"), text);
+  assert.ok(text.includes("Transcript: /home/example/.claude/projects/-home-example-app/sess-a.jsonl (session sess-a, agent main)"), text);
+  assert.ok(text.includes("```\nnpm run gates --verbose\n```"), text);
+  await settle();
+  assert.equal(doc().querySelector("#bash button.bash-copy")?.textContent, "Copied");
+  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
+  assert.equal(doc().querySelector("#bash button.bash-copy")?.textContent, "Copied", "a re-render keeps the label");
+  assert.equal(doc().querySelector<HTMLElement>("#bashCopy")?.hidden, true, "no fallback box on success");
+});
+
+test("copy refused: the text shows in a selected read-only textarea, kept across a re-render", async () => {
+  await livePage;
+  stubClipboard(async () => {
+    throw new Error("clipboard refused");
+  });
+  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
+  clickEl(doc().querySelector("#bash button.bash-copy")!);
+  await settle();
+  const box = doc().querySelector<HTMLElement>("#bashCopy")!;
+  assert.equal(box.hidden, false, "fallback box shown");
+  const area = box.querySelector<HTMLTextAreaElement>("textarea");
+  assert.ok(area, "a textarea holds the text");
+  assert.equal(area.readOnly, true);
+  assert.ok(area.value.startsWith("Find out why `npm run gates` is slow."), area.value);
+  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
+  assert.equal(box.querySelector("textarea")?.value, area.value, "the panel re-render leaves the box alone");
+});
+
+test("no clipboard API: the fallback textarea shows at once", async () => {
+  await livePage;
+  stubClipboard(undefined);
+  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
+  clickEl(doc().querySelector("#bash button.bash-copy")!);
+  const box = doc().querySelector<HTMLElement>("#bashCopy")!;
+  assert.equal(box.hidden, false);
+  assert.equal(box.querySelector("textarea")?.readOnly, true);
 });

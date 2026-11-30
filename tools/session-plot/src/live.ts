@@ -100,6 +100,7 @@ interface FileState {
   last: Last | null; // newest non-synthetic assistant message
   lastActivity: number; // epoch ms, newest timestamp seen
   firstActivity: number; // epoch ms, oldest timestamp seen (0 when none)
+  transcript: string; // absolute path of this JSONL file (a Bash example's transcript)
   bash: BashPairer; // pairs Bash tool calls with their results across reads; reset with the file
   bashSpans: BashSpan[]; // completed Bash spans of the last DAY (pruned in prune)
   anon: number;
@@ -468,7 +469,8 @@ export class LiveIndex extends EventEmitter {
       last: null,
       lastActivity: 0,
       firstActivity: 0,
-      bash: createBashPairer({ sessionId: loc.sessionId, agentId: loc.agentId }),
+      transcript: path,
+      bash: createBashPairer({ sessionId: loc.sessionId, agentId: loc.agentId, transcript: path }),
       bashSpans: [],
       anon: 0,
       label: loc.agentId ?? "main",
@@ -506,7 +508,7 @@ export class LiveIndex extends EventEmitter {
       st.last = null;
       st.lastActivity = 0;
       st.firstActivity = 0;
-      st.bash = createBashPairer({ sessionId: st.sessionId, agentId: st.agentId });
+      st.bash = createBashPairer({ sessionId: st.sessionId, agentId: st.agentId, transcript: st.transcript });
       st.bashSpans = [];
       st.anon = 0;
       st.custom = undefined;

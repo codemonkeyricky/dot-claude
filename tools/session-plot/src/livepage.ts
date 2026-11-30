@@ -1,6 +1,8 @@
 // Browser client for /live. No external libraries; the charts are hand-built SVG.
 import { isTokenKind, minuteTokens, minuteTokenTotal, TOKEN_KIND_LABELS, tokensOf, type TokenKind } from "./tokens";
 import type { BashCall, BashGroup, LiveBashStats, LiveBranches, LiveMinute, LiveSession, LiveSnapshot } from "./types";
+import { fmtBashMs, investigationPrompt } from "./bashprompt";
+import { UNATTRIBUTED } from "./bashstats";
 import { AXIS_W, compressAxis } from "./livebranches";
 import { fmtOutPerUsd, outPerUsd } from "./cost";
 import { stableOrder } from "./order";
@@ -397,13 +399,11 @@ function bashOf(s: LiveSnapshot): LiveBashStats | undefined {
   return (s as SnapWithBash).bash ?? undefined;
 }
 
-// A duration for the panel: 45 s, 12 min, 4.1 h.
-function fmtBashMs(ms: number): string {
-  const sec = Math.max(0, ms / 1000);
-  if (sec < 60) return `${Math.round(sec)} s`;
-  if (sec < 3600) return `${Math.round(sec / 60)} min`;
-  return `${(sec / 3600).toFixed(1)} h`;
-}
+// "Copy for investigation": the copied group key shows "Copied" for COPIED_MS. The state lives outside the
+// panel HTML, so a re-render inside that window keeps the label.
+const COPIED_MS = 2000;
+let copiedKey: string | null = null;
+let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 
 const BASH_CHIP_TITLE = "share of this session's active time with at least one Bash command running";
 const BASH_STALLED_NOTE = "These ran past their timeout, probably machine sleep or a stall. They are left out of totals.";
@@ -442,20 +442,27 @@ function callHtml(c: BashCall, s: LiveSnapshot, titles: Map<string, string>): st
 }
 
 // One command key: a bar of run and wait time on the scale of the largest group, then the counts.
-function groupHtml(g: BashGroup, max: number): string {
+// index is the group's place in the snapshot: the copy button carries it, never the key or command text.
+function groupHtml(g: BashGroup, max: number, index: number): string {
   const runW = max > 0 ? (g.runMs / max) * 100 : 0;
   const waitW = max > 0 ? (g.waitMs / max) * 100 : 0;
   const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
   const parts = [plural(g.count, "run"), `p50 ${fmtBashMs(g.p50)}`, `max ${fmtBashMs(g.max)}`, plural(g.errors, "error")];
   if (g.capped > 0) parts.push(`${g.capped} hit time limit`);
   const split = `running ${fmtBashMs(g.runMs)} · waiting on it ${fmtBashMs(g.waitMs)}`;
+  const copy =
+    g.key === UNATTRIBUTED
+      ? ""
+      : `<button type="button" class="bash-copy" data-copy-group="${index}">${
+          copiedKey === g.key ? "Copied" : "Copy for investigation"
+        }</button>`;
   return (
     `<div class="bash-group" title="${esc(g.sample)}">` +
     `<div class="bash-head"><span class="bash-key">${esc(g.key)}</span>` +
     `<span class="bash-total mono">${fmtBashMs(g.totalMs)}</span></div>` +
     `<div class="bash-bar" title="${esc(split)}"><i class="bash-seg-run" style="width:${runW.toFixed(2)}%"></i>` +
     `<i class="bash-seg-wait" style="width:${waitW.toFixed(2)}%"></i></div>` +
-    `<div class="muted small bash-meta">${esc(parts.join(" · "))}</div>` +
+    `<div class="bash-foot"><div class="muted small bash-meta">${esc(parts.join(" · "))}</div>${copy}</div>` +
     `</div>`
   );
 }
@@ -466,7 +473,72 @@ function groupsHtml(groups: BashGroup[]): string {
   const legend =
     `<div class="bash-legend small muted"><span><i class="sw bash-seg-run"></i>running</span>` +
     `<span><i class="sw bash-seg-wait"></i>waiting on it</span></div>`;
-  return legend + groups.map((g) => groupHtml(g, max)).join("");
+  return legend + groups.map((g, i) => groupHtml(g, max, i)).join("");
+}
+
+// Fallback when the clipboard is unavailable or refuses: the text sits in a selected read-only textarea
+// in a box outside the panel's HTML, so the panel's re-render does not remove it.
+function showCopyFallback(text: string): void {
+  const box = $<HTMLElement>("bashCopy");
+  box.replaceChildren();
+  const note = document.createElement("p");
+  note.className = "muted small bash-note";
+  note.textContent = "Copying is not available here. The text is selected below: copy it by hand.";
+  const area = document.createElement("textarea");
+  area.className = "bash-copy-text";
+  area.readOnly = true;
+  area.rows = 10;
+  area.value = text;
+  const hide = document.createElement("button");
+  hide.type = "button";
+  hide.className = "bash-copy-hide";
+  hide.textContent = "Hide";
+  hide.addEventListener("click", () => {
+    box.hidden = true;
+    box.replaceChildren();
+  });
+  box.append(note, area, hide);
+  box.hidden = false;
+  area.focus();
+  area.select();
+}
+
+// Shows "Copied" for the group and re-renders; clears the label after COPIED_MS.
+function markCopied(key: string): void {
+  copiedKey = key;
+  if (copiedTimer !== undefined) clearTimeout(copiedTimer);
+  copiedTimer = setTimeout(() => {
+    copiedKey = null;
+    copiedTimer = undefined;
+    if (snap) renderBash(snap);
+  }, COPIED_MS);
+  if (snap) renderBash(snap);
+}
+
+// Builds the prompt from the latest snapshot at click time and copies it.
+function copyInvestigation(btn: HTMLElement): void {
+  const g = snap ? bashOf(snap)?.groups[Number(btn.dataset.copyGroup)] : undefined;
+  if (!g || g.key === UNATTRIBUTED) return;
+  const text = investigationPrompt(g);
+  const clip = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+  if (!clip || typeof clip.writeText !== "function") {
+    showCopyFallback(text);
+    return;
+  }
+  let written: Promise<void>;
+  try {
+    written = clip.writeText(text);
+  } catch {
+    showCopyFallback(text);
+    return;
+  }
+  written.then(
+    () => {
+      $<HTMLElement>("bashCopy").hidden = true;
+      markCopied(g.key);
+    },
+    () => showCopyFallback(text),
+  );
 }
 
 function slowestHtml(calls: BashCall[], s: LiveSnapshot, titles: Map<string, string>): string {
@@ -1000,6 +1072,11 @@ cardsEl.addEventListener("click", (e) => {
 // The stalled list's toggle. A keyboard press rebuilds the panel, so focus goes back to the new toggle.
 const bashEl = $<HTMLElement>("bash");
 bashEl.addEventListener("click", (e) => {
+  const copy = (e.target as Element | null)?.closest?.("button.bash-copy");
+  if (copy) {
+    copyInvestigation(copy as HTMLElement);
+    return;
+  }
   const btn = (e.target as Element | null)?.closest?.("button.bash-toggle");
   if (!btn) return;
   stalledOpen = !stalledOpen;

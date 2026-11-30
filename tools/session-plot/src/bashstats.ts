@@ -1,8 +1,8 @@
 // Pure module (no fs, no DOM): Bash tool calls from Claude Code transcripts are paired into timed
 // spans, keyed by command, classified as run or wait, and aggregated. Safe to bundle for the browser.
-import type { BashCall, BashGroup, BashKind, BashSessionStats, LiveBashStats } from "./types";
+import type { BashCall, BashExample, BashGroup, BashKind, BashSessionStats, LiveBashStats } from "./types";
 
-export type { BashCall, BashGroup, BashKind, BashSessionStats, LiveBashStats } from "./types";
+export type { BashCall, BashExample, BashGroup, BashKind, BashSessionStats, LiveBashStats } from "./types";
 
 export interface BashSpan {
   sessionId: string;
@@ -12,6 +12,10 @@ export interface BashSpan {
   end: number; // epoch ms, tool_result line
   ms: number;
   cmd: string; // first 500 chars of the command (classification used the full command)
+  cmdFull: string; // first EXAMPLE_CMD_MAX chars, kept for a group's example (see exampleOf)
+  cmdTruncated: boolean; // the command was longer than cmdFull
+  cwd: string | null; // top-level "cwd" of the transcript line that carries the tool_use
+  transcript: string | null; // absolute path of the JSONL file (BashPairMeta.transcript)
   key: string;
   isError: boolean;
   bg: boolean; // run_in_background: excluded from all duration totals
@@ -24,6 +28,7 @@ export interface BashSpan {
 export interface BashPairMeta {
   sessionId: string;
   agentId: string | null; // null = main session
+  transcript?: string | null; // absolute path of the JSONL file being paired
 }
 
 export interface BashPairer {
@@ -43,6 +48,8 @@ const DEFAULT_TOOL_TIMEOUT_MS = 120_000;
 const GAP_SLACK_MS = 60_000;
 const CAP_FRACTION = 0.95;
 const CMD_MAX = 500;
+// Longest command kept for a group's example (re-runnable text). Spans keep this much each; see the memory note in the report.
+export const EXAMPLE_CMD_MAX = 2000;
 const KEY_MAX = 160;
 const PENDING_CAP = 200;
 const LAUNCH_CAP = 20;
@@ -511,6 +518,7 @@ function resultText(c: unknown): string {
 
 interface Pending {
   start: number;
+  cwd: string | null;
   cmd: string;
   key: string;
   kind: BashKind;
@@ -527,6 +535,17 @@ export function createBashPairer(meta: BashPairMeta): BashPairer {
   const seen = new Set<string>();
   const launches: Launch[] = [];
   const history: Launch[] = [];
+  const transcript = meta.transcript ?? null;
+  // One string per distinct cwd, so spans share it instead of each keeping a copy.
+  const cwds = new Map<string, string>();
+  const internCwd = (c: string | null): string | null => {
+    if (c === null) return null;
+    const hit = cwds.get(c);
+    if (hit !== undefined) return hit;
+    if (cwds.size >= 64) cwds.clear();
+    cwds.set(c, c);
+    return c;
+  };
 
   const remember = (id: string): void => {
     seen.add(id);
@@ -536,7 +555,7 @@ export function createBashPairer(meta: BashPairMeta): BashPairer {
     }
   };
 
-  const startCall = (id: string, input: Record<string, unknown>, ts: number): void => {
+  const startCall = (id: string, input: Record<string, unknown>, ts: number, cwd: string | null): void => {
     if (seen.has(id) || pending.has(id)) return; // streamed duplicates: keep the first tool_use
     remember(id);
     const cmd = typeof input.command === "string" ? input.command : "";
@@ -562,7 +581,7 @@ export function createBashPairer(meta: BashPairMeta): BashPairer {
       history.push({ key: info.key, paths, names: detachedNames(clean) });
     }
     if (history.length > HISTORY_CAP) history.shift();
-    pending.set(id, { start: ts, cmd, key, kind, waitsOn, bg, timeoutMs, wrapperMs: wrapperTimeoutsMs(cmd) });
+    pending.set(id, { start: ts, cwd: internCwd(cwd), cmd, key, kind, waitsOn, bg, timeoutMs, wrapperMs: wrapperTimeoutsMs(cmd) });
     if (pending.size > PENDING_CAP) {
       const first = pending.keys().next();
       if (!first.done) pending.delete(first.value);
@@ -584,6 +603,10 @@ export function createBashPairer(meta: BashPairMeta): BashPairer {
       end,
       ms,
       cmd: p.cmd.slice(0, CMD_MAX),
+      cmdFull: p.cmd.slice(0, EXAMPLE_CMD_MAX),
+      cmdTruncated: p.cmd.length > EXAMPLE_CMD_MAX,
+      cwd: p.cwd,
+      transcript,
       key: p.key,
       isError: item.is_error === true,
       bg: p.bg,
@@ -611,7 +634,7 @@ export function createBashPairer(meta: BashPairMeta): BashPairer {
           if (!item) continue;
           if (rec.type === "assistant") {
             if (item.type !== "tool_use" || item.name !== "Bash" || typeof item.id !== "string") continue;
-            startCall(item.id, asRecord(item.input) ?? {}, ts);
+            startCall(item.id, asRecord(item.input) ?? {}, ts, typeof rec.cwd === "string" ? rec.cwd : null);
           } else if (rec.type === "user") {
             if (item.type !== "tool_result" || typeof item.tool_use_id !== "string") continue;
             const p = pending.get(item.tool_use_id);
@@ -649,6 +672,22 @@ function percentile(sorted: readonly number[], p: number): number {
   return sorted[idx] ?? 0;
 }
 
+// The example of a group: where the span ran, with its command up to EXAMPLE_CMD_MAX chars.
+function exampleOf(s: BashSpan): BashExample {
+  return {
+    cwd: s.cwd,
+    transcript: s.transcript,
+    sessionId: s.sessionId,
+    agentId: s.agentId,
+    start: s.start,
+    ms: s.ms,
+    capped: s.capped,
+    kind: s.kind,
+    cmd: s.cmdFull,
+    cmdTruncated: s.cmdTruncated,
+  };
+}
+
 // Groups by key, sorted by totalMs desc. Background and gap spans are left out. A wait span with
 // waitsOn is charged to that key's waitMs; a wait span without one goes to UNATTRIBUTED.
 export function aggregate(spans: readonly BashSpan[]): BashGroup[] {
@@ -676,6 +715,7 @@ export function aggregate(spans: readonly BashSpan[]): BashGroup[] {
     for (const s of g.waits) wait += s.ms;
     for (const s of g.runs) if (!slowest || s.ms > slowest.ms) slowest = s;
     if (!slowest) for (const s of g.waits) if (!slowest || s.ms > slowest.ms) slowest = s;
+    if (!slowest) return; // a group always holds at least one span
     groups.push({
       key,
       count: g.runs.length,
@@ -687,7 +727,8 @@ export function aggregate(spans: readonly BashSpan[]): BashGroup[] {
       max: runMs.length > 0 ? (runMs[runMs.length - 1] ?? 0) : 0,
       errors: g.runs.filter((s) => s.isError).length,
       capped: g.runs.filter((s) => s.capped).length,
-      sample: slowest ? slowest.cmd : "",
+      sample: slowest.cmd,
+      example: exampleOf(slowest),
     });
   });
   groups.sort((a, b) => b.totalMs - a.totalMs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));

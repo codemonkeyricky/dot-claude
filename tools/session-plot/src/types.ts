@@ -174,7 +174,22 @@ export interface BashGroup {
   max: number; // longest run call
   errors: number; // run calls with is_error
   capped: number; // run calls flagged capped
-  sample: string; // cmd of the slowest call in the group
+  sample: string; // cmd of the slowest call in the group (500 chars)
+  example: BashExample; // the slowest run, or the longest wait charged to the group when it has no run
+}
+
+// The example call of a group: where it ran, so an investigation prompt can point at it.
+export interface BashExample {
+  cwd: string | null; // top-level "cwd" of the transcript line that carries the Bash tool_use
+  transcript: string | null; // absolute path of the JSONL file the call came from (the subagent file for subagents)
+  sessionId: string;
+  agentId: string | null; // null = main session
+  start: number; // epoch ms, tool_use line
+  ms: number;
+  capped: boolean; // at a time limit: ms is a floor
+  kind: BashKind; // "wait" when the group has no run and this is its longest wait
+  cmd: string; // up to 2000 chars (the 500-char limit of BashCall does not apply here)
+  cmdTruncated: boolean; // cmd was cut at 2000 chars
 }
 
 export interface BashSessionStats {

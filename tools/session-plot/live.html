@@ -224,6 +224,16 @@
   .bash-seg-run { background: var(--m2); }
   .bash-seg-wait { background: var(--m5); }
   .bash-meta { min-width: 0; overflow-wrap: anywhere; }
+  /* Group footer: the meta line, then the "Copy for investigation" button. Wraps on narrow windows. */
+  .bash-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; min-width: 0; }
+  .bash-foot .bash-meta { flex: 1 1 12em; }
+  .bash-copy { flex: 0 0 auto; min-height: 32px; padding: 4px 10px; border: 1px solid var(--grid); border-radius: 6px; background: var(--panel); color: var(--fg); font: inherit; font-size: 12px; cursor: pointer; }
+  .bash-copy:hover { border-color: var(--muted); }
+  .bash-copy:focus-visible, .bash-copy-hide:focus-visible, .bash-copy-text:focus-visible { outline: 2px solid var(--m1); outline-offset: 2px; }
+  .bash-copy-box { min-width: 0; margin: 8px 0; }
+  .bash-copy-text { display: block; box-sizing: border-box; width: 100%; min-width: 0; padding: 6px; border: 1px solid var(--grid); border-radius: 6px; background: var(--panel); color: var(--fg); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; resize: vertical; }
+  .bash-copy-hide { display: block; min-height: 32px; margin-top: 4px; padding: 4px 0; border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; }
+  .bash-copy-hide:hover { color: var(--fg); }
   .bash-sub { font-size: 13px; margin: 12px 0 4px; }
   .bash-list { margin: 0; padding: 0; list-style: none; min-width: 0; }
   .bash-call { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 6px 0; border-top: 1px dashed var(--grid); min-width: 0; font-size: 13px; }
@@ -283,6 +293,7 @@
   <div id="bashPanel" hidden>
     <h2>Commands (24 h)</h2>
     <section id="bash" class="bash" aria-label="Bash commands, last 24 hours"></section>
+    <div id="bashCopy" class="bash-copy-box" hidden></div>
   </div>
 
   <h2>Sessions (last 24 h)</h2>

@@ -177,3 +177,58 @@ test("the snapshot carries bash.groups and bash.perSession for the session", () 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a group's example carries the cwd and the subagent transcript path of its slowest call", () => {
+  const { root, dir, file } = fixture();
+  const subDir = join(dir, SID, "subagents");
+  mkdirSync(subDir, { recursive: true });
+  // walk() finds sessions through their main transcript, so an (empty) main file sits beside the subagents.
+  writeFileSync(file, "");
+  const subFile = join(subDir, `agent-${AGENT}.jsonl`);
+  const idx = new LiveIndex(root);
+  try {
+    const now = Date.now();
+    // The tool_use line carries the top-level cwd field, as transcript lines do.
+    const use =
+      JSON.stringify({
+        type: "assistant",
+        timestamp: iso(now - 30_000),
+        cwd: "/home/example/work/app",
+        uuid: "u-s2",
+        message: { id: "msg-s2", model: MODEL, content: [{ type: "tool_use", id: "s2", name: "Bash", input: { command: "node build.mjs" } }] },
+      }) + "\n";
+    writeFileSync(subFile, use + bashResult("s2", now - 20_000));
+    const ex = bashOf(idx.refreshNow()).groups[0]?.example;
+    assert.ok(ex, "the group has an example");
+    assert.equal(ex.cwd, "/home/example/work/app");
+    assert.equal(ex.transcript, subFile);
+    assert.equal(ex.sessionId, SID);
+    assert.equal(ex.agentId, AGENT);
+    assert.equal(ex.kind, "run");
+    assert.equal(ex.cmd, "node build.mjs");
+    assert.equal(ex.cmdTruncated, false);
+  } finally {
+    idx.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a group's example keeps up to 2000 characters of its command and marks a longer one as truncated", () => {
+  const { root, file } = fixture();
+  const idx = new LiveIndex(root);
+  try {
+    const now = Date.now();
+    const long = "echo " + "y".repeat(2500);
+    writeFileSync(file, bashUse("l1", long, now - MINUTE) + bashResult("l1", now - MINUTE + 1000));
+    const ex = bashOf(idx.refreshNow()).groups[0]?.example;
+    assert.ok(ex, "the group has an example");
+    assert.equal(ex.cmd.length, 2000);
+    assert.equal(ex.cmd, long.slice(0, 2000));
+    assert.equal(ex.cmdTruncated, true);
+    // The 500-char sample is unchanged.
+    assert.equal(bashOf(idx.refreshNow()).groups[0]?.sample.length, 500);
+  } finally {
+    idx.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
