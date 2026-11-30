@@ -1,6 +1,6 @@
 // Browser client for /live. No external libraries; the charts are hand-built SVG.
 import { isTokenKind, minuteTokens, minuteTokenTotal, TOKEN_KIND_LABELS, tokensOf, type TokenKind } from "./tokens";
-import type { LiveBranches, LiveMinute, LiveSession, LiveSnapshot } from "./types";
+import type { LiveBranches, LiveMinute, LiveSession, LiveSnapshot, LiveTask } from "./types";
 import { AXIS_W, compressAxis } from "./livebranches";
 import { fmtOutPerUsd, outPerUsd } from "./cost";
 import { stableOrder } from "./order";
@@ -31,6 +31,15 @@ let tokenKind: TokenKind = loadTokenKind();
 // Sessions whose active-subagent list is expanded. Stored as a JSON array of session ids in localStorage.
 const SUBS_KEY = "session-plot.subsOpen";
 let subsOpen: Set<string> = loadSubsOpen();
+// Sessions whose full task list is expanded. Stored as a JSON array of session ids in localStorage.
+const TASKS_KEY = "session-plot.tasksOpen";
+let tasksOpen: Set<string> = loadTasksOpen();
+// Task lists from /api/live/tasks per session id, and the fetch state (see fetchTasks).
+const tasksBySession = new Map<string, LiveTask[]>();
+const tasksFailed = new Set<string>();
+const tasksBusy = new Set<string>();
+const tasksFetchedAt = new Map<string, number>();
+const TASKS_GAP_MS = 3000;
 // Rendered card node and the HTML it was built from, per session id (see renderCards).
 const cardEls = new Map<string, HTMLElement>();
 const cardHtmls = new Map<string, string>();
@@ -150,6 +159,23 @@ function loadSubsOpen(): Set<string> {
 function saveSubsOpen(): void {
   try {
     localStorage.setItem(SUBS_KEY, JSON.stringify([...subsOpen]));
+  } catch {
+    // Not persisted; the expansion still applies until the page reloads.
+  }
+}
+
+function loadTasksOpen(): Set<string> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(TASKS_KEY) ?? "[]");
+    return new Set(Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveTasksOpen(): void {
+  try {
+    localStorage.setItem(TASKS_KEY, JSON.stringify([...tasksOpen]));
   } catch {
     // Not persisted; the expansion still applies until the page reloads.
   }
@@ -413,6 +439,8 @@ function renderCards(s: LiveSnapshot): void {
   cardOrder = stableOrder(cardOrder, s.sessions);
   const byId = new Map(s.sessions.map((x) => [x.id, x] as const));
   const ordered = cardOrder.map((id) => byId.get(id)!);
+  // Scroll position of each replaced task panel, put back after the cards are placed.
+  const keepScroll = new Map<string, number>();
   ordered.forEach((x, idx) => {
     const html = cardHtml(x, s.now);
     let el = cardEls.get(x.id);
@@ -424,6 +452,8 @@ function renderCards(s: LiveSnapshot): void {
       const active = document.activeElement as HTMLElement | null;
       const focusSel = active && el.contains(active) && (active.tagName === "BUTTON" || active.tagName === "A") ? focusSelectorOf(active) : null;
       if (focusSel) refocus = { id: x.id, sel: focusSel };
+      const panel = el.querySelector<HTMLElement>(".card-tasks");
+      if (panel) keepScroll.set(x.id, panel.scrollTop);
       const fresh = parseCard(html);
       el.replaceWith(fresh);
       el = fresh;
@@ -440,6 +470,10 @@ function renderCards(s: LiveSnapshot): void {
   for (const child of [...grid.children]) if (!current.has(child)) child.remove();
   // Every card built here starts with an empty last-activity text. Fill it now, so a re-render
   // from the kind chart or a toggle does not leave it blank until the next one-second tick.
+  for (const [id, top] of keepScroll) {
+    const panel = cardEls.get(id)?.querySelector<HTMLElement>(".card-tasks");
+    if (panel) panel.scrollTop = top;
+  }
   tick();
   if (refocus) {
     const r: { id: string; sel: string } = refocus;
@@ -451,6 +485,7 @@ function renderCards(s: LiveSnapshot): void {
 function focusSelectorOf(el: HTMLElement): string | null {
   if (el.classList.contains("subs-toggle")) return ".subs-toggle";
   if (el.classList.contains("card-link")) return ".card-link";
+  if (el.classList.contains("tasks-toggle")) return ".tasks-toggle";
   return null;
 }
 
@@ -646,6 +681,54 @@ function branchesBlock(x: LiveSession, now: number): string {
   );
 }
 
+const TASK_STATUS_LABEL: Record<LiveTask["status"], string> = {
+  pending: "pending",
+  in_progress: "in progress",
+  completed: "done",
+};
+
+// The expanded task panel. It depends on the fetched data only (never on the snapshot time): the
+// "updated" text is a span that tick() fills in.
+function tasksBlock(id: string): string {
+  const list = tasksBySession.get(id);
+  if (!list) {
+    const msg = tasksFailed.has(id) ? "Could not load tasks." : "Loading tasks…";
+    return `<div class="card-tasks"><p class="muted small">${msg}</p></div>`;
+  }
+  if (list.length === 0) {
+    return `<div class="card-tasks"><p class="muted small">No tasks recorded for this session.</p></div>`;
+  }
+  const count = (st: LiveTask["status"]): number => list.filter((t) => t.status === st).length;
+  const byId = new Map(list.map((t) => [t.id, t] as const));
+  const items = list.map((t) => {
+    // Blockers count only when they are in this list and not yet completed.
+    const blockers = t.blockedBy.filter((b) => {
+      const dep = byId.get(b);
+      return dep !== undefined && dep.status !== "completed";
+    });
+    const meta = [
+      t.owner ? `owner ${esc(t.owner)}` : "",
+      blockers.length > 0 ? `blocked by ${blockers.map((b) => `#${esc(b)}`).join(", ")}` : "",
+      `<span class="task-ago" data-updated="${t.updatedMs}"></span>`,
+    ]
+      .filter((s) => s !== "")
+      .join(" · ");
+    const desc = t.description ? ` title="${esc(t.description)}"` : "";
+    return (
+      `<li class="task task-${esc(t.status)}">` +
+      `<span class="task-chip">${TASK_STATUS_LABEL[t.status]}</span> ` +
+      `<span class="task-id">#${esc(t.id)}</span> ` +
+      `<span class="task-subject"${desc}>${esc(t.subject)}</span> ` +
+      `<span class="task-meta muted">${meta}</span></li>`
+    );
+  });
+  const n = list.length;
+  const head =
+    `${n} task${n === 1 ? "" : "s"} · ${count("in_progress")} in progress · ` +
+    `${count("pending")} pending · ${count("completed")} done`;
+  return `<div class="card-tasks"><p class="tasks-head muted small">${head}</p><ul class="tasks">${items.join("")}</ul></div>`;
+}
+
 function cardHtml(x: LiveSession, now: number): string {
   const hasMain = x.mainTurns > 0;
   const pct = Math.min(100, (x.mainCtx / CTX_LIMIT) * 100);
@@ -694,6 +777,12 @@ function cardHtml(x: LiveSession, now: number): string {
       : `<button type="button" class="subs-toggle" aria-expanded="${String(subsOn)}">` +
         `${subsOn ? "▾" : "▸"} ${nSubs} active subagent${nSubs === 1 ? "" : "s"}</button>`;
   const subsBlock = subsOn ? `<div class="card-subs"><ul class="subs">${subs}</ul></div>` : "";
+  // The task toggle is always shown; the full task list is a full-width row under the card.
+  const tasksOn = tasksOpen.has(x.id);
+  const tasksToggle =
+    `<button type="button" class="tasks-toggle" aria-expanded="${String(tasksOn)}">` +
+    `${tasksOn ? "▾" : "▸"} tasks</button>`;
+  const tasksPanel = tasksOn ? tasksBlock(x.id) : "";
   const modelFull = x.mainModel ?? "main";
   const modelShort = modelFull.replace(/^claude-/, "");
   return (
@@ -702,7 +791,7 @@ function cardHtml(x: LiveSession, now: number): string {
     `<div class="card-main">` +
     `<a class="card-link" href="/?session=${encodeURIComponent(x.id)}&amp;live=1"><span class="ctitle" title="${esc(x.title)}">${esc(x.title)}</span></a>` +
     `<div class="muted small card-meta">${esc(x.projectDir)} · <span class="ago"></span> · ${esc(counts)}</div>` +
-    toggle +
+    `<div class="card-toggles">${tasksToggle}${toggle}</div>` +
     `</div>` +
     branchesBlock(x, now) +
     `<div class="card-ctx">` +
@@ -712,6 +801,7 @@ function cardHtml(x: LiveSession, now: number): string {
     `</div>` +
     `<div class="card-figs">${figures}<div class="card-bars">${bars}</div></div>` +
     subsBlock +
+    tasksPanel +
     `</div>`
   );
 }
@@ -724,6 +814,9 @@ function tick(): void {
     el.classList.toggle("is-live", sec < LIVE_SEC);
     const ago = el.querySelector(".ago");
     if (ago) ago.textContent = `last activity ${agoText(sec)}`;
+  });
+  document.querySelectorAll<HTMLElement>(".task-ago[data-updated]").forEach((el) => {
+    el.textContent = `updated ${agoText((now - Number(el.dataset.updated)) / 1000)}`;
   });
 }
 
@@ -764,6 +857,7 @@ function render(s: LiveSnapshot): void {
   renderTokens(s);
   renderReadout(s);
   renderCards(s);
+  refreshOpenTasks(s);
   tick();
 }
 
@@ -826,11 +920,57 @@ function setSubsOpen(id: string, open: boolean, keyboard: boolean): void {
   if (keyboard) cardEls.get(id)?.querySelector<HTMLButtonElement>(".subs-toggle")?.focus();
 }
 
-// One delegated listener on the cards container handles the subagent toggle of every card.
-function controlOf(e: Event): string | null {
-  const btn = (e.target as Element | null)?.closest?.("button.subs-toggle") as HTMLButtonElement | null;
+// The session id of the card whose button (matched by selector) the event came from, or null.
+function buttonCardId(e: Event, selector: string): string | null {
+  const btn = (e.target as Element | null)?.closest?.(selector);
   const id = btn?.closest?.(".card")?.getAttribute("data-id");
   return btn && id ? id : null;
+}
+
+// Loads a session's task list. One request per session at a time, and a new one at most every
+// TASKS_GAP_MS. A changed list re-renders the cards; a failed request keeps the last list.
+async function fetchTasks(id: string): Promise<void> {
+  const at = Date.now();
+  if (tasksBusy.has(id) || at - (tasksFetchedAt.get(id) ?? 0) < TASKS_GAP_MS) return;
+  tasksBusy.add(id);
+  tasksFetchedAt.set(id, at);
+  try {
+    const res = await fetch(`/api/live/tasks?session=${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = (await res.json()) as { tasks?: LiveTask[] };
+    const next = Array.isArray(body.tasks) ? body.tasks : [];
+    const prev = tasksBySession.get(id);
+    const wasFailed = tasksFailed.delete(id);
+    if (prev === undefined || wasFailed || JSON.stringify(prev) !== JSON.stringify(next)) {
+      tasksBySession.set(id, next);
+      if (snap) renderCards(snap);
+    }
+  } catch {
+    // Keeps the last list. With none yet, the panel says it could not load.
+    if (!tasksBySession.has(id) && !tasksFailed.has(id)) {
+      tasksFailed.add(id);
+      if (snap) renderCards(snap);
+    }
+  } finally {
+    tasksBusy.delete(id);
+  }
+}
+
+// Fetches the open task lists of the sessions in a snapshot (on each snapshot and on a timer).
+function refreshOpenTasks(s: LiveSnapshot): void {
+  const live = new Set(s.sessions.map((x) => x.id));
+  for (const id of tasksOpen) if (live.has(id)) void fetchTasks(id);
+}
+
+function setTasksOpen(id: string, open: boolean, keyboard: boolean): void {
+  if (tasksOpen.has(id) === open) return;
+  if (open) tasksOpen.add(id);
+  else tasksOpen.delete(id);
+  saveTasksOpen();
+  if (open) void fetchTasks(id);
+  if (snap) renderCards(snap);
+  // A keyboard press replaces the tasks toggle it came from, so put focus back on the new one.
+  if (keyboard) cardEls.get(id)?.querySelector<HTMLButtonElement>(".tasks-toggle")?.focus();
 }
 
 const cardsEl = $<HTMLElement>("cards");
@@ -854,7 +994,7 @@ function releaseHold(): void {
 // container, so no toggle happens. Nothing here calls preventDefault, so scrolling still works.
 cardsEl.addEventListener("pointerdown", (e) => {
   if (e.pointerType === "mouse" && e.button !== 0) return;
-  const id = controlOf(e);
+  const id = buttonCardId(e, "button.subs-toggle") ?? buttonCardId(e, "button.tasks-toggle");
   if (!id) return;
   if (held) releaseHold();
   held = { id, timer: setTimeout(releaseHold, HOLD_MS) };
@@ -864,11 +1004,29 @@ cardsEl.addEventListener("pointerdown", (e) => {
 });
 // The only action. Mouse, touch tap, and keyboard Enter or Space all end in click. Keyboard
 // activation has detail 0 and keeps the focus restore.
+// A click on a card's row body (not a link, a button, or the open task panel, and not the end of a
+// text selection) toggles its task list too.
 cardsEl.addEventListener("click", (e) => {
-  const id = controlOf(e);
-  if (!id) return;
-  setSubsOpen(id, !subsOpen.has(id), e.detail === 0);
+  const subsId = buttonCardId(e, "button.subs-toggle");
+  if (subsId) {
+    setSubsOpen(subsId, !subsOpen.has(subsId), e.detail === 0);
+    return;
+  }
+  const tasksId = buttonCardId(e, "button.tasks-toggle");
+  if (tasksId) {
+    setTasksOpen(tasksId, !tasksOpen.has(tasksId), e.detail === 0);
+    return;
+  }
+  const target = e.target as Element | null;
+  const id = target?.closest?.(".card")?.getAttribute("data-id");
+  if (!id || target?.closest?.("a, button, .card-tasks")) return;
+  if ((window.getSelection()?.toString() ?? "") !== "") return;
+  setTasksOpen(id, !tasksOpen.has(id), false);
 });
 
 setInterval(tick, 1000);
+// Open task panels refresh on their own too, so a change with no snapshot still shows.
+setInterval(() => {
+  if (snap) refreshOpenTasks(snap);
+}, 5000);
 connect();

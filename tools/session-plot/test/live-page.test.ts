@@ -8,7 +8,10 @@ import { fileURLToPath } from "node:url";
 // the chart (for example ".seg" width collapses the bars).
 const CHART_CLASSES = ["grid", "tick", "seg", "col", "sel"];
 // Class names used by the session cards. None may be a chart class.
-const CARD_CLASSES = ["card", "card-main", "card-meta", "card-ctx", "card-figs", "card-subs", "card-link", "ctitle", "dot", "ago"];
+const CARD_CLASSES = [
+  "card", "card-main", "card-meta", "card-ctx", "card-figs", "card-subs", "card-link", "ctitle", "dot", "ago",
+  "card-tasks", "card-toggles", "tasks", "task-chip",
+];
 
 function liveCss(): string {
   const here = dirname(fileURLToPath(import.meta.url));
@@ -61,4 +64,25 @@ test("the card title clamps to two lines and is not forced onto one line", () =>
   const css = liveCss();
   assert.match(css, /\.ctitle \{[^}]*-webkit-line-clamp: 2/);
   assert.doesNotMatch(css, /\.card-meta, \.ctitle/);
+});
+
+// The title link no longer stretches over the whole row: a click on the row body toggles the task list.
+test("the title link has no full-row overlay", () => {
+  assert.doesNotMatch(liveCss(), /\.card-link::after/);
+});
+
+// The task list is a full-width row under the card, and it has its own page-level styles.
+test("live.html styles the full-width task panel", () => {
+  const css = liveCss();
+  assert.match(css, /\.card-tasks \{[^}]*grid-column: 1 \/ -1/);
+  assert.match(css, /\.card-tasks \{[^}]*max-height: 60vh/);
+  assert.match(css, /\.tasks-toggle \{/);
+});
+
+// The open state is stored under its own key, and the tasks come from the server's task endpoint.
+test("livepage.ts stores the open task lists and fetches them from /api/live/tasks", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(join(here, "..", "src", "livepage.ts"), "utf8");
+  assert.match(src, /"session-plot\.tasksOpen"/);
+  assert.match(src, /\/api\/live\/tasks\?session=/);
 });
