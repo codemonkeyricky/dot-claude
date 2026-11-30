@@ -467,13 +467,33 @@ function groupHtml(g: BashGroup, max: number, index: number): string {
   );
 }
 
+// The unattributed wait group: its total wait time and a plain explanation. No runs, no copy button, and its
+// bar is clamped to the full width so a large value cannot squash the script bars.
+function unattributedHtml(g: BashGroup, max: number): string {
+  const note = "waiting that couldn't be tied to a script";
+  const waitW = max > 0 ? Math.min(100, (g.waitMs / max) * 100) : 100;
+  return (
+    `<div class="bash-group bash-unattributed">` +
+    `<div class="bash-head"><span class="bash-key">${esc(g.key)}</span>` +
+    `<span class="bash-total mono">${fmtBashMs(g.waitMs)}</span></div>` +
+    `<div class="bash-bar" title="${esc(note)}"><i class="bash-seg-wait" style="width:${waitW.toFixed(2)}%"></i></div>` +
+    `<div class="bash-foot"><div class="muted small bash-meta">${esc(note)}</div></div>` +
+    `</div>`
+  );
+}
+
+// Script groups first, scaled to the largest of them; the unattributed group comes last. Each script row keeps
+// its index in the snapshot's groups, which its copy button carries.
 function groupsHtml(groups: BashGroup[]): string {
   if (groups.length === 0) return `<p class="muted">No Bash calls in the last 24 h.</p>`;
-  const max = Math.max(0, ...groups.map((g) => g.totalMs));
+  const scripts = groups.map((g, i) => ({ g, i })).filter((x) => x.g.key !== UNATTRIBUTED);
+  const unattributed = groups.find((g) => g.key === UNATTRIBUTED);
+  const max = Math.max(0, ...scripts.map((x) => x.g.totalMs));
   const legend =
     `<div class="bash-legend small muted"><span><i class="sw bash-seg-run"></i>running</span>` +
     `<span><i class="sw bash-seg-wait"></i>waiting on it</span></div>`;
-  return legend + groups.map((g, i) => groupHtml(g, max, i)).join("");
+  const rows = scripts.map((x) => groupHtml(x.g, max, x.i)).join("");
+  return legend + rows + (unattributed ? unattributedHtml(unattributed, max) : "");
 }
 
 // Fallback when the clipboard is unavailable or refuses: the text sits in a selected read-only textarea

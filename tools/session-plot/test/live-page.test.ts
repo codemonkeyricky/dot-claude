@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import type { BashCall, BashGroup, LiveBashStats, LiveSession, LiveSnapshot } from "../src/types";
+import { UNATTRIBUTED } from "../src/bashstats";
 
 // The chart's SVG classes. A CSS rule that targets one of them outside ".chart" would restyle
 // the chart (for example ".seg" width collapses the bars).
@@ -376,4 +377,37 @@ test("no clipboard API: the fallback textarea shows at once", async () => {
   const box = doc().querySelector<HTMLElement>("#bashCopy")!;
   assert.equal(box.hidden, false);
   assert.equal(box.querySelector("textarea")?.readOnly, true);
+});
+
+test("the unattributed group renders after the script groups, with its wait total and an explanation only", async () => {
+  await livePage;
+  const unattributed = groupOf(UNATTRIBUTED, { count: 0, runMs: 0, waitMs: 600_000, totalMs: 600_000, p50: 0, p90: 0, max: 0, errors: 0 });
+  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload({ groups: [unattributed, groupOf("npm run gates")] })));
+  const rows = doc().querySelectorAll<HTMLElement>("#bash .bash-group");
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0]?.classList.contains("bash-unattributed"), false, "script first");
+  const last = rows[1]!;
+  assert.equal(last.classList.contains("bash-unattributed"), true, "unattributed last");
+  assert.ok(last.textContent?.includes("waiting that couldn't be tied to a script"));
+  assert.equal(last.textContent?.includes("runs"), false, "no run count");
+  assert.equal(last.textContent?.includes("p50"), false, "no percentiles");
+  assert.equal(last.querySelectorAll("button.bash-copy").length, 0);
+});
+
+test("bars scale to the largest script; the unattributed bar is clamped to full width", async () => {
+  await livePage;
+  // script max 180 s; unattributed 900 s would be 500% of that without the clamp
+  const unattributed = groupOf(UNATTRIBUTED, { count: 0, runMs: 0, waitMs: 900_000, totalMs: 900_000, p50: 0, p90: 0, max: 0, errors: 0 });
+  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload({ groups: [groupOf("npm run gates"), unattributed] })));
+  const rows = doc().querySelectorAll<HTMLElement>("#bash .bash-group");
+  assert.equal(rows[0]?.querySelector("i.bash-seg-run")?.getAttribute("style"), "width:66.67%");
+  assert.equal(rows[0]?.querySelector("i.bash-seg-wait")?.getAttribute("style"), "width:33.33%");
+  assert.equal(rows[1]?.querySelector("i.bash-seg-wait")?.getAttribute("style"), "width:100.00%");
+});
+
+test("copy buttons still carry the snapshot index when the unattributed group is listed first", async () => {
+  await livePage;
+  const unattributed = groupOf(UNATTRIBUTED, { count: 0, runMs: 0, waitMs: 60_000, totalMs: 60_000 });
+  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload({ groups: [unattributed, groupOf("npm test")] })));
+  assert.equal(doc().querySelector("#bash button.bash-copy")?.getAttribute("data-copy-group"), "1");
 });

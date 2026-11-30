@@ -77,12 +77,16 @@ const GIT_SETUP = new Set(["add", "status", "log", "diff", "show", "rev-parse", 
 const WAIT_PROGS = new Set([
   "sleep", "tail", "pgrep", "ps", "cat", "echo", "printf", "head", "wc", "cut", "sort", "uniq", "ls", "date",
   "grep", "[", "[[", "((", "test", "wait", "break", "continue", "true", "false", ":", "exit", "return",
+  "tr", "diff", "uptime", // read output only (report lines after a poll)
 ]);
 // Shell-state commands ignored when deciding run vs wait.
 const NEUTRAL = new Set(["cd", "export", "set", "unset", "source"]);
 // Heredoc operator <<WORD, <<-WORD, <<'WORD' (here-strings "<<<" excluded). The body is not a command.
 const HEREDOC_OP = /(?<!<)<<-?(['"]?)([A-Za-z_]\w*)\1/g;
 const HEREDOC_MARK = /(?<!<)<<-?['"]?[A-Za-z_]/;
+// `read -t N name < /dev/zero`: /dev/zero never ends the read, so the timeout N is the only exit. Used as a
+// sleep substitute in poll loops. A timed read from a pipe or a file is not this shape and stays a run.
+const TIMED_SLEEP = /(?:^|[\s'"(;&|])read\b[^'"\n;&|]*?-t\s*\d+(?:\.\d+)?[^'"\n;&|]*?<\s*\/dev\/zero(?![\w/.-])/;
 
 // ---- text helpers ----
 
@@ -385,14 +389,16 @@ function analyze(cmd: string): Analysis {
     const rest = stripLeading(stripHeredocs(cmd), []);
     let loop = false;
     let whileUntil = false;
-    const parts: { argv: string[]; heredoc: boolean; sep: string }[] = [];
+    const parts: { argv: string[]; heredoc: boolean; sep: string; sleep: boolean }[] = [];
     for (const seg of splitTop(rest)) {
       const w = segmentWords(seg.text);
       if (w.loop) {
         loop = true;
         if (w.loop !== "for") whileUntil = true;
       }
-      if (w.argv.length > 0) parts.push({ argv: w.argv, heredoc: HEREDOC_MARK.test(seg.text), sep: seg.sep });
+      if (w.argv.length > 0) {
+        parts.push({ argv: w.argv, heredoc: HEREDOC_MARK.test(seg.text), sep: seg.sep, sleep: TIMED_SLEEP.test(seg.text) });
+      }
     }
     const argvs = parts.map((p) => p.argv);
     const scripts: string[] = [];
@@ -403,9 +409,10 @@ function analyze(cmd: string): Analysis {
     let key = scripts.length > 0 ? scripts.slice(0, 3).join(" + ") : fallbackKey(argvs, rest);
     if (loop) key = `loop: ${key}`;
     key = key.slice(0, KEY_MAX);
-    const active = argvs.filter((a) => !NEUTRAL.has(progName(a[0] ?? "")));
-    const construct = whileUntil || argvs.some((a) => hasWaitConstruct(a));
-    const kind: BashKind = active.length > 0 && active.every((a) => isWaitArgv(a)) && construct ? "wait" : "run";
+    const active = parts.filter((p) => !NEUTRAL.has(progName(p.argv[0] ?? "")));
+    const construct = whileUntil || parts.some((p) => p.sleep || hasWaitConstruct(p.argv));
+    const kind: BashKind =
+      active.length > 0 && active.every((p) => p.sleep || isWaitArgv(p.argv)) && construct ? "wait" : "run";
     let launchKey: string | null = null;
     const launchNames: string[] = [];
     const allNames: string[] = [];
@@ -735,6 +742,14 @@ export function aggregate(spans: readonly BashSpan[]): BashGroup[] {
   return groups;
 }
 
+// The groups sent to the page: the top GROUPS_MAX script groups by total time, then the unattributed wait
+// group (if any) after them. It never takes a script's slot, and it is not cut by the limit.
+export function limitGroups(groups: readonly BashGroup[]): BashGroup[] {
+  const scripts = groups.filter((g) => g.key !== UNATTRIBUTED).slice(0, GROUPS_MAX);
+  const unattributed = groups.filter((g) => g.key === UNATTRIBUTED);
+  return [...scripts, ...unattributed];
+}
+
 // Union of [start, start+ms] over non-gap, non-bg spans, clipped to the window, as a share of it.
 export function busyShare(
   spans: readonly BashSpan[],
@@ -828,7 +843,7 @@ export function buildLiveBashStats(
     });
   });
   return {
-    groups: groups.slice(0, GROUPS_MAX),
+    groups: limitGroups(groups),
     slowest: timed.slice(0, SLOWEST_MAX).map(toCall),
     stalled: stalled.slice(0, STALLED_MAX).map(toCall),
     perSession,
