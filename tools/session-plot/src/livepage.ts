@@ -4,6 +4,7 @@ import type { LiveBranches, LiveMinute, LiveSession, LiveSnapshot, LiveTask } fr
 import { AXIS_W, compressAxis } from "./livebranches";
 import { fmtOutPerUsd, outPerUsd } from "./cost";
 import { stableOrder } from "./order";
+import { orderTasksForDisplay } from "./taskorder";
 
 const CTX_LIMIT = 200_000;
 const LIVE_SEC = 120;
@@ -700,7 +701,8 @@ function tasksBlock(id: string): string {
   }
   const count = (st: LiveTask["status"]): number => list.filter((t) => t.status === st).length;
   const byId = new Map(list.map((t) => [t.id, t] as const));
-  const items = list.map((t) => {
+  // Unfinished tasks first, then completed (newest first); see src/taskorder.ts.
+  const items = orderTasksForDisplay(list).map((t) => {
     // Blockers count only when they are in this list and not yet completed.
     const blockers = t.blockedBy.filter((b) => {
       const dep = byId.get(b);
