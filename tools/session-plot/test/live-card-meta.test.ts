@@ -366,15 +366,17 @@ function legendColours(): Map<string, string> {
 test("a model seen only today gets its own colour; existing colours stay; the legend lists every model", async () => {
   await loaded;
   const tok = (cost: number) => ({ cost, out: 1, in: 1, cacheWrite: 0, cacheRead: 0 });
-  const lastHour = { ...snapshot([]), perMinute: [{ t: T0 - 60_000, byModel: { "lh-model": tok(0.5) } }] };
-  const today = { ...withSub(session("cl1", 5_000)), byModel: [{ model: "today-only", cost: 1, tokens: tok(1) }] };
+  // Family names, so each model gets its family colour (colours are fixed per family, not per order).
+  const lastHour = { ...snapshot([]), perMinute: [{ t: T0 - 60_000, byModel: { "claude-opus-lh": tok(0.5) } }] };
+  const today = { ...withSub(session("cl1", 5_000)), byModel: [{ model: "claude-haiku-today", cost: 1, tokens: tok(1) }] };
   push({ ...lastHour, sessions: [today] });
   const first = legendColours();
-  const lhColour = first.get("lh-model");
-  const todayColour = first.get("today-only");
+  const lhColour = first.get("claude-opus-lh");
+  const todayColour = first.get("claude-haiku-today");
   assert.ok(lhColour && todayColour, "both models are in the legend");
-  assert.notEqual(todayColour, lhColour, "today-only model has its own colour");
-  for (const [name, colour] of first) if (name !== "today-only") assert.notEqual(colour, todayColour, `${name} differs`);
+  assert.equal(lhColour, "background:var(--model-opus)", "opus family colour");
+  assert.equal(todayColour, "background:var(--model-haiku)", "haiku family colour");
+  assert.notEqual(todayColour, lhColour, "different families have different colours");
 
   // The today-only model's bar segment uses the legend colour.
   const seg = w.document.querySelector<HTMLElement>(`.card[data-id="cl1"] .share-seg`);
@@ -383,8 +385,8 @@ test("a model seen only today gets its own colour; existing colours stay; the le
   // Next snapshot without the today-only session: colours are unchanged, and the model stays listed.
   push({ ...lastHour, sessions: [] });
   const second = legendColours();
-  assert.equal(second.get("lh-model"), lhColour, "last-hour colour unchanged");
-  assert.equal(second.get("today-only"), todayColour, "today-only colour kept");
+  assert.equal(second.get("claude-opus-lh"), lhColour, "last-hour colour unchanged");
+  assert.equal(second.get("claude-haiku-today"), todayColour, "today-only colour kept");
 });
 
 test("a row with branches renders the branch graph, one path per branch, and the agentic share", async () => {

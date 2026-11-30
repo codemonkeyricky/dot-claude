@@ -7,7 +7,13 @@ import { stableOrder } from "./order";
 
 const CTX_LIMIT = 200_000;
 const LIVE_SEC = 120;
-const MODEL_VARS = ["--m1", "--m2", "--m3", "--m4", "--m5", "--m6"];
+// Fixed model-family colours: the first family whose key is a substring of the model name wins.
+const FAMILIES: [string, string][] = [
+  ["fable", "--model-fable"],
+  ["opus", "--model-opus"],
+  ["sonnet", "--model-sonnet"],
+  ["haiku", "--model-haiku"],
+];
 const USD_STEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
 const TOKEN_STEPS = [
   1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5, 1e6, 2e6, 5e6, 1e7, 2e7, 5e7, 1e8, 2e8, 5e8, 1e9, 2e9, 5e9, 1e10,
@@ -104,9 +110,15 @@ function niceStep(span: number, maxTicks: number, steps: number[]): number {
   return steps[steps.length - 1];
 }
 
+function familyRank(model: string): number {
+  const lower = model.toLowerCase();
+  const i = FAMILIES.findIndex(([key]) => lower.includes(key));
+  return i < 0 ? FAMILIES.length : i;
+}
+
 function colorOf(model: string): string {
-  const i = models.indexOf(model);
-  return `var(${MODEL_VARS[(i < 0 ? 0 : i) % MODEL_VARS.length]})`;
+  const hit = FAMILIES.find(([key]) => model.toLowerCase().includes(key));
+  return `var(${hit ? hit[1] : "--model-other"})`;
 }
 
 function loadTokenKind(): TokenKind {
@@ -156,7 +168,8 @@ function costsOf(m: LiveMinute): Record<string, number> {
 
 // Adds every model in the snapshot that has no colour yet. The last-hour models come first (sorted by
 // name, as before), then models seen only in today's per-session totals and active subagents (sorted).
-// Existing entries never move, so colours stay put across snapshots.
+// Colours come from the model family (see colorOf), so the order only sets legend and stack order:
+// families in FAMILIES order, unmatched models last, ties by name.
 function registerModels(s: LiveSnapshot): void {
   const known = new Set(models);
   const add = (names: Iterable<string | undefined>): void => {
@@ -171,6 +184,7 @@ function registerModels(s: LiveSnapshot): void {
   add(s.sessions.flatMap((x) => x.activeSubagents.map((a) => a.model)));
   add(s.sessions.flatMap((x) => (x.mainModel ? [x.mainModel] : [])));
   add(s.sessions.flatMap((x) => x.branches.branches.map((b) => b.model)));
+  models.sort((a, b) => familyRank(a) - familyRank(b) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
 // 7-day tile: the total, a hover listing of each day (oldest first, newest last) and one mini bar
