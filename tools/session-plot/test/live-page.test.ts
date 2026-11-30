@@ -235,6 +235,28 @@ test("capped runs read 'hit time limit', never 'killed'", async () => {
   assert.doesNotMatch(panel.textContent ?? "", /killed/i);
 });
 
+test("a capped run of 30 s reads its own duration, not 3 min", async () => {
+  await livePage;
+  const payload = bashPayload({
+    groups: [groupOf("sleep 30", { capped: 1 })],
+    slowest: [callOf({ capped: true, ms: 30_000, key: "sleep 30", cmd: "sleep 30" })],
+  });
+  push(snapshotWith([sessionRow("sess-a", "Session A")], payload));
+  const panel = doc().querySelector<HTMLElement>("#bash")!;
+  assert.equal(panel.querySelector(".bash-dur")?.textContent, "≥ 30 s (hit time limit)", "capped 30 s call");
+});
+
+test("a capped run of 10 min reads its own duration, not 3 min", async () => {
+  await livePage;
+  const payload = bashPayload({
+    groups: [groupOf("npm run long", { capped: 1 })],
+    slowest: [callOf({ capped: true, ms: 600_000, key: "npm run long", cmd: "npm run long" })],
+  });
+  push(snapshotWith([sessionRow("sess-a", "Session A")], payload));
+  const panel = doc().querySelector<HTMLElement>("#bash")!;
+  assert.equal(panel.querySelector(".bash-dur")?.textContent, "≥ 10 min (hit time limit)", "capped 10 min call");
+});
+
 test("a wait call reads 'waiting on <launch>'", async () => {
   await livePage;
   const payload = bashPayload({

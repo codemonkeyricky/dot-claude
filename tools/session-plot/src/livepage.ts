@@ -426,7 +426,7 @@ function agentName(c: BashCall, s: LiveSnapshot): string {
 
 // One call row. A capped call reads as a floor with the time-limit wording, never as an exact time.
 function callHtml(c: BashCall, s: LiveSnapshot, titles: Map<string, string>): string {
-  const dur = c.capped ? "≥ 3 min (hit time limit)" : fmtBashMs(c.ms);
+  const dur = c.capped ? `≥ ${fmtBashMs(c.ms)} (hit time limit)` : fmtBashMs(c.ms);
   const where = titles.get(c.sessionId) ?? c.sessionId.slice(0, 8);
   const wait = c.kind === "wait" ? ` · waiting on ${c.waitsOn ?? "an unattributed launch"}` : "";
   const err = c.isError ? ` <span class="bash-err">error</span>` : "";
