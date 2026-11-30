@@ -1,6 +1,6 @@
 // Browser client for /live. No external libraries; the charts are hand-built SVG.
 import { isTokenKind, minuteTokens, minuteTokenTotal, TOKEN_KIND_LABELS, tokensOf, type TokenKind } from "./tokens";
-import type { LiveBranches, LiveMinute, LiveSession, LiveSnapshot } from "./types";
+import type { BashCall, BashGroup, LiveBashStats, LiveBranches, LiveMinute, LiveSession, LiveSnapshot } from "./types";
 import { AXIS_W, compressAxis } from "./livebranches";
 import { fmtOutPerUsd, outPerUsd } from "./cost";
 import { stableOrder } from "./order";
@@ -40,6 +40,12 @@ let cardOrder: string[] = [];
 // during the press, so the click that ends the press reaches the same button.
 let held: { id: string; timer: ReturnType<typeof setTimeout> } | null = null;
 const HOLD_MS = 2000;
+// Commands panel (see renderBash). The stalled list's expansion is kept across snapshots, and the last
+// panel HTML is kept so an unchanged panel is not rebuilt (its hover and focus survive a snapshot).
+let stalledOpen = false;
+let bashHtml = "";
+// The snapshot's Bash stats, or undefined when the server sends none. The session chips read it.
+let bashNow: LiveBashStats | undefined;
 
 function $<T extends HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -382,6 +388,125 @@ function renderTokReadout(s: LiveSnapshot): void {
   el.innerHTML = `<strong>${hhmm(m.t)}</strong> · ${tokens(total)} ${esc(label)} tokens<br>${lines.join("<br>")}`;
 }
 
+// ---- Commands panel: live Bash stats (snapshot.bash, see src/bashstats.ts) ----
+
+type SnapWithBash = LiveSnapshot & { bash?: LiveBashStats };
+
+// The Bash stats of a snapshot; undefined when the server sends none, and then nothing is drawn.
+function bashOf(s: LiveSnapshot): LiveBashStats | undefined {
+  return (s as SnapWithBash).bash ?? undefined;
+}
+
+// A duration for the panel: 45 s, 12 min, 4.1 h.
+function fmtBashMs(ms: number): string {
+  const sec = Math.max(0, ms / 1000);
+  if (sec < 60) return `${Math.round(sec)} s`;
+  if (sec < 3600) return `${Math.round(sec / 60)} min`;
+  return `${(sec / 3600).toFixed(1)} h`;
+}
+
+const BASH_CHIP_TITLE = "share of this session's active time with at least one Bash command running";
+const BASH_STALLED_NOTE = "These ran past their timeout, probably machine sleep or a stall. They are left out of totals.";
+const BASH_SLOWEST_SHOWN = 10;
+
+// The session row's chip. Omitted when there is no entry for the session or its Bash time is zero.
+function bashChip(id: string): string {
+  const st = bashNow?.perSession[id];
+  if (!st || !(st.bashMs > 0)) return "";
+  return `<span class="bash-chip" title="${esc(BASH_CHIP_TITLE)}">bash ${Math.round(st.busyPct)}% · ${fmtBashMs(st.bashMs)}</span>`;
+}
+
+// Who ran a call: "main", or "executor <subagent type>" when the snapshot names that agent, else its short id.
+function agentName(c: BashCall, s: LiveSnapshot): string {
+  if (c.agentId === null) return "main";
+  const x = s.sessions.find((y) => y.id === c.sessionId);
+  const hit = x?.activeSubagents.find((a) => a.id === c.agentId) ?? x?.branches.branches.find((b) => b.id === c.agentId);
+  return `executor ${hit?.agentType ?? c.agentId.slice(0, 8)}`;
+}
+
+// One call row. A capped call reads as a floor with the time-limit wording, never as an exact time.
+function callHtml(c: BashCall, s: LiveSnapshot, titles: Map<string, string>): string {
+  const dur = c.capped ? "≥ 3 min (hit time limit)" : fmtBashMs(c.ms);
+  const where = titles.get(c.sessionId) ?? c.sessionId.slice(0, 8);
+  const wait = c.kind === "wait" ? ` · waiting on ${c.waitsOn ?? "an unattributed launch"}` : "";
+  const err = c.isError ? ` <span class="bash-err">error</span>` : "";
+  const oneLine = c.cmd.replace(/\s+/g, " ");
+  return (
+    `<li class="bash-call">` +
+    `<div class="bash-call-top"><span class="mono bash-dur">${esc(dur)}</span>` +
+    `<span class="bash-ckey">${esc(c.key)}</span>${err}</div>` +
+    `<code class="bash-cmd" title="${esc(c.cmd)}">${esc(shorten(oneLine, 140))}</code>` +
+    `<div class="muted small bash-where">${esc(where)} · ${esc(agentName(c, s))}${esc(wait)}</div>` +
+    `</li>`
+  );
+}
+
+// One command key: a bar of run and wait time on the scale of the largest group, then the counts.
+function groupHtml(g: BashGroup, max: number): string {
+  const runW = max > 0 ? (g.runMs / max) * 100 : 0;
+  const waitW = max > 0 ? (g.waitMs / max) * 100 : 0;
+  const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const parts = [plural(g.count, "run"), `p50 ${fmtBashMs(g.p50)}`, `max ${fmtBashMs(g.max)}`, plural(g.errors, "error")];
+  if (g.capped > 0) parts.push(`${g.capped} hit time limit`);
+  const split = `running ${fmtBashMs(g.runMs)} · waiting on it ${fmtBashMs(g.waitMs)}`;
+  return (
+    `<div class="bash-group" title="${esc(g.sample)}">` +
+    `<div class="bash-head"><span class="bash-key">${esc(g.key)}</span>` +
+    `<span class="bash-total mono">${fmtBashMs(g.totalMs)}</span></div>` +
+    `<div class="bash-bar" title="${esc(split)}"><i class="bash-seg-run" style="width:${runW.toFixed(2)}%"></i>` +
+    `<i class="bash-seg-wait" style="width:${waitW.toFixed(2)}%"></i></div>` +
+    `<div class="muted small bash-meta">${esc(parts.join(" · "))}</div>` +
+    `</div>`
+  );
+}
+
+function groupsHtml(groups: BashGroup[]): string {
+  if (groups.length === 0) return `<p class="muted">No Bash calls in the last 24 h.</p>`;
+  const max = Math.max(0, ...groups.map((g) => g.totalMs));
+  const legend =
+    `<div class="bash-legend small muted"><span><i class="sw bash-seg-run"></i>running</span>` +
+    `<span><i class="sw bash-seg-wait"></i>waiting on it</span></div>`;
+  return legend + groups.map((g) => groupHtml(g, max)).join("");
+}
+
+function slowestHtml(calls: BashCall[], s: LiveSnapshot, titles: Map<string, string>): string {
+  if (calls.length === 0) return "";
+  const rows = calls
+    .slice(0, BASH_SLOWEST_SHOWN)
+    .map((c) => callHtml(c, s, titles))
+    .join("");
+  return `<h3 class="bash-sub">Slowest calls</h3><ul class="bash-list">${rows}</ul>`;
+}
+
+// Collapsed to one line with a count; the note and the list show only while it is expanded.
+function stalledHtml(calls: BashCall[], s: LiveSnapshot, titles: Map<string, string>): string {
+  const n = calls.length;
+  const label = `Stalled / clock gap · ${n} call${n === 1 ? "" : "s"}, left out of totals`;
+  const head =
+    `<button type="button" class="bash-toggle" aria-expanded="${String(stalledOpen)}">` +
+    `${stalledOpen ? "▾" : "▸"} ${esc(label)}</button>`;
+  if (!stalledOpen) return head;
+  const rows = calls.map((c) => callHtml(c, s, titles)).join("");
+  return `${head}<p class="muted small bash-note">${esc(BASH_STALLED_NOTE)}</p><ul class="bash-list">${rows}</ul>`;
+}
+
+function renderBash(s: LiveSnapshot): void {
+  const st = bashOf(s);
+  $<HTMLElement>("bashPanel").hidden = !st;
+  if (!st) {
+    bashHtml = "";
+    $<HTMLElement>("bash").innerHTML = "";
+    return;
+  }
+  const titles = new Map(s.sessions.map((x) => [x.id, x.title] as const));
+  let html = groupsHtml(st.groups) + slowestHtml(st.slowest, s, titles);
+  if (st.stalled.length > 0) html += stalledHtml(st.stalled, s, titles);
+  // Rebuilt only when the HTML changed, so an unchanged panel keeps its hover and focus.
+  if (html === bashHtml) return;
+  bashHtml = html;
+  $<HTMLElement>("bash").innerHTML = html;
+}
+
 function parseCard(html: string): HTMLElement {
   const tpl = document.createElement("template");
   tpl.innerHTML = html;
@@ -683,7 +808,7 @@ function cardHtml(x: LiveSession, now: number): string {
   const figures =
     `<div class="money"><span>today <b>${usd(x.costToday)}</b></span>` +
     `<span>last hour <b>${usd(x.costLastHour)}</b></span>` +
-    `<span>out/$ <b>${fmtOutPerUsd(outPerUsd(x.tokToday.out, x.costToday))}</b></span></div>`;
+    `<span>out/$ <b>${fmtOutPerUsd(outPerUsd(x.tokToday.out, x.costToday))}</b></span>${bashChip(x.id)}</div>`;
   // Active subagents fold into one line; the list shows only while this session is expanded.
   const nSubs = x.activeSubagents.length;
   const subsOn = nSubs > 0 && subsOpen.has(x.id);
@@ -754,6 +879,7 @@ function updateKindButtons(): void {
 
 function render(s: LiveSnapshot): void {
   snap = s;
+  bashNow = bashOf(s);
   registerModels(s);
   // The selected minute can leave the 60-minute window; then fall back to the newest minute.
   if (selectedT !== null && !s.perMinute.some((m) => m.t === selectedT)) selectedT = null;
@@ -764,6 +890,7 @@ function render(s: LiveSnapshot): void {
   renderTokens(s);
   renderReadout(s);
   renderCards(s);
+  renderBash(s);
   tick();
 }
 
@@ -868,6 +995,16 @@ cardsEl.addEventListener("click", (e) => {
   const id = controlOf(e);
   if (!id) return;
   setSubsOpen(id, !subsOpen.has(id), e.detail === 0);
+});
+
+// The stalled list's toggle. A keyboard press rebuilds the panel, so focus goes back to the new toggle.
+const bashEl = $<HTMLElement>("bash");
+bashEl.addEventListener("click", (e) => {
+  const btn = (e.target as Element | null)?.closest?.("button.bash-toggle");
+  if (!btn) return;
+  stalledOpen = !stalledOpen;
+  if (snap) renderBash(snap);
+  if (e.detail === 0) bashEl.querySelector<HTMLButtonElement>("button.bash-toggle")?.focus();
 });
 
 setInterval(tick, 1000);
