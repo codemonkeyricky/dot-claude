@@ -141,3 +141,14 @@ export interface LiveSnapshot {
   perMinute: LiveMinute[]; // oldest first, windowMin entries
   sessions: LiveSession[]; // most recent activity first, active within 24 h (totals cover 7 days)
 }
+
+// One Claude Code task (~/.claude/tasks/<sessionId>/<n>.json), as served by /api/live/tasks.
+export interface LiveTask {
+  id: string;
+  subject: string;
+  description?: string;
+  status: string;
+  owner?: string;
+  blockedBy: string[];
+  updatedMs: number; // file mtime, epoch ms
+}

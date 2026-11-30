@@ -6,6 +6,7 @@ import { listSessions, parseSession, SessionNotFoundError } from "./src/parse";
 import { bundleClient, bundleLive } from "./src/bundle";
 import { LiveIndex, type LiveUpdate } from "./src/live";
 import { isAllowedHost } from "./src/host";
+import { isValidSessionId, readSessionTasks } from "./src/livetasks";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const HOST = "127.0.0.1";
@@ -93,6 +94,16 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
 
     if (path === "/api/live") {
       return sendJson(res, 200, live.snapshot());
+    }
+
+    if (path === "/api/live/tasks") {
+      const session = url.searchParams.get("session");
+      if (session === null || !isValidSessionId(session)) {
+        return sendJson(res, 400, { error: "bad or missing session id" });
+      }
+      const tasks = readSessionTasks(session);
+      if (tasks === null) return sendJson(res, 400, { error: "bad or missing session id" });
+      return sendJson(res, 200, { tasks });
     }
 
     if (path === "/api/live/stream") {
