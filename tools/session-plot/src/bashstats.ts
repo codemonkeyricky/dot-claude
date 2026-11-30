@@ -46,6 +46,7 @@ const CMD_MAX = 500;
 const KEY_MAX = 160;
 const PENDING_CAP = 200;
 const LAUNCH_CAP = 20;
+const HISTORY_CAP = 200;
 const SEEN_CAP = 1000;
 const TEXT_SCAN_MAX = 20_000;
 export const UNATTRIBUTED = "(wait, unattributed)";
@@ -464,6 +465,31 @@ function pickLaunch(launches: readonly Launch[], cmd: string): string | null {
   return null;
 }
 
+// Fallback for a wait that no recent launch explains: the single earlier launch (any age, up to HISTORY_CAP)
+// whose output file or file argument the poll names. Two or more matches are ambiguous: stays unattributed.
+function pickUniqueLaunch(history: readonly Launch[], cmd: string): string | null {
+  let hit: Launch | null = null;
+  let count = 0;
+  for (const l of history) {
+    if (l.paths.some((p) => cmd.includes(p)) || l.names.some((n) => cmd.includes(n))) {
+      hit = l;
+      count++;
+    }
+  }
+  return count === 1 && hit ? hit.key : null;
+}
+
+// A segment that starts with setsid or nohup detaches its command and returns: a launch even without "&".
+const DETACH_RE = /^(?:setsid|nohup)\s/;
+function isDetachedLaunch(cmd: string): boolean {
+  return splitTop(cmd).some((s) => DETACH_RE.test(s.text));
+}
+function detachedNames(cmd: string): string[] {
+  return splitTop(cmd)
+    .filter((s) => DETACH_RE.test(s.text))
+    .flatMap((s) => argvOf(s.text).filter(isPathLike));
+}
+
 // ---- pairing ----
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -495,11 +521,12 @@ interface Pending {
 }
 
 // Incremental pairer: feed one line at a time (live tailing) or a whole file via extractBashSpans.
-// Memory is bounded: pending calls (200), remembered background launches (20) and seen tool ids (1000).
+// Memory is bounded: pending calls (200), remembered background launches (20), launch history (200) and seen tool ids (1000).
 export function createBashPairer(meta: BashPairMeta): BashPairer {
   const pending = new Map<string, Pending>();
   const seen = new Set<string>();
   const launches: Launch[] = [];
+  const history: Launch[] = [];
 
   const remember = (id: string): void => {
     seen.add(id);
@@ -524,11 +551,17 @@ export function createBashPairer(meta: BashPairMeta): BashPairer {
     const key = launchKey ?? info.key;
     const kind: BashKind = launchKey !== null ? "run" : info.kind;
     // Waits are attributed to launches that started before this call.
-    const waitsOn = kind === "wait" ? pickLaunch(launches, cmd) : null;
+    const waitsOn = kind === "wait" ? (pickLaunch(launches, cmd) ?? pickUniqueLaunch(history, cmd)) : null;
+    const paths = redirectTargets(clean);
     if (isBackgroundLaunch(clean, bg)) {
-      launches.push({ key, paths: redirectTargets(clean), names: bg ? info.allNames : info.launchNames });
+      const launch: Launch = { key, paths, names: bg ? info.allNames : info.launchNames };
+      launches.push(launch);
       if (launches.length > LAUNCH_CAP) launches.shift();
+      history.push(launch);
+    } else if (isDetachedLaunch(clean)) {
+      history.push({ key: info.key, paths, names: detachedNames(clean) });
     }
+    if (history.length > HISTORY_CAP) history.shift();
     pending.set(id, { start: ts, cmd, key, kind, waitsOn, bg, timeoutMs, wrapperMs: wrapperTimeoutsMs(cmd) });
     if (pending.size > PENDING_CAP) {
       const first = pending.keys().next();

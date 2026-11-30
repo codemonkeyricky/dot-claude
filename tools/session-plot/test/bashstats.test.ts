@@ -440,3 +440,35 @@ test("busyPct stays within 0..100 when Bash spans run past the given session spa
   assert.ok(pct >= 0 && pct <= 100, `busyPct ${pct}`);
   assert.equal(pct, 100);
 });
+
+test("a detached launch (setsid/nohup, no &) is remembered past the recent-launch cap; a poll naming its only log is charged to it", () => {
+  const lines = [
+    call("d", "setsid nohup node tools/widget-maker.mjs > /srv/demo/widget.log 2>&1 < /dev/null", T0),
+    result("d", T0 + SEC),
+  ];
+  for (let i = 0; i < 25; i++) {
+    const id = `f${i}`;
+    const t = T0 + (2 + 2 * i) * SEC;
+    lines.push(call(id, `npx tsx tools/filler-${i}.ts > /srv/demo/filler-${i}.log 2>&1 &`, t), result(id, t + SEC));
+  }
+  lines.push(call("w", "sleep 3; tail -n 2 /srv/demo/widget.log", T0 + 60 * SEC), result("w", T0 + 70 * SEC));
+  const spans = extractBashSpans(lines, META);
+  const w = spans.find((s) => s.cmd.startsWith("sleep 3"));
+  assert.equal(w?.kind, "wait");
+  assert.equal(w?.waitsOn, "node widget-maker.mjs");
+});
+
+test("two detached launches that write the same log make a poll on it ambiguous: it stays unattributed", () => {
+  const lines = [
+    call("a", "nohup node tools/alpha-run.mjs > /srv/demo/shared.log 2>&1", T0),
+    result("a", T0 + SEC),
+    call("b", "setsid node tools/beta-run.mjs > /srv/demo/shared.log 2>&1 < /dev/null", T0 + 2 * SEC),
+    result("b", T0 + 3 * SEC),
+    call("w", "sleep 5; tail -n 1 /srv/demo/shared.log", T0 + 4 * SEC),
+    result("w", T0 + 20 * SEC),
+  ];
+  const spans = extractBashSpans(lines, META);
+  const w = spans.find((s) => s.cmd.startsWith("sleep 5"));
+  assert.equal(w?.kind, "wait");
+  assert.equal(w?.waitsOn, null);
+});
