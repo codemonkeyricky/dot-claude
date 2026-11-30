@@ -203,6 +203,86 @@ test("2>&1 and && are not background launches", () => {
   assert.equal(spans.find((s) => s.cmd.startsWith("sleep"))?.waitsOn, null);
 });
 
+// ---- poll loops, setup segments, heredocs (made-up paths) ----
+
+test("a grep -q poll loop with break is a wait charged to the script its launch named", () => {
+  const lines = [
+    call("bg", "npx tsx tools/job-check.ts > /srv/demo/check.log 2>&1 &", T0),
+    result("bg", T0 + SEC),
+    call(
+      "w",
+      'for i in $(seq 1 20); do grep -q "^done" /srv/demo/check.log 2>/dev/null && break; sleep 5; done; tail -n 3 /srv/demo/check.log',
+      T0 + 2 * SEC,
+    ),
+    result("w", T0 + 60 * SEC),
+  ];
+  const spans = extractBashSpans(lines, META);
+  const wait = spans.find((s) => s.cmd.startsWith("for i"));
+  assert.equal(wait?.kind, "wait");
+  assert.equal(wait?.waitsOn, "tsx job-check.ts");
+});
+
+test("a pgrep poll is charged to the launch whose file it names; an unrelated poll stays unattributed", () => {
+  const lines = [
+    call("bg", "npx tsx tools/sync-check.ts &", T0),
+    result("bg", T0 + SEC),
+    call("w", 'while pgrep -f "tools/sync-check.ts" >/dev/null; do sleep 5; done; echo done', T0 + 2 * SEC),
+    result("w", T0 + 40 * SEC),
+    call("u", 'while pgrep -f "tools/other-thing.ts" >/dev/null; do sleep 5; done', T0 + 41 * SEC),
+    result("u", T0 + 60 * SEC),
+  ];
+  const spans = extractBashSpans(lines, META);
+  assert.equal(spans.find((s) => s.cmd.includes("sync-check") && s.kind === "wait")?.waitsOn, "tsx sync-check.ts");
+  const other = spans.find((s) => s.cmd.includes("other-thing"));
+  assert.equal(other?.kind, "wait");
+  assert.equal(other?.waitsOn, null);
+});
+
+test("a call that launches a script with & and polls it is that script's run, not an unattributed wait", () => {
+  const lines = [
+    call(
+      "c",
+      "cd /srv/demo && npx tsx tools/job.ts > /srv/demo/job.log 2>&1 & for i in $(seq 1 30); do grep -q '^done' /srv/demo/job.log && break; sleep 2; done; tail -n 1 /srv/demo/job.log",
+      T0,
+    ),
+    result("c", T0 + 70 * SEC),
+  ];
+  const spans = extractBashSpans(lines, META);
+  assert.equal(spans[0]?.kind, "run");
+  assert.equal(spans[0]?.key, "tsx job.ts");
+  const g = aggregate(spans).find((x) => x.key === "tsx job.ts");
+  assert.equal(g?.runMs, 70 * SEC);
+  assert.equal(g?.waitMs, 0);
+});
+
+test("a heredoc body is not split into commands; python3 - <<EOF and node - <<EOF are keyed as heredoc runs", () => {
+  assert.equal(normalizeKey("python3 - <<'EOF'\nimport json\nprint(json.dumps({'a': 1}))  # a && npm run gates\nEOF"), "python3 heredoc");
+  assert.equal(normalizeKey("node - <<EOF && echo ok\nconsole.log(1)\nEOF"), "node heredoc");
+  assert.equal(normalizeKey("cat > /srv/demo/notes.md <<'EOF'\nnpm run gates\nEOF"), "cat");
+});
+
+test("setup segments never win the key: mkdir, cp and a timed npm run ahead of the real work", () => {
+  assert.equal(normalizeKey("mkdir -p /srv/demo/tmp && cd /srv/demo && timeout 580 npm run gates -- designs/x > /srv/demo/tmp/g.txt 2>&1; echo \"exit=$?\""), "npm run gates");
+  assert.equal(normalizeKey("mkdir -p /srv/demo/tmp && cp /srv/demo/a.txt /srv/demo/tmp/ && tsx tools/build-report.ts"), "tsx build-report.ts");
+  assert.equal(normalizeKey("git add -A && git status && npm test"), "npm test");
+});
+
+test("a pipe inside an unquoted $(...) does not split the poll: the [ test stays a wait", () => {
+  const spans = extractBashSpans(
+    [call("w", "while [ $(wc -l < /srv/demo/rows.txt | tr -d ' ') -lt 3 ]; do sleep 1; done", T0), result("w", T0 + 9 * SEC)],
+    META,
+  );
+  assert.equal(spans[0]?.kind, "wait");
+});
+
+test("a poll with assignments, arithmetic, if/then/fi, plain grep and cut after the loop is a wait", () => {
+  const cmd =
+    'OUT=/srv/demo/out; i=0; while :; do i=$((i+1)); if [ -s "$OUT/result.txt" ]; then break; fi; (( i > 9 )) && break; sleep 3; done; grep -c "^PASS" "$OUT/result.txt" | cut -c1-40; ls -la "$OUT"';
+  const spans = extractBashSpans([call("w", cmd, T0), result("w", T0 + 40 * SEC)], META);
+  assert.equal(spans[0]?.kind, "wait");
+  assert.equal(spans[0]?.waitsOn, null);
+});
+
 // ---- bg and gap ----
 
 test("background calls are marked bg and left out of totals", () => {

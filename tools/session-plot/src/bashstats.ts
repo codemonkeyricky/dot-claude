@@ -57,10 +57,24 @@ const UNIT_MS: Record<string, number> = { "": 1000, s: 1000, m: 60_000, h: 3_600
 const RUNNERS = new Set(["node", "tsx", "ts-node", "python3", "python", "bash", "sh", "deno", "bun"]);
 // Commands that only set up the shell: skipped when picking a fallback key.
 const TRIVIAL = new Set(["cd", "export", "set", "unset", "source", "echo", "printf", "true", "false", ":", "exit", "[", "test", "time", "nohup", "timeout"]);
-// Commands that only poll or wait (a segment that is not one of these makes the call a run).
-const WAIT_PROGS = new Set(["sleep", "tail", "pgrep", "ps", "cat", "echo", "head", "wc", "[", "test", "wait"]);
+// Setup and scratch commands that never win a fallback key when a later segment does the real work.
+const SETUP = new Set([
+  ...TRIVIAL, "mkdir", "rm", "cp", "mv", "ls", "touch", "chmod", "ln", "tee", "cat", "head", "tail", "wc", "sleep",
+  "grep", "cut", "sort", "uniq", "date", "ps", "pgrep", "printf", "wait",
+  "break", "continue", "[[", "((", "if", "then", "else", "fi", "do", "done", "while", "until", "for", "return",
+]);
+const GIT_SETUP = new Set(["add", "status", "log", "diff", "show", "rev-parse", "fetch", "checkout", "branch"]);
+// Commands that only poll, wait, test or read output (a segment that is not one of these makes the call a
+// run). Shell control words (break, [[, ((, ...) count too. A waiting construct is still required.
+const WAIT_PROGS = new Set([
+  "sleep", "tail", "pgrep", "ps", "cat", "echo", "printf", "head", "wc", "cut", "sort", "uniq", "ls", "date",
+  "grep", "[", "[[", "((", "test", "wait", "break", "continue", "true", "false", ":", "exit", "return",
+]);
 // Shell-state commands ignored when deciding run vs wait.
 const NEUTRAL = new Set(["cd", "export", "set", "unset", "source"]);
+// Heredoc operator <<WORD, <<-WORD, <<'WORD' (here-strings "<<<" excluded). The body is not a command.
+const HEREDOC_OP = /(?<!<)<<-?(['"]?)([A-Za-z_]\w*)\1/g;
+const HEREDOC_MARK = /(?<!<)<<-?['"]?[A-Za-z_]/;
 
 // ---- text helpers ----
 
@@ -75,6 +89,7 @@ function splitTop(s: string): Seg[] {
   const out: Seg[] = [];
   let cur = "";
   let quote: string | null = null;
+  let depth = 0; // inside $( ... ): separators are part of the substitution
   for (let i = 0; i < s.length; i++) {
     const c = s[i] ?? "";
     if (quote) {
@@ -99,6 +114,18 @@ function splitTop(s: string): Seg[] {
     }
     const next = s[i + 1] ?? "";
     const prev = s[i - 1] ?? "";
+    if (c === "$" && next === "(") {
+      depth++;
+      cur += "$(";
+      i++;
+      continue;
+    }
+    if (depth > 0) {
+      if (c === "(") depth++;
+      else if (c === ")") depth--;
+      cur += c;
+      continue;
+    }
     let sep = "";
     if (c === "&" && next === "&") sep = "&&";
     else if (c === "|" && next === "|") sep = "||";
@@ -208,6 +235,8 @@ function stripLeading(input: string, timeouts: number[]): string {
     }
     s = s.replace(/^time\s+(?:-p\s+)?/, "");
     s = s.replace(/^nohup\s+/, "");
+    s = s.replace(/^(?:setsid|nice(?:\s+-n\s*-?\d+)?)\s+/, "");
+    s = s.replace(/^env\s+(?:[A-Za-z_]\w*=\S*\s+)*/, "");
     const bc = /^(?:bash|sh)\s+-l?c\s+/.exec(s);
     if (bc) s = unwrapQuoted(s.slice(bc[0].length));
     s = s.trimStart();
@@ -229,7 +258,7 @@ function progName(a: string): string {
 }
 
 // The key of a segment that runs a script or tool, or null when it is not one.
-function scriptKey(argv: string[]): string | null {
+function scriptKey(argv: string[], heredoc = false): string | null {
   const p = progName(argv[0] ?? "");
   if (p === "npm") {
     let i = 1;
@@ -258,7 +287,8 @@ function scriptKey(argv: string[]): string | null {
     const file = argv
       .slice(1)
       .find((a) => !a.startsWith("-") && (a.includes("/") || /\.[A-Za-z0-9]+$/.test(a)));
-    if (!file) return null;
+    // A runner fed by a heredoc (python3 - <<EOF) is keyed by the runner, not by a file.
+    if (!file) return heredoc ? `${p} heredoc` : null;
     return `${p} ${file.split("/").pop() ?? file}`;
   }
   return null;
@@ -267,7 +297,6 @@ function scriptKey(argv: string[]): string | null {
 function isWaitArgv(a: string[]): boolean {
   const p = a[0] ?? "";
   if (WAIT_PROGS.has(p)) return true;
-  if (p === "grep") return a.slice(1).some((x) => /^-[A-Za-z]*q/.test(x) || x === "--quiet" || x === "--silent");
   if (p === "kill") return a.includes("-0");
   return false;
 }
@@ -280,44 +309,87 @@ function hasWaitConstruct(a: string[]): boolean {
   return false;
 }
 
+function isSetup(a: string[]): boolean {
+  const p = progName(a[0] ?? "");
+  if (p === "git") return GIT_SETUP.has(a[1] ?? "");
+  return SETUP.has(p);
+}
+
+// A word that names a file or folder (a slash or an extension): a later poll that repeats it is a wait on it.
+function isPathLike(a: string): boolean {
+  return a.length >= 4 && (a.includes("/") || /\.[A-Za-z0-9]+$/.test(a));
+}
+
+// Heredoc bodies are dropped (their lines are data, not commands); the "<<WORD" operator stays.
+function stripHeredocs(cmd: string): string {
+  if (!cmd.includes("<<")) return cmd;
+  const out: string[] = [];
+  const open: string[] = [];
+  for (const line of cmd.split("\n")) {
+    if (open.length > 0) {
+      if (line.trim() === open[0]) open.shift();
+      continue;
+    }
+    out.push(line);
+    for (const m of line.matchAll(HEREDOC_OP)) open.push(m[2] ?? "");
+  }
+  return out.join("\n");
+}
+
+// The words of one segment after leading keywords (if, then, do, while, ...), subshell/negation marks
+// and wrappers. `loop` is set by a for/while/until header; a for header is only a word list.
+function segmentWords(text: string): { argv: string[]; loop: string } {
+  let s = text.trim();
+  let loop = "";
+  for (let guard = 0; guard < 20; guard++) {
+    const before = s;
+    const kw = /^(if|then|else|elif|do|while|until|for)(?![\w./-])\s*/.exec(s);
+    if (kw) {
+      const word = kw[1] ?? "";
+      if (word === "while" || word === "until" || word === "for") loop = word;
+      s = s.slice(kw[0].length);
+    }
+    s = s.replace(/^(?:\{|!|\((?!\())\s*/, "");
+    if (/^(?:fi|done|esac|\}|\))$/.test(s)) s = "";
+    s = stripLeading(s, []).trim();
+    if (s === before) break;
+  }
+  return loop === "for" ? { argv: [], loop } : { argv: argvOf(s), loop };
+}
+
 function fallbackKey(argvs: string[][], raw: string): string {
-  const first = argvs.find((a) => !TRIVIAL.has(progName(a[0] ?? ""))) ?? argvs[0];
+  const first = argvs.find((a) => !isSetup(a)) ?? argvs[0];
   if (first && first.length > 0) return first.slice(0, 2).join(" ");
   return raw.trim().split(/\s+/).slice(0, 2).join(" ") || "(empty)";
 }
 
-function analyze(cmd: string): { key: string; kind: BashKind } {
+interface Analysis {
+  key: string;
+  kind: BashKind;
+  launchKey: string | null; // the script this call runs with "&"
+  launchNames: string[]; // file-like words of the "&" segments
+  allNames: string[]; // file-like words of every non-shell-state segment
+  construct: boolean; // a loop, sleep, pgrep, wait, tail -f or kill -0 is present
+}
+
+function analyze(cmd: string): Analysis {
   try {
-    const rest = stripLeading(cmd, []);
+    const rest = stripLeading(stripHeredocs(cmd), []);
     let loop = false;
     let whileUntil = false;
-    const texts: string[] = [];
+    const parts: { argv: string[]; heredoc: boolean; sep: string }[] = [];
     for (const seg of splitTop(rest)) {
-      const t = seg.text;
-      const lm = /^(for|while|until)\b/.exec(t);
-      if (lm) {
-        // A loop header never carries its body (splitTop breaks at ";"). A while/until condition
-        // is a command of its own (for example "[ -f x ]"); a for header is only a word list.
+      const w = segmentWords(seg.text);
+      if (w.loop) {
         loop = true;
-        if (lm[1] !== "for") {
-          whileUntil = true;
-          const cond = t.slice(lm[0].length).trim();
-          if (cond) texts.push(cond);
-        }
-        continue;
+        if (w.loop !== "for") whileUntil = true;
       }
-      if (/^do\b/.test(t)) {
-        const body = t.replace(/^do\b\s*/, "").trim();
-        if (body) texts.push(body);
-        continue;
-      }
-      if (/^done\b/.test(t)) continue;
-      texts.push(t);
+      if (w.argv.length > 0) parts.push({ argv: w.argv, heredoc: HEREDOC_MARK.test(seg.text), sep: seg.sep });
     }
-    const argvs = texts.map((t) => argvOf(t)).filter((a) => a.length > 0);
+    const argvs = parts.map((p) => p.argv);
     const scripts: string[] = [];
-    for (const a of argvs) {
-      const k = scriptKey(a);
+    for (const p of parts) {
+      const k = scriptKey(p.argv, p.heredoc);
       if (k && !scripts.includes(k)) scripts.push(k);
     }
     let key = scripts.length > 0 ? scripts.slice(0, 3).join(" + ") : fallbackKey(argvs, rest);
@@ -326,9 +398,20 @@ function analyze(cmd: string): { key: string; kind: BashKind } {
     const active = argvs.filter((a) => !NEUTRAL.has(progName(a[0] ?? "")));
     const construct = whileUntil || argvs.some((a) => hasWaitConstruct(a));
     const kind: BashKind = active.length > 0 && active.every((a) => isWaitArgv(a)) && construct ? "wait" : "run";
-    return { key, kind };
+    let launchKey: string | null = null;
+    const launchNames: string[] = [];
+    const allNames: string[] = [];
+    for (const p of parts) {
+      if (NEUTRAL.has(progName(p.argv[0] ?? ""))) continue;
+      const names = p.argv.filter(isPathLike);
+      allNames.push(...names);
+      if (p.sep !== "&") continue;
+      launchNames.push(...names);
+      if (launchKey === null) launchKey = scriptKey(p.argv, p.heredoc);
+    }
+    return { key, kind, launchKey, launchNames, allNames, construct };
   } catch {
-    return { key: "(unknown)", kind: "run" };
+    return { key: "(unknown)", kind: "run", launchKey: null, launchNames: [], allNames: [], construct: false };
   }
 }
 
@@ -367,17 +450,18 @@ function redirectTargets(cmd: string): string[] {
 
 interface Launch {
   key: string;
-  paths: string[];
+  paths: string[]; // redirect targets (output files)
+  names: string[]; // file arguments of the launched command
 }
 
-// The launch whose output path appears in the wait command, else the most recent launch.
+// The latest launch whose output file or file argument appears in the wait command. A wait that names
+// nothing a launch touched stays unattributed: it is never charged to a guess.
 function pickLaunch(launches: readonly Launch[], cmd: string): string | null {
   for (let i = launches.length - 1; i >= 0; i--) {
     const l = launches[i];
-    if (l && l.paths.some((p) => cmd.includes(p))) return l.key;
+    if (l && (l.paths.some((p) => cmd.includes(p)) || l.names.some((n) => cmd.includes(n)))) return l.key;
   }
-  const last = launches[launches.length - 1];
-  return last ? last.key : null;
+  return null;
 }
 
 // ---- pairing ----
@@ -432,11 +516,17 @@ export function createBashPairer(meta: BashPairMeta): BashPairer {
     const bg = input.run_in_background === true;
     const t = input.timeout;
     const timeoutMs = typeof t === "number" && Number.isFinite(t) && t > 0 ? t : DEFAULT_TOOL_TIMEOUT_MS;
-    const { key, kind } = analyze(cmd);
+    const clean = stripHeredocs(cmd);
+    const info = analyze(cmd);
+    // A call that launches a script with "&" and polls it in the same call spends its time in that
+    // script: it is keyed by the launch and runs (it is not an unattributed wait).
+    const launchKey = info.construct ? info.launchKey : null;
+    const key = launchKey ?? info.key;
+    const kind: BashKind = launchKey !== null ? "run" : info.kind;
     // Waits are attributed to launches that started before this call.
     const waitsOn = kind === "wait" ? pickLaunch(launches, cmd) : null;
-    if (isBackgroundLaunch(cmd, bg)) {
-      launches.push({ key, paths: redirectTargets(cmd) });
+    if (isBackgroundLaunch(clean, bg)) {
+      launches.push({ key, paths: redirectTargets(clean), names: bg ? info.allNames : info.launchNames });
       if (launches.length > LAUNCH_CAP) launches.shift();
     }
     pending.set(id, { start: ts, cmd, key, kind, waitsOn, bg, timeoutMs, wrapperMs: wrapperTimeoutsMs(cmd) });
