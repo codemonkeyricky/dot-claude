@@ -11,26 +11,31 @@ Rules (first denial wins):
      is the way to read the file.
   B  A Bash/PowerShell command is split into segments on newlines, ";", "&&", "||" and "|"
      (a rough split). For each segment, leading whitespace and wrappers (env assignments
-     NAME=value, env, command, exec, time, sudo, &, !, (, {) are stripped; B1 and B2 fire
-     only if the segment then starts with gh (gh, gh.exe, or a path ending in /gh or
-     \gh, optionally quoted), then `pr`, then ready or create. Text that merely contains
-     "gh pr ready" (echo, grep, a commit message, a heredoc body) is not gated:
-     B1`gh pr ready` without --undo: the PR is resolved with `gh pr view` (ref = first
-         non-flag token, repo from -R/--repo/--repo=). The LAST record in the records file
-         for that repo, pr and head sha must have verdict APPROVE. Otherwise the call is
-         denied with the instruction to dispatch a pr-reviewer-<n> subagent. The denial
-         counts n = CHANGES records for that repo and PR (any sha; malformed lines skipped).
-         While n < REVIEW_ROUND_CAP (3) it adds "This would be review round n+1 of 3."; at
-         n >= 3 the reason says the review/fix loop is capped and to ask the user instead.
-         A failed resolve is denied ("could not resolve the PR ...").
-     B2  `gh pr create` without --draft or -d is denied.
-     B3  markPullRequestReadyForReview anywhere in the command (for example through
-         gh api graphql) is denied: use gh pr ready so the gate can check the PR.
-  C  Fail closed for ready commands: an unexpected exception while evaluating a B1 segment
-     denies with the exception text. Exceptions anywhere else allow.
+     NAME=value or NAME="quoted value", env, command, exec, time, sudo, &, !, (, {) are
+     stripped; B1, B2 and B4 fire only if the segment then starts with gh (gh, gh.exe, or a
+     path ending in /gh or \gh, optionally quoted), then `pr`, then ready or create (B4: `api`).
+     Text that merely contains "gh pr ready" (echo, grep, a commit message, a heredoc body)
+     is not gated:
+     B1 `gh pr ready` without --undo: the PR is resolved with `gh pr view` (ref = first
+         non-flag token: a number or a full PR URL; repo from -R/--repo/--repo=). The LAST
+         record in the records file for that repo, pr and head sha must have verdict APPROVE.
+         Otherwise the call is denied with the instruction to dispatch a pr-reviewer-<n>
+         subagent. The denial counts n = CHANGES records for that repo and PR (any sha;
+         malformed lines skipped). While n < REVIEW_ROUND_CAP (3) it adds "This would be
+         review round n+1 of 3."; at n >= 3 the reason says the review/fix loop is capped and
+         to ask the user instead. A failed resolve is denied ("could not resolve the PR ...").
+     B2 `gh pr create` without --draft or -d is denied.
+     B3 markPullRequestReadyForReview anywhere in the command (for example through
+         gh api graphql) is denied: the GraphQL call carries a node id, not a PR number, so it
+         cannot be checked; use gh pr ready so the gate can check the PR.
+     B4 `gh api` with a draft=false field (-f, -F, --field, --raw-field) on a path
+         repos/<o>/<r>/pulls/<n> (any method, any host prefix) is gated exactly like B1: the PR
+         is <o>/<r>#<n> and the same APPROVE-for-head-SHA check applies. Other gh api calls,
+         including GET of pulls/<n> and merges (PUT .../merge), are not gated.
+  C  Fail closed for ready commands: an unexpected exception while evaluating a B1 or B4
+     segment denies with the exception text. Exceptions anywhere else allow.
 
-Exemptions (the whole hook allows): env CLAUDE_SKIP_READY_REVIEW == "1". Unparseable
-stdin allows.
+Exemptions (the whole hook allows): env CLAUDE_SKIP_READY_REVIEW == "1". Unparseable stdin allows.
 
 Review record contract (written by a different hook): JSONL at env PR_REVIEWS_LOG (default
 ~/.claude/hooks/state/pr-reviews.jsonl), one object per line:
@@ -63,9 +68,12 @@ WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path",
 GH_PROG = r"""(?:"(?:[^"]*[\\/])?gh(?:\.exe)?"|'(?:[^']*[\\/])?gh(?:\.exe)?'|(?:[^\s"']*[\\/])?gh(?:\.exe)?)"""
 READY_RE = re.compile(GH_PROG + r"\s+pr\s+ready\b", re.I)
 CREATE_RE = re.compile(GH_PROG + r"\s+pr\s+create\b", re.I)
-# One leading wrapper: an env assignment, env/command/exec/time/sudo, the PowerShell call
-# operator &, or ! ( {. Applied repeatedly by strip_wrappers.
-WRAP_RE = re.compile(r"(?:[A-Za-z_]\w*=\S*|env|command|exec|time|sudo|&)\s+|[!({]\s*", re.I)
+API_RE = re.compile(GH_PROG + r"\s+api\b", re.I)
+# repos/<o>/<r>/pulls/<n>, optionally behind a host prefix or a leading slash, nothing after <n>.
+API_PR_RE = re.compile(r"(?:^|/)repos/([^/\s]+)/([^/\s]+)/pulls/(\d+)/?(?:\?.*)?$")
+# One leading wrapper: an env assignment (bare or with a quoted value), env/command/exec/time/sudo,
+# the PowerShell call operator &, or ! ( {. Applied repeatedly by strip_wrappers.
+WRAP_RE = re.compile(r"""(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)|env|command|exec|time|sudo|&)\s+|[!({]\s*""", re.I)
 MARK_RE = re.compile(r"markPullRequestReadyForReview", re.I)
 SPLIT_RE = re.compile(r"\r?\n|;|&&|\|\|?")
 URL_RE = re.compile(r"/([^/]+)/([^/]+)/pull/(\d+)")
@@ -181,24 +189,8 @@ def changes_count(repo, pr):
     return n
 
 
-def ready_reason(rest, cwd):
-    """Reason to deny `gh pr ready` whose arguments are `rest`, or None to allow."""
-    tokens = tokenize(rest)
-    if "--undo" in tokens:
-        return None
-    repo = ref = None
-    i = 0
-    while i < len(tokens):
-        t = tokens[i]
-        if t in ("-R", "--repo") and i + 1 < len(tokens):
-            repo = tokens[i + 1]
-            i += 2
-            continue
-        if t.startswith("--repo="):
-            repo = t.split("=", 1)[1]
-        elif not t.startswith("-") and ref is None:
-            ref = t
-        i += 1
+def gate_pr(ref, repo, cwd):
+    """Reason to deny leaving draft for the PR named by ref/repo, or None to allow (B1, B4)."""
     name, pr, sha, url = resolve(ref, repo, cwd)
     verdict = latest_verdict(name, pr, sha)
     if verdict == "APPROVE":
@@ -219,6 +211,38 @@ def ready_reason(rest, cwd):
     return reason + (" This would be review round %d of %d." % (n + 1, REVIEW_ROUND_CAP))
 
 
+def ready_reason(rest, cwd):
+    """Reason to deny `gh pr ready` whose arguments are `rest`, or None to allow."""
+    tokens = tokenize(rest)
+    if "--undo" in tokens:
+        return None
+    repo = ref = None
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("-R", "--repo") and i + 1 < len(tokens):
+            repo = tokens[i + 1]
+            i += 2
+            continue
+        if t.startswith("--repo="):
+            repo = t.split("=", 1)[1]
+        elif not t.startswith("-") and ref is None:
+            ref = t
+        i += 1
+    return gate_pr(ref, repo, cwd)
+
+
+def api_ready_reason(toks, cwd):
+    """Reason for a gh api call that sets draft=false on a pulls/<n> path (B4), or None."""
+    if not any(t.lower() == "draft=false" for t in toks):
+        return None
+    for t in toks:
+        m = API_PR_RE.search(t)
+        if m:
+            return gate_pr(m.group(3), "%s/%s" % (m.group(1), m.group(2)), cwd)
+    return None
+
+
 def strip_wrappers(seg):
     """The segment with leading whitespace and leading wrappers removed."""
     s = seg.lstrip()
@@ -235,6 +259,14 @@ def segment_reason(seg, cwd):
     if m:
         try:
             return ready_reason(s[m.end():], cwd)
+        except ResolveError as e:
+            return str(e)
+        except Exception as e:  # rule C: fail closed
+            return "ready-gate error: %s: %s" % (type(e).__name__, e)
+    m = API_RE.match(s)
+    if m and any(t.lower() == "draft=false" for t in tokenize(s[m.end():])):
+        try:
+            return api_ready_reason(tokenize(s[m.end():]), cwd)
         except ResolveError as e:
             return str(e)
         except Exception as e:  # rule C: fail closed

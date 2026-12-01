@@ -207,6 +207,70 @@ class T(unittest.TestCase):
         self.assertEqual(json.loads(out)["decision"], "block")
         self.assertEqual(self.log_lines()[-1]["outcome"], "blocked")
 
+    # 12: one review = one round. A mid-review pause (no verdict line) is not recorded, and the
+    # final firing with the verdict records exactly one line.
+    def test_12_mid_review_pause_then_final_records_one_round(self):
+        out = self.hook(agent_id="run-A", last_assistant_message="Running the code-review skill now.")
+        self.assertEqual(json.loads(out)["decision"], "block")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.hook(agent_id="run-A", stop_hook_active=True,
+                                   last_assistant_message=verdict_text("APPROVE")), "")
+        recs = self.records()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["verdict"], "APPROVE")
+        self.assertEqual(recs[0]["agent_id"], "run-A")
+
+    # 13: the same reviewer run fires twice with an APPROVE: still one line; the later verdict wins.
+    def test_13_same_run_two_approve_firings_record_one_line(self):
+        self.assertEqual(self.hook(agent_id="run-B", last_assistant_message=verdict_text("APPROVE")), "")
+        self.assertEqual(self.hook(agent_id="run-B", last_assistant_message=verdict_text("APPROVE")), "")
+        recs = self.records()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["agent_id"], "run-B")
+
+    # Stricter than the gist: a CHANGES line is never collapsed, so a same-run CHANGES round still
+    # counts toward the 3-round cap, and the run's later APPROVE is kept as a second line.
+    def test_13b_same_run_changes_then_approve_keeps_both_lines(self):
+        self.hook(agent_id="run-C", last_assistant_message=verdict_text("CHANGES"))
+        self.hook(agent_id="run-C", last_assistant_message=verdict_text("APPROVE"))
+        recs = self.records()
+        self.assertEqual([r["verdict"] for r in recs], ["CHANGES", "APPROVE"])
+
+    def test_13c_same_run_repeated_changes_both_count(self):
+        self.hook(agent_id="run-D", last_assistant_message=verdict_text("CHANGES", pr=5))
+        self.hook(agent_id="run-E", last_assistant_message=verdict_text("CHANGES", pr=6))
+        self.hook(agent_id="run-D", last_assistant_message=verdict_text("CHANGES", pr=5))
+        self.assertEqual(sorted((r["agent_id"], r["pr"]) for r in self.records()),
+                         [("run-D", 5), ("run-D", 5), ("run-E", 6)])
+
+    def test_13d_approve_then_changes_same_run_replaces_to_one_changes_line(self):
+        self.hook(agent_id="run-F", last_assistant_message=verdict_text("APPROVE"))
+        self.hook(agent_id="run-F", last_assistant_message=verdict_text("CHANGES"))
+        recs = self.records()
+        self.assertEqual([r["verdict"] for r in recs], ["CHANGES"])
+
+    # 14: genuinely new reviews still count: a new agent run on the same head, and a new head
+    # sha from the same agent run.
+    def test_14_new_agent_run_same_sha_counts(self):
+        self.hook(agent_id="run-G", last_assistant_message=verdict_text("CHANGES"))
+        self.hook(agent_id="run-H", last_assistant_message=verdict_text("CHANGES"))
+        self.assertEqual([r["agent_id"] for r in self.records()], ["run-G", "run-H"])
+
+    def test_14b_same_run_new_head_sha_counts(self):
+        new_sha = "1" * 40
+        self.hook(agent_id="run-I", last_assistant_message=verdict_text("CHANGES"))
+        self.hook(agent_id="run-I", last_assistant_message=verdict_text("APPROVE", sha=new_sha))
+        recs = self.records()
+        self.assertEqual(len(recs), 2)
+        self.assertEqual([r["sha"] for r in recs], [SHA_LOWER, new_sha])
+
+    def test_14c_missing_agent_id_still_appends(self):
+        p = {"hook_event_name": "SubagentStop", "agent_type": "pr-reviewer-1",
+             "last_assistant_message": verdict_text("CHANGES")}
+        self._run(json.dumps(p))
+        self._run(json.dumps(p))
+        self.assertEqual(len(self.records()), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -310,6 +310,59 @@ class T(unittest.TestCase):
         self.assertEqual(decision(r), "deny")
         self.assertIn("round 1 of 3", reason(r))
 
+    # 30: B4, gh api PATCH with draft=false is gated like gh pr ready
+    def test_30_api_draft_false_gated_by_approve(self):
+        self.write_records()
+        r = self.bash("gh api -X PATCH repos/Owner/Repo/pulls/12 -f draft=false")
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("owner/repo#12", reason(r))
+        self.assertIn("latest verdict: none", reason(r))
+        self.assertEqual(self.gh_calls()[0][:4], ["pr", "view", "12", "-R"])
+        self.write_records(self.rec("APPROVE"))
+        self.assertEqual(self.bash("gh api -X PATCH repos/Owner/Repo/pulls/12 -f draft=false").stdout, "")
+
+    def test_31_api_draft_false_spellings_and_wrappers_gated(self):
+        self.write_records()
+        for cmd in ["gh api -X PATCH repos/owner/repo/pulls/12 -F draft=false",
+                    "gh api --method PATCH repos/owner/repo/pulls/12 --field draft=false",
+                    "gh api --method=PATCH repos/owner/repo/pulls/12 --raw-field draft=false",
+                    "gh api repos/owner/repo/pulls/12 -f draft=false",
+                    "cd C:/repo && GH_TOKEN=x gh.exe api -X PATCH /repos/owner/repo/pulls/12 -f draft=false"]:
+            r = self.bash(cmd)
+            self.assertEqual(decision(r), "deny", cmd)
+            self.assertIn("owner/repo#12", reason(r), cmd)
+
+    def test_32_other_api_calls_and_text_not_gated(self):
+        self.write_records()
+        for cmd in ["gh api repos/owner/repo/pulls/12",
+                    "gh api -X PATCH repos/owner/repo/pulls/12 -f title=draft=false",
+                    "gh api -X PATCH repos/owner/repo/pulls/12 -f draft=true",
+                    "gh api -X PUT repos/owner/repo/pulls/12/merge -f merge_method=squash",
+                    "gh api repos/owner/repo/issues/12 -f draft=false",
+                    "gh pr view 12",
+                    'echo "gh api -X PATCH repos/owner/repo/pulls/12 -f draft=false"']:
+            self.assertEqual(self.bash(cmd).stdout, "", cmd)
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_33_api_draft_false_older_sha_denied_and_fails_closed(self):
+        self.write_records(self.rec("APPROVE", sha=OLD))
+        self.assertEqual(decision(self.bash("gh api -X PATCH repos/owner/repo/pulls/12 -f draft=false")), "deny")
+        self.write_records(self.rec("APPROVE"))
+        r = self.bash("gh api -X PATCH repos/owner/repo/pulls/12 -f draft=false",
+                      env={"READY_GATE_GH_CMD": "not json"})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("ready-gate error", reason(r))
+
+    # 34: quoted env value and full PR URL in gh pr ready
+    def test_34_quoted_env_and_url_ready_gated(self):
+        self.write_records()
+        r = self.bash('NOTE="a b" gh pr ready https://github.com/Owner/Repo/pull/12')
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("owner/repo#12", reason(r))
+        self.assertIn("https://github.com/Owner/Repo/pull/12", self.gh_calls()[0])
+        self.write_records(self.rec("APPROVE"))
+        self.assertEqual(self.bash('NOTE="a b" gh pr ready https://github.com/Owner/Repo/pull/12').stdout, "")
+
 
 if __name__ == "__main__":
     unittest.main()
