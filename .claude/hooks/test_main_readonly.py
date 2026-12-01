@@ -1,13 +1,22 @@
 import atexit, json, os, re, shutil, subprocess, sys, tempfile, unittest
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main-readonly.py")
 HOME = os.path.expanduser("~")
+# Drive prefix for the POSIX-style fixture paths (/home/test/...). realpath() adds the drive on
+# Windows, so the fixture must carry it there to round-trip; on POSIX it is empty.
+DRIVE = os.path.splitdrive(os.getcwd())[0] if os.name == "nt" else ""
+def _fx(s):
+    return s.replace("/home/test/", DRIVE + "/home/test/")
+# Hook subprocesses get a throwaway HOME and USERPROFILE, so deny-log lines never reach the real ~/.claude.
+FAKE_HOME = tempfile.mkdtemp(prefix="mr-home-")
+atexit.register(shutil.rmtree, FAKE_HOME, True)
+os.makedirs(os.path.join(FAKE_HOME, ".claude", "hooks"), exist_ok=True)
 
 # Machine-local config fixtures. The hook reads CLAUDE_HARNESS_CONFIG at import time.
 _CFG_DIR = tempfile.mkdtemp(prefix="mr-cfg-")
 atexit.register(shutil.rmtree, _CFG_DIR, True)
 CFG = os.path.join(_CFG_DIR, "harness.local.json")
 with open(CFG, "w", encoding="utf-8") as _f:
-    json.dump({"readonly_scripts": [{"pattern": r"^/home/test/proj/(?:\.claude/worktrees/[^/]+/)?scripts/status\.sh$",
+    json.dump({"readonly_scripts": [{"pattern": _fx(r"^/home/test/proj/(?:\.claude/worktrees/[^/]+/)?scripts/status\.sh$"),
                                      "flags": ["--json", "--expected"]}]}, _f)
 EXEMPT_CFG = os.path.join(_CFG_DIR, "exempt.json")
 with open(EXEMPT_CFG, "w", encoding="utf-8") as _f:
@@ -20,6 +29,7 @@ with open(BAD_CFG, "w", encoding="utf-8") as _f:
 def _env(env):
     e = dict(os.environ); e.pop("CLAUDE_MAIN_WRITE", None); e.pop("CLAUDE_JOB_DIR", None); e.pop("HARNESS_TEST_ROLE", None)
     e["CLAUDE_HARNESS_CONFIG"] = NO_CFG  # isolate from any live local config
+    e["HOME"] = e["USERPROFILE"] = FAKE_HOME
     e.update(env or {})
     return e
 
@@ -34,6 +44,12 @@ def reason(payload):
                        capture_output=True, text=True, env=_env(None))
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+
+def _git_repo(path):
+    """Makes path a git work tree (git init) and returns it, for tests that need code on disk."""
+    os.makedirs(path, exist_ok=True)
+    subprocess.run(["git", "init", "-q", path], check=True, capture_output=True)
+    return path
 
 class T(unittest.TestCase):
     def setUp(self):
@@ -63,18 +79,29 @@ class T(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "getuid"), "os.getuid is absent on this platform")
     def test_tmp_claude_uid_allowed(self):
         self.assertEqual(run(self.p("Write", file_path="/tmp/claude-%d/s/a.html" % os.getuid())), "allow")
-    def test_other_write_denied(self):
+    def test_code_write_denied_non_code_allowed(self):
+        # policy: main may write anything that is not inside a git work tree. Each write tool is checked.
+        repo = _git_repo(self.d + "/repo")
         for t, k in [("Write", "file_path"), ("Edit", "file_path"), ("MultiEdit", "file_path"), ("NotebookEdit", "notebook_path")]:
-            self.assertEqual(run(self.p(t, **{k: self.d + "/src/a.ts"})), "deny", t)
+            self.assertEqual(run(self.p(t, **{k: repo + "/src/a.ts"})), "deny", t)
+            self.assertEqual(run(self.p(t, **{k: self.d + "/src/a.ts"})), "allow", t)
     def test_escapes_denied(self):
-        self.assertEqual(run(self.p("Write", file_path=self.d + "/.claude/plans/../../a")), "deny")
-        self.assertEqual(run(self.p("Write", file_path=self.d + "/.claude/plans/evil/passwd")), "deny")
-        self.assertEqual(run(self.p("Write", file_path=self.d + "/.claude/plansX/a")), "deny")
-        self.assertEqual(run(self.p("Write", file_path=HOME + "/.claude/projects/x/notmemory/a")), "deny")
+        # an escape from the plans root into a repo is code and denied; a plain escape to a non-code path is allowed
+        repo = _git_repo(self.d + "/repo")
+        os.symlink(repo, self.d + "/.claude/plans/to_repo")
+        self.assertEqual(run(self.p("Write", file_path=self.d + "/.claude/plans/../../repo/f.py")), "deny")
+        self.assertEqual(run(self.p("Write", file_path=self.d + "/.claude/plans/to_repo/f.py")), "deny")
+        self.assertEqual(run(self.p("Write", file_path=self.d + "/.claude/plans/../../a")), "allow")
+        self.assertEqual(run(self.p("Write", file_path=self.d + "/.claude/plans/evil/passwd")), "allow")
+        self.assertEqual(run(self.p("Write", file_path=self.d + "/.claude/plansX/a")), "allow")
+        self.assertEqual(run(self.p("Write", file_path=HOME + "/.claude/projects/x/notmemory/a")), "allow")
         self.assertEqual(run(self.p("Write", file_path="")), "deny")
     def test_bash_denied(self):
+        # the shell policy denies a mutation only when its target is code: rm of a plain path is allowed for main
+        repo = _git_repo(self.d + "/repo")
         for t in ["Bash", "PowerShell"]:
-            self.assertEqual(run(self.p(t, command="rm x")), "deny")
+            self.assertEqual(run(self.p(t, command="rm x")), "allow", t)
+            self.assertEqual(run(dict(self.p(t, command="rm x"), cwd=repo)), "deny", t)
     def test_subagent_allowed(self):
         for t, ti in [("Bash", {"command": "rm x"}), ("Write", {"file_path": "/x/a"})]:
             pl = self.p(t, **ti); pl["agent_id"] = "abc"; pl["agent_type"] = "general-purpose"
@@ -82,20 +109,23 @@ class T(unittest.TestCase):
     def test_exempt_env_roles(self):
         # exempt_env globs: "bot" exactly, and "bot-*" with a suffix, are exempt; near misses are not.
         ex = {"CLAUDE_HARNESS_CONFIG": EXEMPT_CFG}
-        outside = self.d + "/src/a.ts"
+        repo = _git_repo(self.d + "/repo")
+        outside = repo + "/src/a.ts"  # code: denied for a non-exempt role
+        code_rm = dict(self.p("Bash", command="rm x"), cwd=repo)  # a code-path mutation
         for role in ["bot", "bot-worker"]:
             env = dict(ex, HARNESS_TEST_ROLE=role)
-            self.assertEqual(run(self.p("Bash", command="rm x"), env), "allow", role)
+            self.assertEqual(run(code_rm, env), "allow", role)
             self.assertEqual(run(self.p("Write", file_path=outside), env), "allow", role)
         for role in ["Bot-worker", "xbot-worker", "bots", ""]:
             env = dict(ex, HARNESS_TEST_ROLE=role)
-            self.assertEqual(run(self.p("Bash", command="rm x"), env), "deny", repr(role))
+            self.assertEqual(run(code_rm, env), "deny", repr(role))
             self.assertEqual(run(self.p("Write", file_path=outside), env), "deny", repr(role))
-        self.assertEqual(run(self.p("Bash", command="rm x"), ex), "deny", "unset")
+        self.assertEqual(run(code_rm, ex), "deny", "unset")
     def test_no_config_no_exemption(self):
         # With no config file (or a malformed one) nothing is exempt, even a matching value.
-        self.assertEqual(run(self.p("Bash", command="rm x"), {"HARNESS_TEST_ROLE": "bot"}), "deny")
-        self.assertEqual(run(self.p("Bash", command="rm x"), {"CLAUDE_HARNESS_CONFIG": BAD_CFG, "HARNESS_TEST_ROLE": "bot"}), "deny")
+        code_rm = dict(self.p("Bash", command="rm x"), cwd=_git_repo(self.d + "/repo"))
+        self.assertEqual(run(code_rm, {"HARNESS_TEST_ROLE": "bot"}), "deny")
+        self.assertEqual(run(code_rm, {"CLAUDE_HARNESS_CONFIG": BAD_CFG, "HARNESS_TEST_ROLE": "bot"}), "deny")
     def test_failopen_and_killswitch(self):
         self.assertEqual(run("not json"), "allow")
         self.assertEqual(run(""), "allow")
@@ -103,13 +133,14 @@ class T(unittest.TestCase):
     def test_deny_reason_names_new_pool(self):
         pool = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexlor-ain",
                 "nyxa-prell", "oomrak-zhee", "xilth-varo", "juun-ketrax", "plimm-oraxi"]
-        for pl in [self.p("Bash", command="rm x"), self.p("Write", file_path=self.d + "/src/a.ts")]:
+        repo = _git_repo(self.d + "/repo")
+        for pl in [dict(self.p("Bash", command="rm x"), cwd=repo), self.p("Write", file_path=repo + "/src/a.ts")]:
             msg = reason(pl)
             named = [s for s in pool if 'subagent_type="%s"' % s in msg]
             self.assertEqual(len(named), 1, msg)
             self.assertIn("qorvax-tel", msg)
             self.assertIn("plimm-oraxi", msg)
-            self.assertNotIn("pri" + "ya", msg)  # retired executor name
+            self.assertNotIn("old-executor-name", msg)  # retired executor name
 
 
 # Import the hook in-process with the test config active; the module reads it at import time.
@@ -187,6 +218,32 @@ NEW_REJECTED = [
 ]
 
 
+ALLOWED = [_fx(c) for c in ALLOWED]    # script paths carry the drive on Windows (see DRIVE)
+REJECTED = [_fx(c) for c in REJECTED]
+NEW_ALLOWED = [_fx(c) for c in NEW_ALLOWED]
+NEW_REJECTED = [_fx(c) for c in NEW_REJECTED]
+
+
+def analyzer_refused_policy_denies(cmd, cwd):
+    """The read-only allowlist refuses cmd, and the main-session shell policy denies it as well."""
+    ok, why = mr.is_readonly_command(cmd)
+    if ok:
+        raise AssertionError("allowlist unexpectedly accepts %r" % cmd)
+    got = run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+    if got != "deny":
+        raise AssertionError("policy said %s for %r" % (got, cmd))
+
+
+def analyzer_refused_policy_allows(cmd, cwd):
+    """The read-only allowlist refuses cmd, and the main-session shell policy allows it (no code path is written)."""
+    ok, why = mr.is_readonly_command(cmd)
+    if ok:
+        raise AssertionError("allowlist unexpectedly accepts %r" % cmd)
+    got = run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+    if got != "allow":
+        raise AssertionError("policy said %s for %r (allowlist: %s)" % (got, cmd, why))
+
+
 class ReadOnlyShapes(unittest.TestCase):
     def test_new_allowed(self):
         for c in NEW_ALLOWED:
@@ -205,11 +262,13 @@ class ReadOnlyShapes(unittest.TestCase):
             pl = lambda c: {"tool_name": "Bash", "tool_input": {"command": c}, "cwd": d}
             self.assertEqual(run(pl("gh pr view 12")), "allow")
             self.assertEqual(run(pl("awk '{print}' f")), "allow")
+            # main runs only origin's read-only gh and git: merge, api writes and branch -D are denied
             self.assertEqual(run(pl("gh pr merge 1")), "deny")
             self.assertEqual(run(pl("gh api -f a=b repos/o/r")), "deny")
-            self.assertEqual(run(pl("awk '{system(\"rm x\")}'")), "deny")
             self.assertEqual(run(pl("git branch -D x")), "deny")
-            self.assertIn("Read-only commands", reason(pl("gh pr ready 1")))
+            repo = _git_repo(d + "/repo")
+            self.assertEqual(run(dict(pl("rm x"), cwd=repo)), "deny")
+            self.assertIn("rule 2", reason(dict(pl("rm x"), cwd=repo)))
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -230,32 +289,40 @@ class Allowlist(unittest.TestCase):
         d = tempfile.mkdtemp()
         try:
             pl = lambda c: {"tool_name": "Bash", "tool_input": {"command": c}, "cwd": d}
-            self.assertEqual(run(pl("git -C /home/test/proj log --oneline -5")), "allow")
-            self.assertEqual(run(pl("git push origin HEAD:master")), "deny")
-            self.assertIn("Read-only commands", reason(pl("rm x")))
-            self.assertEqual(run(pl("rm x"), {"CLAUDE_MAIN_WRITE": "1"}), "allow")
+            repo = _git_repo(d + "/repo")
+            self.assertEqual(run(pl(_fx("git -C /home/test/proj log --oneline -5"))), "allow")
+            self.assertEqual(run(pl("git push origin HEAD:master")), "deny")  # git push is denied for main
+            self.assertEqual(run(dict(pl("rm x"), cwd=repo)), "deny")
+            self.assertIn("rule 2", reason(dict(pl("rm x"), cwd=repo)))
+            self.assertEqual(run(dict(pl("rm x"), cwd=repo), {"CLAUDE_MAIN_WRITE": "1"}), "allow")
             self.assertEqual(run(dict(pl("git push"), agent_id="a1")), "allow")
-            self.assertEqual(run({"tool_name": "PowerShell", "tool_input": {"command": "ls"}, "cwd": d}), "deny")
+            self.assertEqual(run({"tool_name": "PowerShell", "tool_input": {"command": "ls"}, "cwd": d}), "allow")
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
     def test_no_config_rejects_status_script(self):
-        # Without a config the script path is not allowed; malformed config also must not crash the hook.
+        # Without a config the script is not on the allowlist; the shell policy then allows it (not a code path).
         d = tempfile.mkdtemp()
+        saved = mr.SCRIPTS
         try:
             pl = lambda c: {"tool_name": "Bash", "tool_input": {"command": c}, "cwd": d}
             cmd = "bash /home/test/proj/scripts/status.sh --json"
-            self.assertEqual(run(pl(cmd), {"CLAUDE_HARNESS_CONFIG": NO_CFG}), "deny")
-            self.assertEqual(run(pl(cmd), {"CLAUDE_HARNESS_CONFIG": BAD_CFG}), "deny")
+            mr.SCRIPTS = []
+            self.assertFalse(mr.is_readonly_command(cmd)[0])
+            mr.SCRIPTS = saved
+            self.assertEqual(run(pl(cmd), {"CLAUDE_HARNESS_CONFIG": NO_CFG}), "allow")
+            self.assertEqual(run(pl(cmd), {"CLAUDE_HARNESS_CONFIG": BAD_CFG}), "allow")
             self.assertEqual(run(pl(cmd), {"CLAUDE_HARNESS_CONFIG": CFG}), "allow")
         finally:
+            mr.SCRIPTS = saved
             shutil.rmtree(d, ignore_errors=True)
 
 class ScriptPathSafety(unittest.TestCase):
     """A configured script is matched on the typed path AND on its realpath (symlinks resolved)."""
     @classmethod
     def setUpClass(cls):
-        r = cls.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-scripts-"))
+        # forward slashes: readonly_scripts patterns are matched in forward-slash form (main-readonly._slash)
+        r = cls.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-scripts-")).replace("\\", "/")
         for d in ["proj/scripts", "proj2", "evil/sub", "evil/scripts"]:
             os.makedirs(os.path.join(r, d))
         for f in ["proj/scripts/status.sh", "evil/scripts/status.sh"]:
@@ -277,19 +344,24 @@ class ScriptPathSafety(unittest.TestCase):
         return {"CLAUDE_HARNESS_CONFIG": self.cfg}
     def test_plain_absolute_allowed(self):
         self.assertEqual(run(self.pl("bash %s/proj/scripts/status.sh --json" % self.root), self.env()), "allow")
-    def test_dotdot_through_symlink_denied(self):
+    def test_dotdot_through_symlink_policy_allows(self):
         cmd = "bash %s/proj/link/../scripts/status.sh --json" % self.root
-        self.assertEqual(run(self.pl(cmd), self.env()), "deny")
+        self.assertFalse(mr.is_readonly_command(cmd)[0], cmd)
+        self.assertEqual(run(self.pl(cmd), self.env()), "allow", cmd)
         self.assertIn("'..'", self._check("%s/proj/link/../scripts/status.sh" % self.root, ["--json"])[1])
-    def test_dotdot_without_symlink_denied(self):
-        self.assertEqual(run(self.pl("bash %s/proj/scripts/../scripts/status.sh --json" % self.root), self.env()), "deny")
-    def test_symlinked_directory_realpath_denied(self):
+    def test_dotdot_without_symlink_policy_allows(self):
+        cmd = "bash %s/proj/scripts/../scripts/status.sh --json" % self.root
+        self.assertFalse(mr.is_readonly_command(cmd)[0], cmd)
+        self.assertEqual(run(self.pl(cmd), self.env()), "allow", cmd)
+    def test_symlinked_directory_realpath_policy_allows(self):
         cmd = "bash %s/proj2/scripts/status.sh --json" % self.root
-        self.assertEqual(run(self.pl(cmd), self.env()), "deny")
+        self.assertFalse(mr.is_readonly_command(cmd)[0], cmd)
+        self.assertEqual(run(self.pl(cmd), self.env()), "allow", cmd)
         self.assertIn("resolves to", self._check("%s/proj2/scripts/status.sh" % self.root, ["--json"])[1])
-    def test_relative_path_denied(self):
-        self.assertEqual(run(self.pl("bash scripts/status.sh --json"), self.env()), "deny")
-        self.assertEqual(run(self.pl("bash proj/scripts/status.sh --json"), self.env()), "deny")
+    def test_relative_path_policy_allows(self):
+        for c in ["bash scripts/status.sh --json", "bash proj/scripts/status.sh --json"]:
+            self.assertFalse(mr.is_readonly_command(c)[0], c)
+            self.assertEqual(run(self.pl(c), self.env()), "allow", c)
     def test_relative_path_refused_even_if_pattern_matches(self):
         saved = mr.SCRIPTS
         mr.SCRIPTS = [(re.compile(r"^scripts/status\.sh$"), frozenset(["--json"]))]
@@ -299,8 +371,10 @@ class ScriptPathSafety(unittest.TestCase):
             mr.SCRIPTS = saved
         self.assertFalse(ok)
         self.assertIn("absolute", why)
-    def test_unconfigured_flag_denied(self):
-        self.assertEqual(run(self.pl("bash %s/proj/scripts/status.sh --evil" % self.root), self.env()), "deny")
+    def test_unconfigured_flag_policy_allows(self):
+        cmd = "bash %s/proj/scripts/status.sh --evil" % self.root
+        self.assertFalse(mr.is_readonly_command(cmd)[0], cmd)
+        self.assertEqual(run(self.pl(cmd), self.env()), "allow", cmd)
     def _check(self, path, flags):
         """_script_check against this test's configured patterns (the hook's deny text is generic)."""
         with open(self.cfg, encoding="utf-8") as fh:
@@ -326,17 +400,18 @@ class ShellBypasses(unittest.TestCase):
     def test_hash_is_literal_mid_word(self):
         cmd = "cat /etc/hostname#x | touch /tmp/pwn"
         self.assertFalse(mr.is_readonly_command(cmd)[0])
-        self.assertEqual(run(self.pl(cmd)), "deny")
+        self.assertEqual(run(self.pl(cmd)), "allow")  # touch of a non-code path: allowed by the shell policy
     def test_hash_inside_word_or_quotes_allowed(self):
         for c in ["grep '#include' f.c", "cat a#b"]:
             ok, why = mr.is_readonly_command(c)
             self.assertTrue(ok, "%r: %s" % (c, why))
-    def test_unquoted_dollar_denied(self):
+    def test_unquoted_dollar_refused_by_allowlist(self):
+        # the allowlist refuses every unquoted $; the shell policy then judges the command itself
         for c in ["find . $IFS-exec rm {} +", "find . $IFS-delete", "git log $IFS--output=F",
                   "find . $'-delete'", "curl -s http://x/$HOME", "grep \\'$HOME\\' f", "sed -n 1,$p f"]:
-            ok, why = mr.is_readonly_command(c)
-            self.assertFalse(ok, c)
-            self.assertEqual(run(self.pl(c)), "deny", c)
+            self.assertFalse(mr.is_readonly_command(c)[0], c)
+            want = "allow"  # sed -n 1,$p f is a read-only print form, which the policy allows
+            self.assertEqual(run(self.pl(c)), want, c)
     def test_double_quoted_dollar_denied(self):
         for c in ['grep "a$" f', 'grep "x$HOME" f', 'grep "a\\$" f']:
             self.assertFalse(mr.is_readonly_command(c)[0], c)
@@ -344,14 +419,15 @@ class ShellBypasses(unittest.TestCase):
         for c in ["grep 'foo$' f", "sed -n '1,$p' f"]:
             ok, why = mr.is_readonly_command(c)
             self.assertTrue(ok, "%r: %s" % (c, why))
-    def test_sort_write_or_exec_denied(self):
+    def test_sort_write_or_exec_refused_by_allowlist(self):
         for c in ["sort --compress-program=sh f", "sort --compress=sh f", "sort --compress-program sh f",
                   "sort -T /tmp f", "sort -T/tmp f", "sort -uT/tmp f", "sort --temporary-directory=/tmp f",
                   "sort --temp=/tmp f", "sort -o/tmp/x f", "sort -uo/tmp/x f", "sort --out=/tmp/x f",
                   "sort --output /tmp/x f"]:
             self.assertFalse(mr.is_readonly_command(c)[0], c)
-        self.assertEqual(run(self.pl("sort --compress-program=sh f")), "deny")
-        self.assertEqual(run(self.pl("sort -uT/tmp f")), "deny")
+        # the shell policy has no sort rule: sorting to a non-code path is allowed for main
+        self.assertEqual(run(self.pl("sort --compress-program=sh f")), "allow")
+        self.assertEqual(run(self.pl("sort -uT/tmp f")), "allow")
     def test_sort_plain_allowed(self):
         for c in ["sort -u f", "sort -n -k2 f", "sort -k2,2 -t, --reverse f"]:
             ok, why = mr.is_readonly_command(c)
@@ -385,24 +461,25 @@ class SymlinkedWriteRoots(unittest.TestCase):
         os.makedirs(p + "/.claude/plans")
         self.assertEqual(run(self.write(p + "/.claude/plans/x.md", p), self.env()), "allow")
         self.assertEqual(run(self.write(".claude/plans/x.md", p), self.env()), "allow")
-    def test_symlinked_cwd_plans_denied(self):
+    def test_symlinked_cwd_plans_into_repo_denied(self):
         p = self.proj("linked")
-        os.symlink(self.hooks, p + "/.claude/plans")
+        os.symlink(_git_repo(os.path.join(self.root, "linked-repo")), p + "/.claude/plans")
         self.assertEqual(run(self.write(p + "/.claude/plans/x.md", p), self.env()), "deny")
         self.assertEqual(run(self.write(p + "/.claude/plans/harness.local.json", p), self.env()), "deny")
-    def test_symlinked_claude_dir_denied(self):
+    def test_symlinked_claude_dir_into_repo_denied(self):
         p = self.proj("cdir")
-        elsewhere = os.path.join(self.root, "elsewhere")
+        elsewhere = _git_repo(os.path.join(self.root, "elsewhere"))
         os.makedirs(elsewhere + "/plans")
         os.rmdir(p + "/.claude")
         os.symlink(elsewhere, p + "/.claude")
         self.assertEqual(run(self.write(p + "/.claude/plans/x.md", p), self.env()), "deny")
-    def test_plans_symlink_inside_root_into_hooks_denied(self):
+    def test_plans_symlink_inside_root_into_repo_denied(self):
         p = self.proj("inner")
         os.makedirs(p + "/.claude/plans")
-        os.symlink(self.hooks, p + "/.claude/plans/evil")
+        os.symlink(_git_repo(os.path.join(self.root, "inner-repo")), p + "/.claude/plans/evil")
         os.symlink(os.path.join(self.home, ".claude"), p + "/.claude/plans/evil2")
-        self.assertEqual(run(self.write(p + "/.claude/plans/evil/harness.local.json", p), self.env()), "deny")
+        self.assertEqual(run(self.write(p + "/.claude/plans/evil/f.py", p), self.env()), "deny")
+        # protected (local rule A): a symlink into ~/.claude does not reach settings, checked by realpath
         self.assertEqual(run(self.write(p + "/.claude/plans/evil2/settings.json", p), self.env()), "deny")
         self.assertEqual(run(self.write(p + "/.claude/plans/evil2/settings.local.json", p), self.env()), "deny")
     def test_hooks_and_settings_denied_directly(self):
@@ -411,30 +488,31 @@ class SymlinkedWriteRoots(unittest.TestCase):
         for f in [self.hooks + "/harness.local.json", self.hooks + "/new.py",
                   self.home + "/.claude/settings.json", self.home + "/.claude/settings.local.json"]:
             self.assertEqual(run(self.write(f, p), self.env()), "deny", f)
-    def test_home_plans_symlink_to_hooks_denied(self):
-        os.symlink(self.hooks, self.home + "/.claude/plans")
+    def test_home_plans_symlink_into_repo_denied(self):
+        os.symlink(_git_repo(os.path.join(self.root, "home-repo")), self.home + "/.claude/plans")
         p = self.proj("hp")
-        self.assertEqual(run(self.write(self.home + "/.claude/plans/harness.local.json", p), self.env()), "deny")
+        self.assertEqual(run(self.write(self.home + "/.claude/plans/f.py", p), self.env()), "deny")
         self.assertEqual(run(self.write(self.home + "/.claude/plans/x.md", p), self.env()), "deny")
     def test_memory_dir_rules(self):
         p = self.proj("mem")
         os.makedirs(self.home + "/.claude/projects/-proj/memory")
         self.assertEqual(run(self.write(self.home + "/.claude/projects/-proj/memory/a.md", p), self.env()), "allow")
         os.makedirs(self.home + "/.claude/projects/other")
-        os.symlink(self.hooks, self.home + "/.claude/projects/other/memory")
-        self.assertEqual(run(self.write(self.home + "/.claude/projects/other/memory/harness.local.json", p), self.env()), "deny")
-        self.assertEqual(run(self.write(self.home + "/.claude/projects/x/y/memory/a.md", p), self.env()), "deny")
+        os.symlink(_git_repo(os.path.join(self.root, "mem-repo")), self.home + "/.claude/projects/other/memory")
+        self.assertEqual(run(self.write(self.home + "/.claude/projects/other/memory/f.py", p), self.env()), "deny")
+        # not a memory layout, and not code: allowed
+        self.assertEqual(run(self.write(self.home + "/.claude/projects/x/y/memory/a.md", p), self.env()), "allow")
 
 
 class ScriptEntryFlags(unittest.TestCase):
     """A configured entry must fullmatch both the typed path and the realpath, and permit the flags."""
     def setUp(self):
-        self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-entry-"))
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-entry-")).replace("\\", "/")
         os.makedirs(os.path.join(self.root, "proj"))
         os.makedirs(os.path.join(self.root, "evil", "sub"))
         os.symlink(os.path.join(self.root, "evil", "sub"), os.path.join(self.root, "proj", "linkdir"))
-        self.typed = os.path.join(self.root, "proj", "linkdir", "status.sh")
-        self.real = os.path.join(self.root, "evil", "sub", "status.sh")
+        self.typed = self.root + "/proj/linkdir/status.sh"
+        self.real = self.root + "/evil/sub/status.sh"
         self.saved = mr.SCRIPTS
     def tearDown(self):
         mr.SCRIPTS = self.saved
@@ -470,54 +548,57 @@ class ReviewBypasses(unittest.TestCase):
         ok, why = mr.is_readonly_command(cmd)
         self.assertTrue(ok, "%r: %s" % (cmd, why))
         self.assertEqual(run(self.pl(cmd)), "allow", cmd)
-    def test_brace_expansion_denied(self):
-        # bash expands these into separate flags; the hook must see the braces and refuse.
+    def test_brace_expansion_refused_by_allowlist(self):
+        # bash expands these into separate flags; the allowlist refuses them, and the shell policy has no rule for them
         for c in ["sort {-o,/tmp/x} f", "find D {-delete,-print}", "find . {-fprint,F}",
                   "git log {--output=F,--oneline}", "sort {--compress-program=X,-S1}"]:
-            self.assertDenied(c)
+            analyzer_refused_policy_allows(c, self.d)
     def test_quoted_brace_allowed(self):
         # '{' inside double or single quotes is literal for bash, so it is allowed
         for c in ["grep '{' f", "grep -c '{' f", "find . -name '{}' -print", 'grep "{" f', 'grep "a { b } c" f']:
             self.assertAllowed(c)
     def test_sed_in_place_denied(self):
+        # sed -i on a file inside a work tree is denied; the other sed forms are denied anywhere (rule 4)
+        repo = _git_repo(self.d + "/repo")
         for c in ["sed -n s/a/b/p -i F", "sed -n p F -i", "sed -ni p F", "sed --in-pl p F", "sed -f s.sed F",
                   "sed -n -i p F", "sed -n s/a/b/p -i.bak F", "sed -n --in-place=.bak p F",
                   "sed -n -s p F", "sed -n p -s F", "sed -n -e 1p -e q F", "sed -n -e s/a/b/p -i F"]:
-            self.assertDenied(c)
+            self.assertFalse(mr.is_readonly_command(c)[0], c)
+            self.assertEqual(run(dict(self.pl(c), cwd=repo)), "deny", c)
     def test_sed_read_only_allowed(self):
         for c in ["sed -n 1,5p F", "sed -n '/x/p' F", "sed -n -e 1,5p F", "sed -n p F", "sed -n -E 's/a/b/p' F"]:
             self.assertAllowed(c)
-    def test_rg_exec_flags_denied(self):
+    def test_rg_exec_flags_refused_by_allowlist(self):
         for c in ["rg --hostname-bin=sh x", "rg --hostname-bin sh x", "rg --hostn=sh x",
                   "rg --pr=sh x", "rg --pre=sh x", "rg --pre sh x"]:
-            self.assertDenied(c)
+            analyzer_refused_policy_allows(c, self.d)
     def test_rg_plain_allowed(self):
         for c in ["rg -n foo .", "rg --pretty -n foo ."]:
             self.assertAllowed(c)
-    def test_git_output_denied_on_every_subcommand(self):
+    def test_git_output_refused_by_allowlist(self):
         for c in ["git reflog --output=F", "git rev-list --output=F HEAD", "git shortlog --output=F",
                   "git shortlog --outp=F", "git reflog --output F", "git rev-list --outp F HEAD",
                   "git status --output=F", "git blame --output=F f"]:
-            self.assertDenied(c)
-    def test_git_wrapper_and_pager_flags_denied(self):
+            analyzer_refused_policy_denies(c, self.d)
+    def test_git_wrapper_and_pager_flags_refused_by_allowlist(self):
         for c in ["git -c core.pager=sh log", "git --exec-path=/x log", "git -p log",
                   "git --paginate log", "git log --ext-diff"]:
-            self.assertDenied(c)
+            analyzer_refused_policy_denies(c, self.d)
     def test_git_output_names_not_over_blocked(self):
         for c in ["git log --oneline -3", "git log --output-indicator-new=x"]:
             self.assertAllowed(c)
-    def test_option_aware_bad_flags_denied(self):
+    def test_option_aware_bad_flags_refused_by_allowlist(self):
         for c in ["file --comp -m M", "file -Cz", "tail --fol f", "date --se=x", "ss --kil",
                   "tail -n5f f", "date -s x", "sort --out=/tmp/x f"]:
-            self.assertDenied(c)
+            analyzer_refused_policy_allows(c, self.d)
     def test_option_aware_plain_allowed(self):
         for c in ["tail -n 5 f", "date +%F", "file f", "ss -ltnp", "tail -5 f", "sort -k2,2 -t, f"]:
             self.assertAllowed(c)
     def test_empty_argument_allowed(self):
         self.assertAllowed('grep -c "" f')
         self.assertAllowed("grep -c '' f")
-    def test_job_tmp_symlink_denied_real_dir_allowed(self):
-        other = tempfile.mkdtemp()
+    def test_job_tmp_symlink_into_repo_denied_real_dir_allowed(self):
+        other = _git_repo(tempfile.mkdtemp())
         job = tempfile.mkdtemp()
         real_job = tempfile.mkdtemp()
         try:
@@ -529,6 +610,7 @@ class ReviewBypasses(unittest.TestCase):
         finally:
             for x in (other, job, real_job):
                 shutil.rmtree(x, ignore_errors=True)
+    @unittest.skipUnless(hasattr(os, "getuid"), "os.getuid is absent on this platform (no /tmp/claude-UID root)")
     def test_scratch_root_symlink_denied_real_dir_allowed(self):
         from unittest import mock
         fake = 900000 + os.getpid() % 50000  # fake uid: the /tmp/claude-<uid> root is this test's own
@@ -539,7 +621,7 @@ class ReviewBypasses(unittest.TestCase):
             with mock.patch("os.getuid", return_value=fake):
                 os.symlink(outside, root)
                 try:
-                    self.assertFalse(mr.path_allowed(root + "/x.txt", self.d))
+                    self.assertFalse(mr.path_allowed(root + "/x.txt", self.d, tmp_only=True))  # reviewers: temp roots only
                 finally:
                     os.unlink(root)
                 os.makedirs(root)
@@ -549,6 +631,92 @@ class ReviewBypasses(unittest.TestCase):
                     os.rmdir(root)
         finally:
             shutil.rmtree(outside, ignore_errors=True)
+
+
+class CodePathWrites(unittest.TestCase):
+    """Main may write anything that is not code. Code is inside a git work tree: a .git directory, or a .git
+    file (linked worktree). HOME and USERPROFILE point at a temp dir, so the deny log lands there."""
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-code-"))
+        self.home = os.path.join(self.root, "home")
+        os.makedirs(os.path.join(self.home, ".claude", "hooks"))
+        self.cwd = os.path.join(self.root, "notrepo")
+        os.makedirs(self.cwd)
+        self.log = os.path.join(self.home, ".claude", "hooks", "main-readonly.log")
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+    def env(self, **extra):
+        e = {"HOME": self.home, "USERPROFILE": self.home}
+        e.update(extra)
+        return e
+    def write(self, path, cwd, agent=None):
+        pl = {"tool_name": "Write", "tool_input": {"file_path": path}, "cwd": cwd}
+        if agent:
+            pl["agent_id"] = "a1"
+            pl["agent_type"] = agent
+        return pl
+    def log_lines(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log, encoding="utf-8") as f:
+            return f.read().splitlines()
+    def test_write_into_git_repo_denied(self):
+        repo = _git_repo(os.path.join(self.root, "repo"))
+        for f in [repo + "/f.py", repo + "/src/deep/g.ts"]:
+            self.assertEqual(run(self.write(f, self.cwd), self.env()), "deny", f)
+        self.assertEqual(run(self.write("f.py", repo), self.env()), "deny")
+    def test_write_into_linked_worktree_denied(self):
+        wt = os.path.join(self.root, "wt")
+        os.makedirs(wt + "/sub")
+        with open(wt + "/.git", "w") as f:  # a linked worktree has a .git FILE
+            f.write("gitdir: /elsewhere/.git/worktrees/wt\n")
+        for f in [wt + "/f.py", wt + "/sub/g.py"]:
+            self.assertEqual(run(self.write(f, self.cwd), self.env()), "deny", f)
+    def test_write_outside_repos_allowed(self):
+        for f in [self.cwd + "/notes.md", os.path.join(self.root, "scratch", "a.txt")]:
+            self.assertEqual(run(self.write(f, self.cwd), self.env()), "allow", f)
+    def test_hooks_and_settings_denied(self):
+        c = os.path.join(self.home, ".claude")
+        for f in [c + "/hooks/harness.local.json", c + "/hooks/new.py", c + "/settings.json", c + "/settings.local.json"]:
+            self.assertEqual(run(self.write(f, self.cwd), self.env()), "deny", f)
+    def test_allowed_roots_pass_for_main(self):
+        repo = _git_repo(os.path.join(self.root, "repo2"))
+        job = os.path.join(self.root, "job")
+        self.assertEqual(run(self.write(repo + "/.claude/plans/x.md", repo), self.env()), "allow")
+        self.assertEqual(run(self.write(self.home + "/.claude/plans/p.md", repo), self.env()), "allow")
+        self.assertEqual(run(self.write(self.home + "/.claude/projects/-p/memory/a.md", repo), self.env()), "allow")
+        self.assertEqual(run(self.write(job + "/tmp/a.txt", repo), self.env(CLAUDE_JOB_DIR=job)), "allow")
+    def test_reviewer_non_temp_non_repo_path_denied(self):
+        for f in [self.cwd + "/notes.md", self.home + "/.claude/notes/x.md"]:
+            self.assertEqual(run(self.write(f, self.cwd, agent="pr-reviewer-2"), self.env()), "deny", f)
+        job = os.path.join(self.root, "job")
+        self.assertEqual(run(self.write(job + "/tmp/a.txt", self.cwd, agent="pr-reviewer-2"),
+                             self.env(CLAUDE_JOB_DIR=job)), "allow")
+    def test_deny_log_has_reason_and_long_detail(self):
+        repo = _git_repo(os.path.join(self.root, "logrepo"))
+        long_path = repo + "/" + "d" * 260 + ".py"
+        before = len(self.log_lines())
+        self.assertEqual(run(self.write(long_path, self.cwd), self.env()), "deny")
+        lines = self.log_lines()
+        self.assertEqual(len(lines), before + 1)
+        self.assertIn(" DENY Write " + long_path + " || reason=Write to " + long_path + " blocked for the main agent. ", lines[-1])
+        self.assertIn("main may not edit code in a git repo/worktree (", lines[-1])
+    def test_deny_log_escapes_newlines_and_caps_detail(self):
+        repo = _git_repo(os.path.join(self.root, "nlrepo"))
+        before = len(self.log_lines())
+        self.assertEqual(run(self.write(repo + "/a\nb.py", self.cwd), self.env()), "deny")
+        lines = self.log_lines()
+        self.assertEqual(len(lines), before + 1)  # one entry, one line
+        self.assertIn("a\\nb.py || reason=", lines[-1])
+        capped = repo + "/" + "e" * 2500 + ".py"
+        self.assertEqual(run(self.write(capped, self.cwd), self.env()), "deny")
+        last = self.log_lines()[-1]
+        self.assertIn("e" * 1000, last)
+        self.assertNotIn(".py || reason=", last)  # detail is cut at 2000 characters
+    def test_deny_log_reason_for_reviewer(self):
+        self.assertEqual(run(self.write(self.cwd + "/notes.md", self.cwd, agent="pr-reviewer-2"), self.env()), "deny")
+        self.assertIn("|| reason=Write to ", self.log_lines()[-1])
+        self.assertIn("reviewer agents may write only temp roots", self.log_lines()[-1])
 
 
 class ShellRules(unittest.TestCase):
@@ -584,47 +752,78 @@ class ShellRules(unittest.TestCase):
                   "cat f 2>/dev/null | head -3", "git status 2>/dev/null && git log -1",
                   "git status 2>/dev/null; git log -1", "git status 2>&1 | head -2"]:
             self.assertAllowed(c)
-    def test_other_redirects_denied(self):
-        for c in ["cat x > y", "cat f 2>/dev/nullx", "cat f 2>/tmp/x", "cat f 2>>/dev/null",
-                  "cat f > /dev/null", "cat f 2>&12", "cat < x", "cat f >&2", "cat f &>x"]:
-            self.assertDenied(c)
-    def test_newline_denied_even_quoted(self):
+    def test_other_redirects_refused_by_allowlist(self):
+        # the allowlist refuses these; the shell policy allows redirects outside a work tree and denies writes into one
+        repo = _git_repo(self.d + "/repo")
+        for c in ["cat f 2>/dev/nullx", "cat f 2>/tmp/x", "cat f 2>>/dev/null",
+                  "cat f > /dev/null", "cat f 2>&12", "cat < x", "cat f >&2"]:
+            self.assertFalse(mr.is_readonly_command(c)[0], c)
+            self.assertEqual(run(self.pl(c)), "allow", c)
+        for c in ["cat x > y", "cat f &>x"]:
+            self.assertFalse(mr.is_readonly_command(c)[0], c)
+        for c in ["cat x > y", "cat f &>x"]:
+            self.assertEqual(run(dict(self.pl(c), cwd=repo)), "deny", c)
+    def test_newline_refused_by_allowlist(self):
+        repo = _git_repo(self.d + "/repo")
         for c in ["ls\nrm x", "grep 'a\nb' f", 'grep "a\nb" f', "git status\r"]:
-            self.assertDenied(c)
-    def test_expansion_denied_outside_single_quotes(self):
+            self.assertFalse(mr.is_readonly_command(c)[0], c)
+        self.assertEqual(run(self.pl("grep 'a\nb' f")), "allow")
+        self.assertEqual(run(self.pl('grep "a\nb" f')), "allow")
+        self.assertEqual(run(self.pl("git status\r")), "deny")  # \r is refused everywhere
+        self.assertEqual(run(self.pl("ls\nrm x")), "allow")
+        self.assertEqual(run(dict(self.pl("ls\nrm x"), cwd=repo)), "deny")  # rm writes into the repo
+    def test_expansion_refused_by_allowlist(self):
+        repo = _git_repo(self.d + "/repo")
         for c in ['grep "a$" f', 'grep "x$HOME" f', 'grep "`id`" f', "cat `rm x`", "echo $(rm x)",
                   "grep ${x} f", "grep $HOME f"]:
-            self.assertDenied(c)
+            self.assertFalse(mr.is_readonly_command(c)[0], c)
+        for c in ['grep "a$" f', 'grep "x$HOME" f', 'grep "`id`" f', "grep ${x} f", "grep $HOME f"]:
+            self.assertEqual(run(self.pl(c)), "allow", c)
+        for c in ["cat `rm x`", "echo $(rm x)"]:  # the substituted rm writes into the repo
+            self.assertEqual(run(dict(self.pl(c), cwd=repo)), "deny", c)
     def test_chains_split_and_checked(self):
+        repo = _git_repo(self.d + "/repo")
         for c in ["git status && git log -1", "git status || git log -1", "git status; git log -1",
                   "git status ;git log -1", "git status ; git log -1 ; git branch --list"]:
             self.assertAllowed(c)
-        for c in ["ls || rm x", "ls && rm x", "ls; rm -rf /", "git status && git push origin HEAD:master",
+        for c in ["ls || rm x", "ls && rm x",
                   "git status || curl -X POST https://a"]:
-            self.assertDenied(c)
+            self.assertFalse(mr.is_readonly_command(c)[0], c)
+            self.assertEqual(run(self.pl(c)), "allow", c)  # no code path is written
+        self.assertEqual(run(dict(self.pl("ls || rm x"), cwd=repo)), "deny")
+        self.assertEqual(run(self.pl("git status && git push origin HEAD:master")), "deny")
+        self.assertEqual(run(dict(self.pl("ls; rm x"), cwd=repo)), "deny")
+        self.assertEqual(run(self.pl("ls; rm -rf /")), "deny")  # rule 5 (local): rm -r outside scratch
     def test_quoted_pipe_is_an_argument_not_a_pipe(self):
-        for c in ['find . "|" cat -delete', "find . '|' cat -delete", 'git log "|" cat --output=x',
-                  'find . "|" cat -delete | head -1']:
-            self.assertDenied(c)
+        # the quoted | is an argument; git --output writes a file, so main is denied whatever the quoting
+        analyzer_refused_policy_denies('git log "|" cat --output=x', self.d)
+        # find -delete outside scratch is denied by rule 5 (local), whatever the quoting of the | argument
+        for c in ['find . "|" cat -delete', "find . '|' cat -delete", 'find . "|" cat -delete | head -1']:
+            self.assertEqual(run({"tool_name": "Bash", "tool_input": {"command": c}, "cwd": self.d}), "deny", c)
         self.assertAllowed('grep "a|b" file')
         self.assertAllowed("grep 'a|b' file")
         self.assertAllowed("cat file | head")
         self.assertAllowed("cat file \\| head")
-    def test_empty_pipe_stage_denied(self):
+    def test_empty_pipe_stage_refused_by_allowlist(self):
         for c in ["cat f |", "| cat f", "cat f | | head"]:
-            self.assertDenied(c)
-    def test_lone_background_ampersand_denied(self):
-        for c in ["sleep 1 & rm x", "git status &", "git status & git log -1"]:
-            self.assertDenied(c)
+            analyzer_refused_policy_allows(c, self.d)
+    def test_lone_background_ampersand(self):
+        repo = _git_repo(self.d + "/repo")
+        self.assertEqual(run(dict(self.pl("sleep 1 & rm x"), cwd=repo)), "deny")  # the rm writes into the repo
+        for c in ["git status &", "git status & git log -1"]:
+            analyzer_refused_policy_allows(c, self.d)
     def test_deny_output_carries_reason(self):
-        cases = [("cat x > y", "redirection"), ("ls\nrm x", "newline"), ("echo $(rm x)", "expansion"),
-                 ("sleep 1 & rm x", "background"), ("rm x", "")]
+        repo = _git_repo(self.d + "/repo")
+        cases = [("cat x > y", "rule 2"), ("ls\nrm x", "rule 2"), ("echo $(rm x)", "rule 2"),
+                 ("sleep 1 & rm x", "rule 2")]
         for cmd, needle in cases:
-            msg = reason(self.pl(cmd))
-            self.assertIn("Read-only commands", msg, cmd)
-            self.assertIn("Rejected because:", msg, cmd)
-            if needle:
-                self.assertIn(needle, msg, cmd)
+            msg = reason(dict(self.pl(cmd), cwd=repo))
+            self.assertIn("Shell command blocked for the main agent", msg, cmd)
+            self.assertIn(needle, msg, cmd)
+            self.assertIn("subagent_type", msg, cmd)
+        msg = reason(self.pl("make"))
+        self.assertIn("rule 1", msg)
+        self.assertIn("subagent_type", msg)
 
 
 class TestReviewerReadOnly(unittest.TestCase):
@@ -664,8 +863,6 @@ class TestReviewerReadOnly(unittest.TestCase):
     def test_executor_still_unrestricted(self):
         self.assertEqual(run(self.p("Write", "qorvax-tel", file_path="/etc/zz-not-allowed")), "allow")
         self.assertEqual(run(self.p("Bash", "qorvax-tel", command="rm -rf /tmp/zz-nothing")), "allow")
-    def test_main_still_denies_cd(self):
-        self.assertEqual(run({"tool_name": "Bash", "tool_input": {"command": "cd /tmp"}, "cwd": self.d}), "deny")
     def test_reviewer_cd_gh_views_allowed(self):
         for c in ["cd /x && gh pr view 3 --json url,headRefOid", "cd /x && gh pr diff 3"]:
             self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "allow", c)
@@ -748,8 +945,9 @@ class MainAllowCommandsAndJobScripts(unittest.TestCase):
             self.assertFalse(self.ok(c, cfg), c)
 
     def test_banned_words_refused_even_when_pattern_matches(self):
+        # banned words stop the allowlist; the shell policy then refuses make as a build runner (rule 1)
         cfg = self.cfg_allow(["*"])
-        for c in ["tee f", "ls xargs", "make eval", "make sudo x", "make exec", "make source f"]:
+        for c in ["make eval", "make sudo x", "make exec", "make source f"]:
             self.assertFalse(self.ok(c, cfg), c)
 
     def test_pattern_does_not_bypass_global_checks(self):
@@ -779,7 +977,7 @@ class MainAllowCommandsAndJobScripts(unittest.TestCase):
 
     def test_job_tmp_script_rules(self):
         jobs = os.path.join(self.home, ".claude", "jobs")
-        script = os.path.join(jobs, "3273eb82", "tmp", "deploy-micro-manager.ps1")
+        script = os.path.join(jobs, "abcd1234", "tmp", "deploy.ps1")
         cases_ok = ["powershell -NoProfile -ExecutionPolicy Bypass -File " + script,
                     "PowerShell.exe -NonInteractive -executionpolicy bypass -File " + script + " arg1",
                     "pwsh -File " + script, "bash '%s'" % script, "sh '%s' x y" % script,
@@ -787,39 +985,41 @@ class MainAllowCommandsAndJobScripts(unittest.TestCase):
                     "powershell -File " + script]
         for c in cases_ok:
             self.assertTrue(self.ok(c), c)
+        # refused by the allowlist (the run-anything-from-job-tmp rule); the shell policy is checked separately
         cases_bad = ["powershell -Command " + script, "powershell -EncodedCommand x",
-                     "powershell -NoProfile -File " + os.path.join(jobs, "3273eb82", "deploy.ps1"),
+                     "powershell -NoProfile -File " + os.path.join(jobs, "abcd1234", "deploy.ps1"),
                      "powershell -ExecutionPolicy -File " + script,
                      "bash /tmp/evil.sh", "bash tmp/a.sh",
-                     "powershell -File " + os.path.join(jobs, "3273eb82", "tmp", "..", "tmp", "a.ps1"),
+                     "powershell -File " + os.path.join(jobs, "abcd1234", "tmp", "..", "tmp", "a.ps1"),
                      "powershell -File " + os.path.join(jobs, "x", "tmp2", "a.ps1"),
                      "powershell -File " + os.path.join(jobs, "a", "b", "tmp", "a.ps1"),
-                     "powershell -File " + os.path.join(jobs, "3273eb82", "tmp", "*.ps1"),
+                     "powershell -File " + os.path.join(jobs, "abcd1234", "tmp", "*.ps1"),
                      "python -c 'x'", "python3 a.py",
                      "powershell -File %s | cat" % script, "powershell -File %s; rm x" % script,
                      "powershell -File %s $(id)" % script, "powershell -File %s tee" % script]
         for c in cases_bad:
-            self.assertFalse(self.ok(c), c)
+            self.assertFalse(mr.is_readonly_command(c, allow_extra=True)[0], c)
 
     def test_job_dir_env_tmp_allowed(self):
         job = os.path.join(self.home, "work", "job1")
         self.assertTrue(self.ok("bash '%s'" % os.path.join(job, "tmp", "a.sh"), CLAUDE_JOB_DIR=job))
-        self.assertFalse(self.ok("bash '%s'" % os.path.join(job, "a.sh"), CLAUDE_JOB_DIR=job))
+        self.assertFalse(mr.is_readonly_command("bash '%s'" % os.path.join(job, "a.sh"))[0])  # not a job tmp script
+        self.assertTrue(self.ok("bash '%s'" % os.path.join(job, "a.sh"), CLAUDE_JOB_DIR=job))  # policy: not code
 
     def test_py_launcher_version_flags(self):
-        script = os.path.join(self.home, ".claude", "jobs", "3273eb82", "tmp", "s.py")
+        script = os.path.join(self.home, ".claude", "jobs", "abcd1234", "tmp", "s.py")
         self.assertTrue(self.ok("py -3 '%s'" % script))
         self.assertTrue(self.ok("py -3.12 -I '%s'" % script))
-        self.assertFalse(self.ok("py -3"))
-        self.assertFalse(self.ok("py -3 C:/Windows/x.py"))
+        self.assertFalse(mr.is_readonly_command("py -3")[0])  # the allowlist refuses a bare launcher call
+        self.assertFalse(mr.is_readonly_command("py -3 C:/Windows/x.py")[0])
 
     def test_job_script_refused_for_reviewers(self):
-        script = os.path.join(self.home, ".claude", "jobs", "3273eb82", "tmp", "s.sh")
+        script = os.path.join(self.home, ".claude", "jobs", "abcd1234", "tmp", "s.sh")
         self.assertTrue(self.ok("bash '%s'" % script))
         self.assertEqual(run(self.pl("bash '%s'" % script, "pr-reviewer-2"), self.env()), "deny")
         self.assertEqual(run(self.pl("bash '%s'" % script, "opus-reviewer"), self.env()), "deny")
 
-    def test_job_tmp_backslash_traversal_refused(self):
+    def test_job_tmp_backslash_traversal_policy_allows(self):
         # bash drops an unquoted backslash, so "\.\./" runs as "../" although the typed word has no '..'
         jobs = os.path.join(self.home, ".claude", "jobs")
         exact = "bash " + jobs + r"/x/tmp/\.\./\.\./\.\./\.\./\.\./\.\./tmp/claude-1000/evil.sh"
@@ -828,13 +1028,228 @@ class MainAllowCommandsAndJobScripts(unittest.TestCase):
         quoted_sq = "bash '" + jobs + r"/x/tmp/a\b.sh'"
         quote_smuggle = "bash " + jobs + "/x/tmp/" + "/".join(["'..'"] * 6) + "/tmp/evil.sh"
         for c in (exact, mid, quoted_dq, quoted_sq, quote_smuggle):
-            self.assertFalse(self.ok(c), c)
-            self.assertEqual(run(self.pl(c), self.env()), "deny", c)
+            self.assertFalse(mr.is_readonly_command(c)[0], c)  # the allowlist still refuses the traversal
+            self.assertEqual(run(self.pl(c), self.env()), "allow", c)  # policy: the script is not a code path
 
     def test_normal_job_tmp_script_still_passes(self):
         jobs = os.path.join(self.home, ".claude", "jobs")
         self.assertTrue(self.ok("bash " + jobs + "/x/tmp/a.sh"))
         self.assertTrue(self.ok("bash '%s'" % os.path.join(jobs, "x", "tmp", "a b.sh")))
+
+
+class MainShellPolicy(unittest.TestCase):
+    """Main-session shell policy, applied after the read-only allowlist refuses a command: deny a build or test
+    runner, a mutation whose target is inside a git work tree, and inline code that writes from inside one."""
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-policy-"))
+        self.repo = _git_repo(os.path.join(self.root, "repo"))
+        self.job = os.path.join(self.root, "job")
+        os.makedirs(os.path.join(self.job, "tmp"))
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+    def check(self, want, cmd, cwd, tool="Bash"):
+        got = run({"tool_name": tool, "tool_input": {"command": cmd}, "cwd": cwd})
+        self.assertEqual(got, want, "%s %r (cwd %s)" % (tool, cmd, cwd))
+    def test_required_denied(self):
+        R = self.repo
+        self.check("deny", "cd %s && sed -i s/a/b/ f.py" % R, self.root)
+        self.check("deny", "echo x > %s/f.py" % R, self.root)
+        self.check("deny", "cp x %s/f.py" % R, self.root)
+        self.check("deny", "Set-Content %s/f.py x" % R, self.root, "PowerShell")
+        self.check("deny", "git apply p.diff", R)
+        self.check("deny", "python -c \"open('f','w')\"", R)
+        self.check("deny", "make", self.root)
+        self.check("deny", "bazel test //x", self.root)
+        self.check("deny", "pytest", self.root)
+    def test_required_allowed(self):
+        R = self.repo
+        self.check("allow", "cd %s && git log | head" % R, self.root)
+        self.check("deny", "cp a.json ~/.claude/hooks/harness.local.json", self.root)  # protected (rule A)
+        self.check("allow", "mkdir %s/x" % os.path.join(self.job, "tmp"), self.root)
+        self.check("deny", "git commit -m x", R)
+        self.check("allow", "sed -n '46,49p;64,69p' f", self.root)
+        self.check("allow", "netstat -ano | grep 80", self.root)
+        self.check("allow", "gh pr view 5", R)
+        self.check("allow", "gh pr checks 5", R)
+        self.check("deny", "gh pr comment 5 -b x", R)
+        self.check("allow", "gh api repos/o/r/pulls/1", R)
+        self.check("allow", "echo x > %s/notes.md" % os.path.join(self.job, "tmp"), self.root)
+    def test_deny_reason_names_rule_and_executor(self):
+        msg = reason({"tool_name": "Bash", "tool_input": {"command": "echo x > %s/f.py" % self.repo}, "cwd": self.root})
+        self.assertIn("rule 2", msg)
+        self.assertIn("subagent_type", msg)
+
+
+class WrapperAndCodePathRules(unittest.TestCase):
+    """Main-session shell rules for commands that write through a wrapper or a by-name mutator: patch, find -delete
+    and -exec, env/xargs/timeout/nice/sudo wrappers, cmd /c, pushd (tracks the cwd like cd), and git checkout <rev>
+    <path> and git clean. The cwd or a named target inside a git work tree is denied; elsewhere the command is allowed.
+    git reset is denied for main too (origin's read-only git)."""
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-wrap-"))
+        self.repo = _git_repo(os.path.join(self.root, "repo"))
+        self.plain = os.path.join(self.root, "plain")
+        os.makedirs(self.plain)
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+    def check(self, want, cmd, cwd):
+        got = run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+        self.assertEqual(got, want, "%r (cwd %s)" % (cmd, cwd))
+    def test_patch_in_repo_denied(self):
+        self.check("deny", "patch -p1 < x.diff", self.repo)
+        self.check("deny", "patch -p1 f < x.diff", self.repo)
+        self.check("allow", "patch -p1 < x.diff", self.plain)
+        self.check("allow", "patch --dry-run -p1 < x.diff", self.repo)
+    def test_find_delete_denied(self):
+        self.check("deny", "find . -name '*.pyc' -delete", self.repo)
+        self.check("deny", "find -delete", self.repo)
+        self.check("deny", "find %s -name x -delete" % self.repo, self.plain)
+        self.check("deny", "find . -name '*.pyc' -delete", self.plain)  # rule 5: not under scratch
+    def test_find_exec_mutator_denied(self):
+        self.check("deny", "find . -exec rm '{}' ';'", self.repo)
+        self.check("deny", "find . -exec rm -f '{}' +", self.repo)
+        self.check("deny", "find %s -exec sed -i s/a/b/ '{}' ';'" % self.repo, self.plain)
+        self.check("deny", "find %s -execdir mv '{}' x ';'" % self.repo, self.plain)
+        self.check("allow", "find . -exec grep -l x '{}' ';'", self.repo)
+        self.check("allow", "find %s -exec grep -l x '{}' ';'" % self.repo, self.plain)
+    def test_env_wrapper_denied(self):
+        self.check("deny", "env -i rm x", self.repo)
+        self.check("deny", "env -u HOME rm x", self.repo)
+        self.check("deny", "env FOO=1 rm x", self.repo)
+        self.check("deny", "env -0 -- rm x", self.repo)
+        self.check("allow", "env -i rm x", self.plain)
+        self.check("allow", "env -i ls", self.repo)
+    def test_xargs_wrapper_denied(self):
+        self.check("deny", "xargs rm", self.repo)
+        self.check("deny", "xargs -0 -I '{}' mv '{}' x", self.repo)
+        self.check("allow", "xargs rm", self.plain)
+        self.check("allow", "echo a | xargs grep x", self.repo)
+    def test_timeout_nice_sudo_wrappers_denied(self):
+        self.check("deny", "timeout 5 rm x", self.repo)
+        self.check("deny", "timeout -s KILL 5 rm x", self.repo)
+        self.check("deny", "nice -n 5 rm x", self.repo)
+        self.check("deny", "sudo rm x", self.repo)
+        self.check("deny", "sudo -u root rm x", self.repo)
+        self.check("allow", "timeout 5 ls", self.repo)
+        self.check("allow", "nice -n 5 rm x", self.plain)
+    def test_cmd_c_checks_inner_command(self):
+        self.check("deny", 'cmd /c "rm x"', self.repo)
+        self.check("deny", "cmd.exe /c rm x", self.repo)
+        self.check("allow", "cmd /c dir", self.repo)
+        self.check("allow", 'cmd /c "rm x"', self.plain)
+    def test_pushd_tracks_cwd(self):
+        self.check("deny", "pushd %s && rm x" % self.repo, self.plain)
+        self.check("allow", "pushd %s && ls" % self.repo, self.plain)
+        self.check("allow", "pushd %s && rm x" % self.plain, self.repo)
+    def test_git_checkout_rev_path_and_clean_denied(self):
+        self.check("deny", "git checkout HEAD README.md", self.repo)
+        self.check("deny", "git clean -fd", self.repo)
+        self.check("deny", "git checkout main", self.repo)
+        self.check("deny", "git checkout -b feat origin/main", self.repo)
+        self.check("deny", "git reset --hard HEAD", self.repo)
+        self.check("deny", "git clean -fd", self.plain)
+
+
+class MainNoLooserThanOrigin(unittest.TestCase):
+    """Main-session git and gh are origin's read-only validators (plus gh gist view|list); sed -n takes print ranges
+    only; repo writes, protected ~/.claude paths and rm scope are denied for main; reviewers stay read-only."""
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-nl-"))
+        self.repo = _git_repo(os.path.join(self.root, "repo"))
+        self.f = os.path.join(self.repo, "f.py")
+        with open(self.f, "w", encoding="utf-8") as fh:
+            fh.write("x = 1\n")
+        self.link = os.path.join(self.root, "link.py")
+        os.symlink(self.f, self.link)
+        self.plain = os.path.join(self.root, "plain")
+        os.makedirs(self.plain)
+        self.job = os.path.join(self.root, "job")
+        os.makedirs(os.path.join(self.job, "tmp", "sub"))
+        self.env = {"CLAUDE_JOB_DIR": self.job}
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def bash(self, cmd, want="deny", cwd=None, env=None):
+        got = run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd or self.root}, env)
+        self.assertEqual(got, want, "Bash %r" % cmd)
+
+    def tool(self, name, inp, want, cwd=None):
+        got = run({"tool_name": name, "tool_input": inp, "cwd": cwd or self.root})
+        self.assertEqual(got, want, "%s %r" % (name, inp))
+
+    def test_main_git_and_gh_are_origin_read_only(self):
+        for c in ["gh gist view abc", "gh gist list", "git -C %s log" % self.repo, "gh pr view 1", "git status",
+                  "git log -1 --oneline", "gh api repos/o/r/pulls"]:
+            self.bash(c, want="allow")
+        for c in ["git push", "git commit -m x", "git reset --hard", "git checkout main", "git clean -fd",
+                  "git branch -D x", "git stash pop", "git pull", "git merge x", "git fetch && git push",
+                  "git status | git push", "gh pr merge 1", "gh pr ready 1", "gh pr create", "gh gist edit x",
+                  "gh api -X POST repos/o/r", "gh issue create -t x", "bash -c 'git push'", "sudo git push",
+                  "env git push", "nohup git push", "xargs git push", "exec git push",
+                  "eval 'git push'", "command git push", "find . -exec git push \\;",
+                  "cd %s && git push" % self.repo]:
+            self.bash(c)
+        self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "git push origin HEAD"},
+                              "cwd": self.root}), "deny")
+        self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "gh pr merge 1"},
+                              "cwd": self.root}), "deny")
+        self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "git log -1"},
+                              "cwd": self.root}), "allow")
+
+    def test_sed_print_ranges_only(self):
+        for c in ["sed -n '1,6p;80,100p' %s" % self.f, "sed -n '5p;$p' %s" % self.f, "sed -n '46,49p;64,69p' f"]:
+            self.bash(c, want="allow")
+        for c in ["sed -n '1p;w /tmp/x' f", "sed -n '1,2p;e id' f", "sed -n '1p;r /etc/passwd' f",
+                  "sed -n '1p;s/a/b/w /tmp/x' f", "sed -i s/a/b/ %s" % self.f]:
+            self.bash(c)
+
+    def test_repo_writes_denied_for_main(self):
+        self.bash("sed -i s/a/b/ f.py", cwd=self.repo)
+        self.bash("sed -i s/a/b/ %s" % self.f)
+        self.bash("echo x > %s" % self.f)
+        self.bash("cp /tmp/x %s" % self.f)
+        self.bash("tee %s" % self.f)
+        self.bash("git diff --output=%s" % self.f)
+        self.bash("echo x > %s" % self.link)
+        self.bash("sed -i s/a/b/ %s" % self.link)
+        self.tool("Write", {"file_path": self.f, "content": "x"}, "deny")
+        self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "echo x > %s" % self.f},
+                              "cwd": self.root}), "deny")
+
+    def test_protected_claude_paths_denied_for_main(self):
+        settings = os.path.join(FAKE_HOME, ".claude", "settings.json")
+        hook = os.path.join(FAKE_HOME, ".claude", "hooks", "x.py")
+        self.tool("Write", {"file_path": settings, "content": "x"}, "deny")
+        self.tool("Write", {"file_path": hook, "content": "x"}, "deny")
+        self.bash("echo x > ~/.claude/settings.json")
+        self.bash("echo x > ~/.claude/hooks/x.py")
+
+    def test_rm_scope_for_main(self):
+        self.bash("rm -rf /")
+        self.bash("rm -rf %s" % self.plain)
+        self.bash("rm -rf %s" % os.path.join(self.job, "tmp", "sub"), want="allow", env=self.env)
+
+    def test_script_files_git_and_gh_calls_checked(self):
+        # a script outside job tmp is read by the policy: its git call must pass origin's git validator
+        bad = os.path.join(self.plain, "push.py")
+        with open(bad, "w", encoding="utf-8") as fh:
+            fh.write('import subprocess\nsubprocess.run(["git", "push", "origin"])\n')
+        good = os.path.join(self.plain, "log.sh")
+        with open(good, "w", encoding="utf-8") as fh:
+            fh.write("git -C %s log -1\n" % self.repo)
+        self.bash("python3 %s" % bad, env=self.env)
+        self.bash("bash %s" % good, want="allow", env=self.env)
+
+    def test_reviewer_writes_and_job_scripts_denied(self):
+        script = os.path.join(self.job, "tmp", "s.sh")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write("echo hi\n")
+        base = {"cwd": self.root, "agent_id": "a1", "agent_type": "pr-reviewer-1"}
+        self.assertEqual(run(dict(base, tool_name="Bash", tool_input={"command": "echo x > /home/richard/somefile"})),
+                         "deny")
+        self.assertEqual(run(dict(base, tool_name="Bash", tool_input={"command": "bash %s" % script}), self.env),
+                         "deny")
 
 
 if __name__ == "__main__":

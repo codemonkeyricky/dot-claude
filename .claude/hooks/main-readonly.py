@@ -3,7 +3,8 @@
 
 Main agent == hook payload without `agent_id` (verified by probe).
 Denies Bash/Monitor/PowerShell and file-mutating tools for the main agent, except
-writes to a small set of allowed paths. Fails open on unparseable input.
+writes to paths that are not code. Code is anything inside a git work tree (a .git
+directory or a linked worktree's .git file). Fails open on unparseable input.
 Disable for the main session with CLAUDE_MAIN_WRITE=1 (this does not lift reviewer rules).
 Reviewer and diagnoser subagents (payload `agent_id` set and `agent_type` matching REVIEWER_GLOBS:
 opus-reviewer, pr-reviewer-*, diagnoser-*) get the same read-only rules as main, and may start a shell command with `cd <path> &&`
@@ -27,11 +28,13 @@ Shell rules (Bash): the command must pass a read-only allowlist. Quoting follows
 fully literal, so nothing inside them counts. Inside double quotes only '$' and backtick count (they expand);
 ';', '&', '|', '<', '>', '{' and '}' are literal there. Outside quotes a backslash makes the next character
 literal, but '$', backtick and '{' are still refused. Newline and CR are refused everywhere. The command is
-split at unquoted '&&', '||' and ';', and every non-empty part must pass the pipeline checks below. For the main session only, a part the
-allowlist refuses may still pass when it is one simple command matching main_allow_commands, or runs a
-script from a Claude job tmp dir (is_job_script_command: bash/sh/py/python/powershell with a path under
-~/.claude/jobs/<id>/tmp/ or $CLAUDE_JOB_DIR/tmp/). A lone '&'
-(background) is refused. The redirects 2>/dev/null, >/dev/null, 2>&1 and &>/dev/null are allowed when unquoted
+split at unquoted '&&', '||' and ';', and every non-empty part must pass the pipeline checks below. For the main session only, a command the
+allowlist refuses is judged by the shell policy (shell_denial). It is denied by a build or test runner (rule 1); by a write whose target
+lies inside a git work tree, through a redirect, cp, mv, sed -i or similar (rule 2); by inline code (python -c, bash -c and similar)
+that can write while its cwd or an argument is inside a work tree (rule 3); and by sed outside its read-only print, delete and
+substitute forms (rule 4). Otherwise it is allowed. A command matching main_allow_commands, or a script run from a Claude job tmp dir
+(is_job_script_command: bash/sh/py/python/powershell with a path under ~/.claude/jobs/<id>/tmp/ or $CLAUDE_JOB_DIR/tmp/), is allowed
+as before. For the main session, nothing else is refused by the policy: background '&', '$(' and backticks pass unless a rule above denies them. The redirects 2>/dev/null, >/dev/null, 2>&1 and &>/dev/null are allowed when unquoted
 and delimited, and are stripped before the check; any other '<' or '>' is refused. Shell comments are off
 (a mid-word '#' is literal, as in bash). Each command's banned
 options (SIMPLE_BAD_FLAGS) are matched option-aware: a long name is refused when any banned long
@@ -39,10 +42,19 @@ option starts with it (GNU prefixes), and a short cluster when it holds a banned
 print/delete/substitute only, with no -i, -f, -s or extra scripts. git --output and --ext-diff
 are refused on every subcommand. rg --pre and --hostname-bin are refused.
 
-Write rules: a write is allowed only under an allowed root (cwd/.claude/plans, ~/.claude/plans,
-the job tmp dir, /tmp/claude-UID, or the memory dir) when the lexical path and the realpath are
-both under the root, and no root guard path is a symlink. ~/.claude/hooks, settings.json and
-settings.local.json are never writable by the main session, whatever the roots say.
+Write rules: the main session may write any path that is not code. A path is code when it lies inside
+a git work tree, checked as typed and as its realpath (code_root). Protected paths (_protected) are never
+writable by the main session: ~/.claude/hooks, ~/.claude/settings.json and ~/.claude/settings.local.json,
+checked as typed and by realpath, through the Write tools and shell writes alike. A write under an allowed
+root (cwd/.claude/plans, ~/.claude/plans, the job tmp dir, /tmp/claude-UID, or the memory dir) is allowed
+when it is not protected, as long as the lexical path and the realpath are both under the root and no root
+guard path is a symlink. Other code outside those roots is denied for the main session. Reviewer and
+diagnoser writes stay limited to the temp roots (tmp_only). Delete rules (main session only, rule 5): rm -r/-R
+(and long-option prefixes of --recursive) and find -delete or find -exec rm are allowed only when every target
+is strictly under a scratch root (the job tmp dir or /tmp/claude-UID), checked lexically and by realpath; a
+variable, an unmatched glob, an xargs-supplied target or a relative target after a cd in the same command is
+denied. mv of a directory that is a git work tree, or holds .git within 3 levels, is denied unless it is
+strictly under scratch.
 """
 import fnmatch, json, os, posixpath, random, re, shlex, sys, time
 
@@ -56,10 +68,11 @@ EXECUTOR_SLUGS = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexl
 
 def hint():
     slug = random.choice(EXECUTOR_SLUGS)
-    return ('Main agent is read-only: delegate this to a subagent, e.g. '
+    return ('Main agent is read-only for code: delegate this to a subagent, e.g. '
             'Agent(subagent_type="%s", isolation="worktree", prompt=<self-contained task + short report format>); '
             'the task must be in_progress with owner equal to that executor name (pool: %s). '
-            'Main may only write plans (.claude/plans/), memory files, and job/scratch tmp dirs.'
+            'Main may write any file that is not inside a git repo or worktree (plans, memory, scratch and job tmp dirs). '
+            '~/.claude/hooks, settings.json and settings.local.json are never writable by main.'
             % (slug, ", ".join(EXECUTOR_SLUGS)))
 
 
@@ -97,13 +110,27 @@ def _root_candidates(cwd, tmp_only=False):
     return out
 
 
-def _protected(real):
-    """True for paths the main session may never write, whatever the roots say (real is _real'd):
-    anything under ~/.claude/hooks, and ~/.claude/settings.json / settings.local.json."""
-    if _under(real, _real(os.path.join(HOME, ".claude", "hooks"))):
-        return True
-    return any(real == _real(os.path.join(HOME, ".claude", name))
-               for name in ("settings.json", "settings.local.json"))
+def code_root(path, cwd):
+    """The git work tree (repo root) that path lies in, or None. Checked as typed and as its realpath.
+    A work tree is a directory with a .git entry: a .git directory, or a .git file in a linked worktree.
+    Walks up from path, or from its nearest existing parent, to the filesystem root."""
+    full = os.path.join(cwd or os.getcwd(), path)
+    for start in (_lexical(full), _real(full)):
+        d = start
+        while not os.path.exists(d) and os.path.dirname(d) != d:
+            d = os.path.dirname(d)
+        while True:
+            if os.path.exists(os.path.join(d, ".git")):
+                return d
+            if os.path.dirname(d) == d:
+                break
+            d = os.path.dirname(d)
+    return None
+
+
+def code_path(path, cwd):
+    """True when path lies inside a git work tree (see code_root)."""
+    return code_root(path, cwd) is not None
 
 
 def _memory_rel(p, base):
@@ -126,19 +153,24 @@ def _in_memory_dir(typed, real):
     return not os.path.islink(os.path.join(proj_typed, t_parts[0], "memory"))
 
 
-def path_allowed(path, cwd, tmp_only=False):
-    """A write is allowed only when the target is under an allowed root AND all of these hold:
-    (a) the lexical (normalized, unresolved) target is under the lexical root;
-    (b) the realpath of the target is under the realpath of the root;
-    (c) no guard path of that root is a symlink;
-    and the target is not a protected path (see _protected), checked on its realpath.
-    tmp_only (reviewers) allows only the temp roots: no plans dirs and no memory dir."""
-    if not path or not isinstance(path, str):
-        return False
-    full = os.path.join(cwd or os.getcwd(), path)
-    typed, real = _lexical(full), _real(full)
-    if _protected(real):
-        return False
+def _protected(path):
+    """True for a normalized path (typed or real) the main session never writes: anything under ~/.claude/hooks,
+    and ~/.claude/settings.json and settings.local.json. Both the typed and the resolved HOME are compared."""
+    for home in {_lexical(HOME), _real(HOME)}:
+        hooks = os.path.join(home, ".claude", "hooks")
+        if _under(path, _lexical(hooks)) or _under(path, _real(hooks)):
+            return True
+        for name in ("settings.json", "settings.local.json"):
+            base = os.path.join(home, ".claude", name)
+            if path in (_lexical(base), _real(base)):
+                return True
+    return False
+
+
+def _in_allowed_root(typed, real, cwd, tmp_only):
+    """True when a write lands under an allowed root: (a) the lexical (normalized, unresolved) target is under
+    the lexical root, (b) the realpath of the target is under the realpath of the root, (c) no guard path of
+    that root is a symlink. Main also gets the memory dir. tmp_only (reviewers) gets the temp roots only."""
     for root, guard in _root_candidates(cwd, tmp_only):
         if any(os.path.islink(g) for g in guard):
             continue
@@ -147,11 +179,42 @@ def path_allowed(path, cwd, tmp_only=False):
     return False if tmp_only else _in_memory_dir(typed, real)
 
 
+def write_denial(path, cwd, tmp_only=False):
+    """None when a write to path is allowed, else the reason it is denied. A write under an allowed root is
+    always allowed (see _in_allowed_root). Otherwise the main session may write anything that is not code
+    (code_root); reviewers (tmp_only) are denied outside the temp roots."""
+    if not path or not isinstance(path, str):
+        return "no file path"
+    full = os.path.join(cwd or os.getcwd(), path)
+    typed, real = _lexical(full), _real(full)
+    if _protected(typed) or _protected(real):
+        return "%s is a protected harness path (hooks, settings.json, settings.local.json)" % full
+    if _in_allowed_root(typed, real, cwd, tmp_only):
+        return None
+    if tmp_only:
+        return "reviewer agents may write only temp roots (job tmp dir, /tmp/claude-UID)"
+    repo = code_root(path, cwd)
+    if repo:
+        return "main may not edit code in a git repo/worktree (%s); delegate to an executor" % repo
+    return None
+
+
+def path_allowed(path, cwd, tmp_only=False):
+    """True when write_denial allows the write."""
+    return write_denial(path, cwd, tmp_only) is None
+
+
+def _one_line(text):
+    """text with CR and LF escaped, so a log entry stays on one line."""
+    return str(text).replace("\r", "\\r").replace("\n", "\\n")
+
+
 def deny(reason, tool, detail):
     try:
         log = os.path.join(HOME, ".claude", "hooks", "main-readonly.log")
         with open(log, "a", encoding="utf-8", errors="replace") as f:
-            f.write("%s DENY %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), tool, detail[:200]))
+            f.write("%s DENY %s %s || reason=%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), tool,
+                                                      _one_line(detail)[:2000], _one_line(reason)))
     except Exception:
         pass
     print(json.dumps({"hookSpecificOutput": {
@@ -372,6 +435,8 @@ def _gh(args):
     return False, "gh %s is not on the read-only list" % " ".join(args[:2])
 
 
+# sed -n print ranges only, joined by ';' (e.g. '1,6p;80,100p' or '5p;$p'): nothing else may appear in the script.
+SED_PRINT = re.compile(r"^\s*(?:\d+|\$)(?:\s*,\s*(?:\d+|\$))?\s*p(?:\s*;\s*(?:\d+|\$)(?:\s*,\s*(?:\d+|\$))?\s*p)*\s*$")
 SED_FLAGS = {"-n", "-E", "-r", "--quiet", "--silent", "--regexp-extended"}
 
 
@@ -402,7 +467,7 @@ def _sed(args):
     if len(exprs) > 1:
         return False, "sed: only one script allowed"
     script = exprs[0] if exprs else (operands[0] if operands else None)
-    if script is None or not SED_SCRIPT.match(script):
+    if script is None or not (SED_SCRIPT.match(script) or SED_PRINT.match(script)):
         return False, "sed script not in the simple print/delete/substitute form"
     return True, ""
 
@@ -437,14 +502,15 @@ def _script_check(path, flags):
     entry fullmatches BOTH os.path.normpath(path) and os.path.realpath(path) AND its flags permit
     every given flag. Requiring one entry to match both paths stops a symlink from making a typed
     name match one entry while the resolved file is governed by another entry's flags."""
-    norm = os.path.normpath(path)
+    # Patterns are in forward-slash form; on Windows normpath/realpath return backslashes, so fold them.
+    norm = _slash(os.path.normpath(path))
     if not any(rx.fullmatch(norm) for rx, _ in SCRIPTS):
         return None
     if not os.path.isabs(path):
         return False, "script path %s must be absolute" % path
-    if ".." in path.split("/"):
+    if ".." in _slash(path).split("/"):
         return False, "script path %s contains '..'" % path
-    real = os.path.realpath(path)
+    real = _slash(os.path.realpath(path))
     both = [allowed for rx, allowed in SCRIPTS if rx.fullmatch(norm) and rx.fullmatch(real)]
     if not both:
         return False, "script path %s resolves to %s, which no single configured entry matches" % (path, real)
@@ -877,6 +943,702 @@ def strip_reviewer_cd(cmd):
     return m.group(2).strip() or " "
 
 
+# ---- main-session shell policy ----
+# A command the read-only allowlist accepts passes unchanged. Any other command is allowed unless a rule
+# denies it: 1 build/test runner; 2 a file-mutating command or redirect whose target is a code path
+# (sed -i and perl -i included); 3 inline code that can write while the cwd or an argument is a code path;
+# 4 sed outside the read-only print/delete/substitute form (sed -n, no -i). `cd X` changes the cwd used
+# to resolve relative targets for the rest of the command. Reviewers never reach this code.
+
+MAX_NEST = 4
+SHELL_EXT = (".exe", ".cmd", ".bat", ".ps1")
+OPS = ("&>>", "&>", "&&", "||", "<<<", "<<-", "<<", ">>", ">|", ">&", "<&", ";", "|", "&", "<", ">", "(", ")", "\n")
+OPCH = set("&|;<>()\n")
+WRITE_REDIRS = ("&>>", "&>", ">>", ">|", ">")
+PREFIX_WORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "time", "nohup", "command",
+                "builtin", "exec"}
+WRAPPERS = {"env", "nice", "timeout", "sudo", "xargs"}  # run the command that follows (see _after_wrapper)
+SUDO_ARG = {"-u", "-g", "-C", "-D", "-p", "-r", "-t", "-T", "-U"}  # sudo options that take a value
+XARGS_ARG = {"-I", "-n", "-P", "-L", "-d", "-a", "-s", "-E"}      # xargs options that take a value
+FIND_EXEC = ("-exec", "-execdir", "-ok", "-okdir")
+BUILD_NAMES = {"make", "gmake", "mingw32-make", "nmake", "msbuild", "ctest"}
+PY_NAMES = {"python", "python3", "py"}
+PY_VER = re.compile(r"^python\d+(\.\d+)*$")
+INLINE_NAMES = {"node", "perl", "ruby", "php"}
+SH_SHELLS = {"bash", "sh", "zsh"}
+PS_SHELLS = {"pwsh", "powershell"}
+MUT_LAST = {"cp", "install", "ln"}                         # the written entry is the last operand
+MUT_ALL = {"mv", "rm", "touch", "mkdir", "rmdir", "tee"}   # every operand is written or removed
+INLINE_FLAGS = {"-c", "-e", "-E", "--eval", "-r"}
+PS_NAMED = {"-path", "-filepath", "-literalpath", "-destination", "-name"}
+PS_MUT = {"set-content", "add-content", "out-file", "copy-item", "move-item", "remove-item", "new-item",
+          "sc", "ac", "ni", "ri", "mi", "cpi", "del", "erase"}
+PS_COPYLIKE = {"copy-item", "move-item", "cpi", "mi"}
+PS_WRITE = re.compile(r"Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Remove-Item|New-Item"
+                      r"|\b(sc|ac|ni|ri|mi|cpi|del|erase)\b|>", re.I)
+WRITE_HINT = re.compile(r"open\s*\(|write|unlink|remove|rmtree|rename|replace\s*\(|mkdir|makedirs|copy|move|"
+                        r"touch|system|popen|spawn|exec|subprocess|shutil|truncate|chmod|\b(rm|mv|cp|sed|git|tee)\b|>",
+                        re.I)
+
+
+def _native(p):
+    """Git Bash drive form (/c/x) as C:/x on Windows; other paths unchanged."""
+    m = re.match(r"^/([A-Za-z])(?:/|$)", p)
+    if m and os.name == "nt":
+        return m.group(1).upper() + ":" + p[2:] if p[2:] else m.group(1).upper() + ":/"
+    return p
+
+
+def _resolve(p, base):
+    """Normalized absolute form of word p relative to base (~ and known $VARs expanded)."""
+    p = _native(os.path.expandvars(os.path.expanduser(p)))
+    return os.path.normpath(os.path.join(base, p))
+
+
+def _code_hit(p, base):
+    """What a write to word p (relative to base) would land in, or None: "git work tree <root>" for a path inside
+    a work tree, "protected path <path>" for a protected harness path. An empty word is not a path."""
+    if not p:
+        return None
+    full = _resolve(p, base)
+    if _protected(_lexical(full)) or _protected(_real(full)):
+        return "protected path " + full
+    repo = code_root(full, base)
+    return "git work tree " + repo if repo else None
+
+
+def _arg_hit(args, base):
+    """First code path among the cwd, the arguments and the path-like pieces of each argument, or None."""
+    hit = code_root(base, base)
+    if hit:
+        return "git work tree " + hit
+    for a in args:
+        for piece in [a] + [q for q in re.split(r"[\s'\"(),;=|]+", a) if re.search(r"[\\/]", q)]:
+            hit = _code_hit(piece, base)
+            if hit:
+                return hit
+    return None
+
+
+def _operands(args):
+    return [a for a in args if a and a != "--" and not a.startswith("-")]
+
+
+def _cmd_name(word):
+    """Lowercase command name: directory and Windows executable extension removed."""
+    base = _slash(word).rsplit("/", 1)[-1].lower()
+    for ext in SHELL_EXT:
+        if base.endswith(ext):
+            return base[:-len(ext)]
+    return base
+
+
+def _after_wrapper(name, words):
+    """Index in words (words[0] is the wrapper) of the command a wrapper runs. Its own options and operands are
+    skipped: env's -u NAME, -C DIR and VAR=value pairs, nice's -n N, timeout's DURATION, sudo's -u USER, xargs' -I X."""
+    i, n = 1, len(words)
+    if name == "env":
+        while i < n and (words[i].startswith("-") or ENV_RE.match(words[i])):
+            i += 2 if words[i] in ("-u", "-C") else 1
+        return i
+    if name == "nice":
+        while i < n and words[i].startswith("-"):
+            i += 2 if words[i] == "-n" else 1
+        return i
+    if name == "timeout":
+        while i < n and words[i].startswith("-"):
+            i += 2 if words[i] in ("-s", "-k") else 1
+        return i + 1  # the DURATION operand
+    if name == "sudo":
+        while i < n and words[i].startswith("-"):
+            i += 2 if words[i] in SUDO_ARG else 1
+        return i
+    while i < n and words[i].startswith("-"):  # xargs
+        i += 2 if words[i] in XARGS_ARG else 1
+    return i
+
+
+def _strip_prefix(words, wrappers=None):
+    """Words after leading VAR=value assignments, reserved words and wrappers (do, then, time, env, timeout, ...).
+    The names of the wrappers passed through are appended to wrappers when that is a list."""
+    i = 0
+    while i < len(words):
+        name = _cmd_name(words[i])
+        if ENV_RE.match(words[i]) or words[i] in PREFIX_WORDS:
+            i += 1
+        elif name in WRAPPERS:
+            if wrappers is not None:
+                wrappers.append(name)
+            i += _after_wrapper(name, words[i:])
+        else:
+            break
+    return words[i:]
+
+
+def _mutating(name, args):
+    """True when the command name with args writes or removes files (the by-name mutators of rules 2 and 4)."""
+    if name in MUT_LAST or name in MUT_ALL or name == "dd" or name in PS_MUT:
+        return True
+    if name == "sed":
+        return any(a == "--in-place" or a.startswith("--in-place=")
+                   or (a.startswith("-") and not a.startswith("--") and "i" in a[1:]) for a in args)
+    if name == "perl":
+        return any(re.match(r"^-[A-Za-z]*i", a) for a in args)
+    return name == "patch" and "--dry-run" not in args  # patch edits the files its diff names, from the cwd
+
+
+def _lex(cmd):
+    """Tokens of cmd with bash quoting: ("w", word), ("rw", op, target) for a redirect target, ("hd", delim) for
+    a heredoc delimiter, ("op", op) for a separator or redirect operator, ("body", text) for a heredoc body.
+    Raises ValueError on an unterminated quote."""
+    toks, cur = [], None
+    pend = None      # redirect operator waiting for its target word
+    hd_next = False  # the next word is a heredoc delimiter
+    hds = []         # delimiters opened on the current line
+    i, n = 0, len(cmd)
+
+    def add_word(text):
+        nonlocal pend, hd_next
+        if hd_next:
+            hd_next = False
+            hds.append(text)
+            toks.append(("hd", text))
+        elif pend is not None:
+            toks.append(("rw", pend, text))
+            pend = None
+        else:
+            toks.append(("w", text))
+
+    while i < n:
+        c = cmd[i]
+        if c in " \t":
+            if cur is not None:
+                add_word(cur)
+                cur = None
+            i += 1
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                raise ValueError("unterminated single quote")
+            cur = (cur or "") + cmd[i + 1:j]
+            i = j + 1
+        elif c == '"':
+            j, s = i + 1, []
+            while j < n and cmd[j] != '"':
+                if cmd[j] == "\\" and j + 1 < n and cmd[j + 1] in '"\\$`\n':
+                    s.append(cmd[j + 1])
+                    j += 2
+                else:
+                    s.append(cmd[j])
+                    j += 1
+            if j >= n:
+                raise ValueError("unterminated double quote")
+            cur = (cur or "") + "".join(s)
+            i = j + 1
+        elif c == "\\" and i + 1 < n and (cmd[i + 1].isalnum() or cmd[i + 1] in "._-:~"):
+            # A Windows path separator (C:\Users\x), not an escape: keep the backslash.
+            cur = (cur or "") + c
+            i += 1
+        elif c == "\\" and i + 1 < n:
+            cur = (cur or "") + cmd[i + 1]
+            i += 2
+        elif c in OPCH:
+            op = next(o for o in OPS if cmd.startswith(o, i))
+            if cur is not None:
+                if op[0] in "<>" and cur.isdigit():
+                    cur = None  # a file descriptor number, as in 2>
+                else:
+                    add_word(cur)
+                    cur = None
+            i += len(op)
+            toks.append(("op", op))
+            if op[0] in "<>" or op in ("&>", "&>>"):  # &> and &>> redirect stdout and stderr
+                pend = op
+                hd_next = op in ("<<", "<<-")
+            else:
+                pend, hd_next = None, False
+                if op == "\n" and hds:
+                    for delim in hds:
+                        lines = []
+                        while i < n:
+                            j = cmd.find("\n", i)
+                            j = n if j < 0 else j
+                            line = cmd[i:j]
+                            i = j + 1
+                            if line.lstrip("\t") == delim:
+                                break
+                            lines.append(line)
+                        toks.append(("body", "\n".join(lines)))
+                    hds.clear()
+        else:
+            cur = (cur or "") + c
+            i += 1
+    if cur is not None:
+        add_word(cur)
+    return toks
+
+
+def _commands(toks):
+    """Simple commands in order: dicts with words, redirs [(op, target)] and heredoc (its body text or None)."""
+    out, cur, hd_cmd = [], None, None
+    for t in toks:
+        kind = t[0]
+        if kind == "op":
+            if t[1][0] not in "<>" and t[1] not in ("&>", "&>>"):
+                cur = None  # a separator starts a new simple command
+            continue
+        if kind == "body":
+            if hd_cmd is not None:
+                hd_cmd["heredoc"] = t[1]
+            hd_cmd = None
+            continue
+        if cur is None:
+            cur = {"words": [], "redirs": [], "heredoc": None}
+            out.append(cur)
+        if kind == "w":
+            cur["words"].append(t[1])
+        elif kind == "rw":
+            cur["redirs"].append((t[1], t[2]))
+        elif kind == "hd":
+            hd_cmd = cur
+    return out
+
+
+def _subst(cmd):
+    """Text inside backticks, $( ), <( ) and >( ): commands the shell runs as well."""
+    out = re.findall(r"`([^`]*)`", cmd)
+    for opener in ("$(", "<(", ">("):
+        i = 0
+        while True:
+            j = cmd.find(opener, i)
+            if j < 0:
+                break
+            depth, k = 0, j + len(opener) - 1
+            while k < len(cmd):
+                if cmd[k] == "(":
+                    depth += 1
+                elif cmd[k] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k += 1
+            out.append(cmd[j + len(opener):k])
+            i = j + len(opener)
+    return out
+
+
+def _why2(shown, path, repo):
+    return ("rule 2 (code-path mutation): %s would write %s, inside %s" % (shown, path, repo))
+
+
+def _is_build_test(name, args):
+    sub = next((a for a in args if not a.startswith("-")), "")
+    if name in BUILD_NAMES:
+        return True
+    if name == "cmake":
+        return "--build" in args
+    if name.startswith("bazel"):
+        return sub in ("build", "test", "run", "coverage")
+    if name in ("pytest", "py.test"):
+        return True
+    if name in ("npm", "pnpm", "yarn"):
+        return sub in ("test", "build", "run")
+    if name in ("cargo", "go"):
+        return sub in ("build", "test")
+    if name in PY_NAMES or PY_VER.match(name):
+        return "-m" in args and args[args.index("-m") + 1:args.index("-m") + 2] == ["pytest"]
+    return False
+
+
+def _sed_denial(args, cwd, shown):
+    inplace = [a for a in args if a == "--in-place" or a.startswith("--in-place=")
+               or (a.startswith("-") and not a.startswith("--") and "i" in a[1:])]
+    if inplace:
+        ops = _operands(args)
+        script_given = any(a in ("--expression", "--file") or a.startswith(("--expression=", "--file="))
+                           or (a.startswith("-") and not a.startswith("--") and re.search(r"[ef]", a[1:]))
+                           for a in args)
+        if not script_given:
+            ops = ops[1:]  # the first operand is the script; the rest are the files it edits
+        for t in ops:
+            hit = _code_hit(t, cwd)
+            if hit:
+                return _why2(shown, t, hit)
+        return None
+    if _sed(args)[0]:
+        return None
+    return "rule 4 (sed): %s is not a read-only sed -n print/delete/substitute form" % shown
+
+
+def _ps_targets(name, args):
+    """Paths a PowerShell write cmdlet names: its -Path/-FilePath/... values, else its first positional
+    (every positional for Copy-Item and Move-Item)."""
+    named, pos, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("-") and len(a) > 1:
+            if a.lower() in PS_NAMED and i + 1 < len(args):
+                named.append(args[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        pos.append(a)
+        i += 1
+    if name in PS_COPYLIKE:
+        return named + pos
+    return named or pos[:1]
+
+
+def _git_denial(args, cwd, shown):
+    """Main's git is origin's read-only git (_git): every other subcommand, option or --output is denied."""
+    ok, why = _git(args)
+    if ok:
+        return None
+    return "rule 6 (git): %s. Main may run only read-only git (%s)" % (why, shown)
+
+
+GIST_READ = ("view", "list")  # gh gist view / list: the only gh addition for main
+
+
+def _gh_denial(args, shown):
+    """Main's gh is origin's read-only gh (_gh) plus gh gist view|list."""
+    ok, why = _gh(args)
+    if ok or (len(args) >= 2 and args[0] == "gist" and args[1] in GIST_READ):
+        return None
+    return "rule 7 (gh): %s. Main may run only read-only gh (%s)" % (why, shown)
+
+
+GITGH_CALL = re.compile(r"""(?:^|["'`(\[;&|]|\b(?:then|do|exec|sudo|env|xargs)\s)\s*(?:[\w./-]*/)?(git|gh)\b([^\n;&|`]*)""",
+                        re.M)
+
+
+def _gitgh_text_denial(text):
+    """A script's git/gh calls, found where a command can start, must pass the same validators as a command line."""
+    for m in GITGH_CALL.finditer(text):
+        toks = [t for t in re.split(r"[\s\"',\[\]()]+", m.group(2)) if t]
+        if not toks:
+            continue
+        ok, why = _git(toks) if m.group(1) == "git" else _gh_denial_ok(toks)
+        if not ok:
+            return "rule 9 (script): %s %s. A script run by main may not run it (%s)" % (m.group(1), " ".join(toks), why)
+    return None
+
+
+def _gh_denial_ok(args):
+    return (True, "") if _gh_denial(args, "") is None else (False, "not a read-only gh call")
+
+
+def _gitgh_in_run(name, words, args, body, cwd):
+    """Scans inline code, heredoc bodies and small script files that main runs for git/gh calls."""
+    texts = [t for t in (body, _flag_arg(args, INLINE_FLAGS)) if t]
+    targets = [words[0]] + list(args)
+    for t in targets:
+        p = _resolve(t, cwd) if t and not t.startswith("-") else None
+        if p and os.path.isfile(p) and os.path.getsize(p) <= 262144:
+            with open(p, "rb") as fh:
+                texts.append(fh.read().decode("utf-8", "replace"))
+    for text in texts:
+        why = _gitgh_text_denial(text)
+        if why:
+            return why
+    return None
+
+
+RECURSIVE_LONG = "--recursive"
+
+
+def _recursive(args):
+    """True when rm's args select recursion: -r or -R in a short cluster, or a long-option prefix of --recursive."""
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--"):
+            if len(a) >= 3 and RECURSIVE_LONG.startswith(a):
+                return True
+        elif a.startswith("-") and len(a) > 1 and ("r" in a[1:] or "R" in a[1:]):
+            return True
+    return False
+
+
+def _absolute(p):
+    return os.path.isabs(os.path.expanduser(p))
+
+
+def _scratch_roots():
+    """The scratch roots: the Claude job tmp dir (CLAUDE_JOB_DIR/tmp) and /tmp/claude-UID, when known."""
+    roots = []
+    job = os.environ.get("CLAUDE_JOB_DIR")
+    if job:
+        roots.append(os.path.join(job, "tmp"))
+    if hasattr(os, "getuid"):  # POSIX only
+        roots.append("/tmp/claude-%d" % os.getuid())
+    return roots
+
+
+def _scratch_target(full):
+    """True when the absolute path full lies strictly under a scratch root (never the root itself), both as typed
+    and by realpath."""
+    typed, real = _lexical(full), _real(full)
+    for root in _scratch_roots():
+        r_typed, r_real = _lexical(root), _real(root)
+        if typed.startswith(r_typed + os.sep) and real.startswith(r_real + os.sep):
+            return True
+    return False
+
+
+def _scratch_ok(raw, cwd, moved):
+    """True when target word raw can be checked and lies strictly under scratch: no variable or substitution, no
+    relative path after a cd in the same command, and the resolved path passes _scratch_target."""
+    if "$" in raw or "`" in raw or (moved and not _absolute(raw)):
+        return False
+    return _scratch_target(_resolve(raw, cwd))
+
+
+def _rm_denial(args, cwd, shown, fed, moved):
+    """rule 5: rm -r/-R removes whole trees, so every target must be strictly under a scratch root. A variable, a glob
+    whose directory is not under scratch, an xargs-supplied target or a relative target after a cd cannot be checked
+    and is denied. Non-recursive rm is left to rule 2."""
+    if not _recursive(args):
+        return None
+    if fed:
+        return "rule 5 (delete): %s takes its targets from xargs, which cannot be checked against scratch" % shown
+    for t in _operands(args):
+        glob = re.search(r"[*?\[]", t)
+        if glob:  # the directory the glob works in must be under scratch; its matches then are too
+            base_part = t[:glob.start()]
+            base_part = base_part[:base_part.rfind("/") + 1] or "."
+            ok = _scratch_ok(base_part, cwd, moved) and "$" not in t and "`" not in t
+        else:
+            ok = _scratch_ok(t, cwd, moved)
+        if not ok:
+            return ("rule 5 (delete): %s removes %s, which is not a path strictly under a scratch dir "
+                    "(job tmp or /tmp/claude-UID)" % (shown, t))
+    return None
+
+
+def _has_git_within(top, levels, cap=5000):
+    """True when top, or a directory up to levels below it, holds a .git entry; False otherwise; None when the walk
+    reaches cap entries (the caller denies). Symlinked directories are not followed."""
+    stack, seen = [(top, 0)], 0
+    while stack:
+        d, depth = stack.pop()
+        if os.path.exists(os.path.join(d, ".git")):
+            return True
+        if depth >= levels:
+            continue
+        try:
+            with os.scandir(d) as it:
+                children = [e.path for e in it if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+        for child in children:
+            seen += 1
+            if seen > cap:
+                return None
+            stack.append((child, depth + 1))
+    return False
+
+
+def _mv_denial(args, cwd, shown):
+    """rule 5: mv of a directory that is a git work tree, or holds a .git within 3 levels, would move a repo: denied
+    unless the directory is strictly under a scratch root. A walk that hits its cap is denied too."""
+    for s in _operands(args)[:-1]:
+        if "$" in s or "`" in s:
+            return "rule 5 (delete): %s moves %s, which cannot be checked (variable or substitution)" % (shown, s)
+        full = _resolve(s, cwd)
+        if not os.path.isdir(full) or _scratch_target(full):
+            continue
+        found = _has_git_within(full, 3)
+        if found is None or found:
+            return ("rule 5 (delete): %s would move %s, a git work tree or a tree holding .git, outside scratch"
+                    % (shown, s))
+    return None
+
+
+def _find_denial(args, cwd, shown, depth, moved=False):
+    """find -delete removes what it finds under its start paths; -exec/-ok runs a command on them. The command
+    run by -exec is checked too (find . -exec sh -c ... is a shell)."""
+    starts = []
+    for a in args:
+        if a.startswith("-") or a in ("(", "!", ")"):
+            break
+        starts.append(a)
+    mutates = removes = "-delete" in args
+    for i, a in enumerate(args):
+        if a not in FIND_EXEC:
+            continue
+        end = next((j for j in range(i + 1, len(args)) if args[j] in (";", "+")), len(args))
+        inner = args[i + 1:end]
+        if not inner:
+            continue
+        mutates = mutates or _mutating(_cmd_name(inner[0]), inner[1:])
+        if _cmd_name(inner[0]) == "rm":
+            removes = True  # its targets are the start paths' contents, checked below
+            continue
+        why = _rule_denial(inner, cwd, {}, depth + 1, moved=moved)
+        if why:
+            return why
+    if removes:
+        for s in (starts or ["."]):
+            if not _scratch_ok(s, cwd, moved):
+                return ("rule 5 (delete): %s deletes under %s, which is not a path strictly under a scratch dir "
+                        "(job tmp or /tmp/claude-UID)" % (shown, s))
+    for s in (starts or ["."]):
+        hit = _code_hit(s, cwd) if mutates else None
+        if hit:
+            return _why2(shown, s, hit)
+    return None
+
+
+def _cmd_script(args):
+    """The command text cmd.exe runs after its /c or /k switch (the rest of the line), or None."""
+    for i, a in enumerate(args[:-1]):
+        if a.lower() in ("/c", "/k"):
+            return " ".join(args[i + 1:])
+    return None
+
+
+def _dash_c(args):
+    """The script after a bash/sh -c style flag (-c, -lc, ...), or None."""
+    for i, a in enumerate(args):
+        if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a) and i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+
+def _ps_text(args):
+    """The PowerShell command text after -Command (or a prefix of it), or None."""
+    for i, a in enumerate(args):
+        if a.lower() in ("-c", "-co", "-com", "-comm", "-comma", "-comman", "-command") and i + 1 < len(args):
+            return " ".join(args[i + 1:])
+    return None
+
+
+def _flag_arg(args, flags):
+    for i, a in enumerate(args[:-1]):
+        if a in flags:
+            return args[i + 1]
+    return None
+
+
+def _rule_denial(words, cwd, c, depth, fed=False, moved=False):
+    """The denial reason for one simple command (after cd handling), or None. fed: an xargs wrapper feeds the
+    command its targets on stdin, so the cwd stands for them. moved: an earlier cd in the same command changed cwd."""
+    name, args = _cmd_name(words[0]), words[1:]
+    shown = " ".join(words)[:160]
+    if _is_build_test(name, args):
+        return "rule 1 (build/test): %s runs a build or test runner" % shown
+    if fed and _mutating(name, args):
+        hit = _code_hit(cwd, cwd)
+        if hit:
+            return _why2(shown, cwd, hit)
+    if name == "rm":
+        why = _rm_denial(args, cwd, shown, fed, moved)
+        if why:
+            return why
+    if name == "mv":
+        why = _mv_denial(args, cwd, shown)
+        if why:
+            return why
+    if name == "sed":
+        return _sed_denial(args, cwd, shown)
+    if name == "git":
+        return _git_denial(args, cwd, shown)
+    if name == "gh":
+        return _gh_denial(args, shown)
+    if name == "eval":  # eval runs its words as a command line: checked like bash -c
+        return shell_denial(" ".join(args), cwd, depth + 1, moved) if args else None
+    if name in ("source", "."):  # sourcing runs a file the policy cannot check
+        return "rule 8 (sourcing): %s runs a file the policy cannot check" % shown if args else None
+    if name == "find":
+        return _find_denial(args, cwd, shown, depth, moved)
+    if name == "cmd":  # cmd /c "<command>" runs the rest of its line as a command, checked like bash -c
+        script = _cmd_script(args)
+        return shell_denial(script, cwd, depth + 1, moved) if script is not None else None
+    tgts = None
+    if name in MUT_LAST:
+        tgts = _operands(args)[-1:]
+    elif name in MUT_ALL:
+        tgts = _operands(args)
+    elif name == "dd":
+        tgts = [a[3:] for a in args if a.startswith("of=")]
+    elif name == "perl" and any(re.match(r"^-[A-Za-z]*i", a) for a in args):
+        tgts = _operands(args)
+    elif name == "patch" and "--dry-run" not in args:
+        tgts = [cwd] + _operands(args)
+    elif name in PS_MUT:
+        tgts = _ps_targets(name, args)
+    if tgts is not None:
+        for t in tgts:
+            hit = _code_hit(t, cwd)
+            if hit:
+                return _why2(shown, t, hit)
+        return None
+    body = c.get("heredoc")
+    why = _gitgh_in_run(name, words, args, body, cwd)
+    if why:
+        return why
+    if name in SH_SHELLS:
+        script = _dash_c(args)
+        if script is None and body is not None:
+            script = body
+        if script is not None:
+            return shell_denial(script, cwd, depth + 1, moved)
+        return None
+    text, pat = None, WRITE_HINT
+    if name in PS_SHELLS:
+        text, pat = _ps_text(args), PS_WRITE
+    elif name in PY_NAMES or PY_VER.match(name) or name in INLINE_NAMES:
+        text = body if body is not None else _flag_arg(args, INLINE_FLAGS)
+    if text and pat.search(text) and _arg_hit(args, cwd):
+        return ("rule 3 (inline code): %s runs inline code that can write while the cwd or an argument is inside "
+                "%s" % (shown, _arg_hit(args, cwd)))
+    return None
+
+
+def _simple_denial(c, cwd, depth, moved=False):
+    """(denial reason or None, cwd after this simple command)."""
+    for op, tgt in c["redirs"]:
+        if op in WRITE_REDIRS or (op == ">&" and tgt != "-" and not tgt.isdigit()):
+            hit = _code_hit(tgt, cwd)
+            if hit:
+                return ("rule 2 (code-path mutation): redirect %s %s writes inside %s"
+                        % (op, tgt, hit)), cwd
+    wrappers = []
+    words = _strip_prefix(c["words"], wrappers)
+    if not words:
+        return None, cwd
+    if _cmd_name(words[0]) in ("cd", "pushd"):
+        args = [a for a in words[1:] if not a.startswith("-")]
+        if words[1:2] == ["-"]:
+            return None, cwd
+        return None, _resolve(args[0] if args else "~", cwd)
+    return _rule_denial(words, cwd, c, depth, "xargs" in wrappers, moved), cwd
+
+
+def shell_denial(cmd, cwd=None, depth=0, moved=False):
+    """None when the main session may run cmd under the shell policy, else the denial reason (rule number first).
+    moved: the cwd was already changed by an earlier cd in the same command (relative targets then cannot be checked)."""
+    cwd = cwd or os.getcwd()
+    if depth > MAX_NEST:
+        return None
+    try:
+        simple = _commands(_lex(cmd))
+    except ValueError:
+        return None  # bash refuses an unterminated quote too
+    for inner in _subst(cmd):
+        why = shell_denial(inner, cwd, depth + 1, moved)
+        if why:
+            return why
+    start = cwd
+    for c in simple:
+        why, cwd = _simple_denial(c, cwd, depth, moved or cwd != start)
+        if why:
+            return why
+    return None
+
+
 def main():
     try:
         p = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
@@ -913,15 +1675,24 @@ def main():
             deny("Shell is disabled for reviewer agents. " + REVIEWER_READ_ONLY + " "
                  "Read-only commands (git diff/log/show, gh pr view, cat/grep/ls, cd <path> && ...) are allowed."
                  + (" Rejected because: " + why if why else ""), tool, str(ti.get("command", "")))
-        deny("Shell is disabled for the main agent (no creative edits via shell). "
-             "Read-only commands (git log/status/diff…, curl -s URL, cat/grep/ls, scripts listed in the local harness config) are allowed. "
-             + hint() + (" Rejected because: " + why if why else ""), tool, str(ti.get("command", "")))
+        # main session: the read-only allowlist did not accept the command, so apply the shell policy
+        cmd = str(ti.get("command", ""))
+        try:
+            why = shell_denial(cmd, cwd)
+        except Exception:
+            why = "rule 0 (internal error): the shell policy could not classify the command"
+        if why is None:
+            return
+        deny("Shell command blocked for the main agent. " + why + ". Main does not run builds, tests or code-path "
+             "edits itself: " + hint() + " Read-only commands, git, gh and scratch or non-repo writes stay allowed.",
+             tool, cmd)
     if tool in WRITE_TOOLS:
         path = ti.get(WRITE_TOOLS[tool], "")
-        if not path_allowed(path, cwd, tmp_only=reviewer):
+        why = write_denial(path, cwd, tmp_only=reviewer)
+        if why:
             if reviewer:
-                deny("Write to %s blocked. %s" % (path, REVIEWER_READ_ONLY), tool, str(path))
-            deny("Write to %s blocked for the main agent. %s" % (path, hint()), tool, str(path))
+                deny("Write to %s blocked. %s %s" % (path, why, REVIEWER_READ_ONLY), tool, str(path))
+            deny("Write to %s blocked for the main agent. %s. %s" % (path, why, hint()), tool, str(path))
 
 
 if __name__ == "__main__":
