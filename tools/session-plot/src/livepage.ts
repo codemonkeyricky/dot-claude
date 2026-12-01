@@ -43,6 +43,16 @@ const tasksFailed = new Set<string>();
 const tasksBusy = new Set<string>();
 const tasksFetchedAt = new Map<string, number>();
 const TASKS_GAP_MS = 3000;
+// Sessions whose Bash list (their longest Bash calls, from /api/live/bash) is expanded. Stored as a
+// JSON array of session ids in localStorage, like tasksOpen.
+const BASH_ROW_KEY = "session-plot.bashOpen";
+let bashRowOpen: Set<string> = loadBashRowOpen();
+// Bash lists per session id, and the fetch state (see fetchBashTop). The rate limit is TASKS_GAP_MS.
+const BASH_TOP_N = 10;
+const bashBySession = new Map<string, BashCall[]>();
+const bashFailed = new Set<string>();
+const bashBusy = new Set<string>();
+const bashFetchedAt = new Map<string, number>();
 // Rendered card node and the HTML it was built from, per session id (see renderCards).
 const cardEls = new Map<string, HTMLElement>();
 const cardHtmls = new Map<string, string>();
@@ -185,6 +195,23 @@ function loadTasksOpen(): Set<string> {
 function saveTasksOpen(): void {
   try {
     localStorage.setItem(TASKS_KEY, JSON.stringify([...tasksOpen]));
+  } catch {
+    // Not persisted; the expansion still applies until the page reloads.
+  }
+}
+
+function loadBashRowOpen(): Set<string> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(BASH_ROW_KEY) ?? "[]");
+    return new Set(Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveBashRowOpen(): void {
+  try {
+    localStorage.setItem(BASH_ROW_KEY, JSON.stringify([...bashRowOpen]));
   } catch {
     // Not persisted; the expansion still applies until the page reloads.
   }
@@ -452,9 +479,11 @@ function agentName(c: BashCall, s: LiveSnapshot): string {
 }
 
 // One call row. A capped call reads as a floor with the time-limit wording, never as an exact time.
-function callHtml(c: BashCall, s: LiveSnapshot, titles: Map<string, string>): string {
+// opts.noTitle leaves out the session title (the card's Bash list already sits under its title).
+function callHtml(c: BashCall, s: LiveSnapshot, titles: Map<string, string>, opts: { noTitle?: boolean } = {}): string {
   const dur = c.capped ? `≥ ${fmtBashMs(c.ms)} (hit time limit)` : fmtBashMs(c.ms);
-  const where = titles.get(c.sessionId) ?? c.sessionId.slice(0, 8);
+  const who = agentName(c, s);
+  const where = opts.noTitle ? who : `${titles.get(c.sessionId) ?? c.sessionId.slice(0, 8)} · ${who}`;
   const wait = c.kind === "wait" ? ` · waiting on ${c.waitsOn ?? "an unattributed launch"}` : "";
   const err = c.isError ? ` <span class="bash-err">error</span>` : "";
   const oneLine = c.cmd.replace(/\s+/g, " ");
@@ -463,7 +492,7 @@ function callHtml(c: BashCall, s: LiveSnapshot, titles: Map<string, string>): st
     `<div class="bash-call-top"><span class="mono bash-dur">${esc(dur)}</span>` +
     `<span class="bash-ckey">${esc(c.key)}</span>${err}</div>` +
     `<code class="bash-cmd" title="${esc(c.cmd)}">${esc(shorten(oneLine, 140))}</code>` +
-    `<div class="muted small bash-where">${esc(where)} · ${esc(agentName(c, s))}${esc(wait)}</div>` +
+    `<div class="muted small bash-where">${esc(where)}${esc(wait)}</div>` +
     `</li>`
   );
 }
@@ -657,10 +686,10 @@ function renderCards(s: LiveSnapshot): void {
   cardOrder = stableOrder(cardOrder, s.sessions);
   const byId = new Map(s.sessions.map((x) => [x.id, x] as const));
   const ordered = cardOrder.map((id) => byId.get(id)!);
-  // Scroll position of each replaced task panel, put back after the cards are placed.
-  const keepScroll = new Map<string, number>();
+  // Scroll positions of each replaced task and Bash panel, put back after the cards are placed.
+  const keepScroll = new Map<string, Map<string, number>>();
   ordered.forEach((x, idx) => {
-    const html = cardHtml(x, s.now);
+    const html = cardHtml(x, s.now, s);
     let el = cardEls.get(x.id);
     if (!el) {
       el = parseCard(html);
@@ -670,8 +699,12 @@ function renderCards(s: LiveSnapshot): void {
       const active = document.activeElement as HTMLElement | null;
       const focusSel = active && el.contains(active) && (active.tagName === "BUTTON" || active.tagName === "A") ? focusSelectorOf(active) : null;
       if (focusSel) refocus = { id: x.id, sel: focusSel };
-      const panel = el.querySelector<HTMLElement>(".card-tasks");
-      if (panel) keepScroll.set(x.id, panel.scrollTop);
+      const scrolls = new Map<string, number>();
+      for (const sel of [".card-tasks", ".card-bash"]) {
+        const panel = el.querySelector<HTMLElement>(sel);
+        if (panel) scrolls.set(sel, panel.scrollTop);
+      }
+      keepScroll.set(x.id, scrolls);
       const fresh = parseCard(html);
       el.replaceWith(fresh);
       el = fresh;
@@ -688,9 +721,11 @@ function renderCards(s: LiveSnapshot): void {
   for (const child of [...grid.children]) if (!current.has(child)) child.remove();
   // Every card built here starts with an empty last-activity text. Fill it now, so a re-render
   // from the kind chart or a toggle does not leave it blank until the next one-second tick.
-  for (const [id, top] of keepScroll) {
-    const panel = cardEls.get(id)?.querySelector<HTMLElement>(".card-tasks");
-    if (panel) panel.scrollTop = top;
+  for (const [id, scrolls] of keepScroll) {
+    for (const [sel, top] of scrolls) {
+      const panel = cardEls.get(id)?.querySelector<HTMLElement>(sel);
+      if (panel) panel.scrollTop = top;
+    }
   }
   tick();
   if (refocus) {
@@ -704,6 +739,7 @@ function focusSelectorOf(el: HTMLElement): string | null {
   if (el.classList.contains("subs-toggle")) return ".subs-toggle";
   if (el.classList.contains("card-link")) return ".card-link";
   if (el.classList.contains("tasks-toggle")) return ".tasks-toggle";
+  if (el.classList.contains("bash-row-toggle")) return ".bash-row-toggle";
   return null;
 }
 
@@ -948,7 +984,25 @@ function tasksBlock(id: string): string {
   return `<div class="card-tasks"><p class="tasks-head muted small">${head}</p><ul class="tasks">${items.join("")}</ul></div>`;
 }
 
-function cardHtml(x: LiveSession, now: number): string {
+// The expanded Bash list: the session's longest Bash calls (at most BASH_TOP_N), longest first. Like
+// tasksBlock it never depends on s.now, so an unchanged card is not rebuilt.
+function bashRowBlock(id: string, s: LiveSnapshot): string {
+  const list = bashBySession.get(id);
+  if (!list) {
+    const msg = bashFailed.has(id) ? "Could not load Bash calls." : "Loading Bash calls…";
+    return `<div class="card-bash"><p class="muted small">${msg}</p></div>`;
+  }
+  if (list.length === 0) {
+    return `<div class="card-bash"><p class="muted small">No Bash calls in the last 24 h.</p></div>`;
+  }
+  // The list is already sorted longest first and capped at BASH_TOP_N (see fetchBashTop).
+  const n = list.length;
+  const head = `${n} longest Bash call${n === 1 ? "" : "s"} in the last 24 h`;
+  const rows = list.map((c) => callHtml(c, s, new Map(), { noTitle: true })).join("");
+  return `<div class="card-bash"><p class="bash-top-head muted small">${head}</p><ol class="bash-top">${rows}</ol></div>`;
+}
+
+function cardHtml(x: LiveSession, now: number, s: LiveSnapshot): string {
   const hasMain = x.mainTurns > 0;
   const pct = Math.min(100, (x.mainCtx / CTX_LIMIT) * 100);
   const level = x.mainCtx > 185_000 ? " red" : x.mainCtx > 150_000 ? " amber" : "";
@@ -1002,6 +1056,12 @@ function cardHtml(x: LiveSession, now: number): string {
     `<button type="button" class="tasks-toggle" aria-expanded="${String(tasksOn)}">` +
     `${tasksOn ? "▾" : "▸"} tasks</button>`;
   const tasksPanel = tasksOn ? tasksBlock(x.id) : "";
+  // The bash toggle is always shown, right after the tasks toggle; its list is a full-width row below the tasks.
+  const bashRowOn = bashRowOpen.has(x.id);
+  const bashToggle =
+    `<button type="button" class="bash-row-toggle" aria-expanded="${String(bashRowOn)}">` +
+    `${bashRowOn ? "▾" : "▸"} bash</button>`;
+  const bashPanel = bashRowOn ? bashRowBlock(x.id, s) : "";
   const modelFull = x.mainModel ?? "main";
   const modelShort = modelFull.replace(/^claude-/, "");
   return (
@@ -1010,7 +1070,7 @@ function cardHtml(x: LiveSession, now: number): string {
     `<div class="card-main">` +
     `<a class="card-link" href="/?session=${encodeURIComponent(x.id)}&amp;live=1"><span class="ctitle" title="${esc(x.title)}">${esc(x.title)}</span></a>` +
     `<div class="muted small card-meta">${esc(x.projectDir)} · <span class="ago"></span> · ${esc(counts)}</div>` +
-    `<div class="card-toggles">${tasksToggle}${toggle}</div>` +
+    `<div class="card-toggles">${tasksToggle}${bashToggle}${toggle}</div>` +
     `</div>` +
     branchesBlock(x, now) +
     `<div class="card-ctx">` +
@@ -1021,6 +1081,7 @@ function cardHtml(x: LiveSession, now: number): string {
     `<div class="card-figs">${figures}<div class="card-bars">${bars}</div></div>` +
     subsBlock +
     tasksPanel +
+    bashPanel +
     `</div>`
   );
 }
@@ -1079,6 +1140,7 @@ function render(s: LiveSnapshot): void {
   renderCards(s);
   renderBash(s);
   refreshOpenTasks(s);
+  refreshOpenBash(s);
   tick();
 }
 
@@ -1194,6 +1256,54 @@ function setTasksOpen(id: string, open: boolean, keyboard: boolean): void {
   if (keyboard) cardEls.get(id)?.querySelector<HTMLButtonElement>(".tasks-toggle")?.focus();
 }
 
+// Loads a session's Bash list from /api/live/bash. Same rules as fetchTasks: one request per session
+// at a time, one at most every TASKS_GAP_MS, a re-render only when the list changed, and a failed
+// request keeps the last list.
+async function fetchBashTop(id: string): Promise<void> {
+  const at = Date.now();
+  if (bashBusy.has(id) || at - (bashFetchedAt.get(id) ?? 0) < TASKS_GAP_MS) return;
+  bashBusy.add(id);
+  bashFetchedAt.set(id, at);
+  try {
+    const res = await fetch(`/api/live/bash?session=${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = (await res.json()) as { calls?: BashCall[] };
+    // The server sends them longest first already; sorting here too keeps the top ten right if it does not.
+    const next = Array.isArray(body.calls) ? [...body.calls].sort((a, b) => b.ms - a.ms).slice(0, BASH_TOP_N) : [];
+    const prev = bashBySession.get(id);
+    const wasFailed = bashFailed.delete(id);
+    if (prev === undefined || wasFailed || JSON.stringify(prev) !== JSON.stringify(next)) {
+      bashBySession.set(id, next);
+      if (snap) renderCards(snap);
+    }
+  } catch {
+    // Keeps the last list. With none yet, the panel says it could not load.
+    if (!bashBySession.has(id) && !bashFailed.has(id)) {
+      bashFailed.add(id);
+      if (snap) renderCards(snap);
+    }
+  } finally {
+    bashBusy.delete(id);
+  }
+}
+
+// Fetches the open Bash lists of the sessions in a snapshot (on each snapshot and on a timer).
+function refreshOpenBash(s: LiveSnapshot): void {
+  const live = new Set(s.sessions.map((x) => x.id));
+  for (const id of bashRowOpen) if (live.has(id)) void fetchBashTop(id);
+}
+
+function setBashRowOpen(id: string, open: boolean, keyboard: boolean): void {
+  if (bashRowOpen.has(id) === open) return;
+  if (open) bashRowOpen.add(id);
+  else bashRowOpen.delete(id);
+  saveBashRowOpen();
+  if (open) void fetchBashTop(id);
+  if (snap) renderCards(snap);
+  // A keyboard press replaces the bash toggle it came from, so put focus back on the new one.
+  if (keyboard) cardEls.get(id)?.querySelector<HTMLButtonElement>(".bash-row-toggle")?.focus();
+}
+
 const cardsEl = $<HTMLElement>("cards");
 
 // Ends the press: drops the hold and applies any newer HTML. The re-render runs as a macrotask so
@@ -1215,7 +1325,7 @@ function releaseHold(): void {
 // container, so no toggle happens. Nothing here calls preventDefault, so scrolling still works.
 cardsEl.addEventListener("pointerdown", (e) => {
   if (e.pointerType === "mouse" && e.button !== 0) return;
-  const id = buttonCardId(e, "button.subs-toggle") ?? buttonCardId(e, "button.tasks-toggle");
+  const id = buttonCardId(e, "button.subs-toggle") ?? buttonCardId(e, "button.tasks-toggle") ?? buttonCardId(e, "button.bash-row-toggle");
   if (!id) return;
   if (held) releaseHold();
   held = { id, timer: setTimeout(releaseHold, HOLD_MS) };
@@ -1238,9 +1348,15 @@ cardsEl.addEventListener("click", (e) => {
     setTasksOpen(tasksId, !tasksOpen.has(tasksId), e.detail === 0);
     return;
   }
+  const bashRowId = buttonCardId(e, "button.bash-row-toggle");
+  if (bashRowId) {
+    setBashRowOpen(bashRowId, !bashRowOpen.has(bashRowId), e.detail === 0);
+    return;
+  }
   const target = e.target as Element | null;
   const id = target?.closest?.(".card")?.getAttribute("data-id");
-  if (!id || target?.closest?.("a, button, .card-tasks")) return;
+  // A click inside the task or Bash list does nothing (neither list toggles from there).
+  if (!id || target?.closest?.("a, button, .card-tasks, .card-bash")) return;
   if ((window.getSelection()?.toString() ?? "") !== "") return;
   setTasksOpen(id, !tasksOpen.has(id), false);
 });
@@ -1261,8 +1377,11 @@ bashEl.addEventListener("click", (e) => {
 });
 
 setInterval(tick, 1000);
-// Open task panels refresh on their own too, so a change with no snapshot still shows.
+// Open task and Bash panels refresh on their own too, so a change with no snapshot still shows.
 setInterval(() => {
-  if (snap) refreshOpenTasks(snap);
+  if (snap) {
+    refreshOpenTasks(snap);
+    refreshOpenBash(snap);
+  }
 }, 5000);
 connect();
