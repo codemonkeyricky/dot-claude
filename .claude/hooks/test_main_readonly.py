@@ -1246,7 +1246,7 @@ class MainNoLooserThanOrigin(unittest.TestCase):
         with open(script, "w", encoding="utf-8") as fh:
             fh.write("echo hi\n")
         base = {"cwd": self.root, "agent_id": "a1", "agent_type": "pr-reviewer-1"}
-        self.assertEqual(run(dict(base, tool_name="Bash", tool_input={"command": "echo x > /home/richard/somefile"})),
+        self.assertEqual(run(dict(base, tool_name="Bash", tool_input={"command": "echo x > /home/user/somefile"})),
                          "deny")
         self.assertEqual(run(dict(base, tool_name="Bash", tool_input={"command": "bash %s" % script}), self.env),
                          "deny")
