@@ -137,10 +137,18 @@
   .card-figs { grid-column: 2 / -1; grid-row: 4; min-width: 0; }
   .card-subs { grid-column: 1 / -1; grid-row: 5; min-width: 0; cursor: auto; }
   /* The full-width task list sits under everything else (narrow: row 6; wide: row 3, see below). */
+  /* The Bash list sits under the task list (narrow: row 7; wide: row 4), so the two never overlap. */
   .card-tasks {
     grid-column: 1 / -1; grid-row: 6; min-width: 0; max-height: 60vh; overflow: auto; cursor: auto;
     border-top: 1px dashed var(--grid); padding-top: 6px;
   }
+  /* The Bash list under the task list (narrow: row 7; wide: row 4, see below). Same box as .card-tasks. */
+  .card-bash {
+    grid-column: 1 / -1; grid-row: 7; min-width: 0; max-height: 60vh; overflow: auto; cursor: auto;
+    border-top: 1px dashed var(--grid); padding-top: 6px;
+  }
+  .bash-top-head { margin: 0 0 4px; }
+  .bash-top { margin: 0; padding: 0 0 0 1.6em; font-size: 12px; min-width: 0; }
   .tasks-head { margin: 0 0 4px; }
   .tasks { margin: 0; padding: 0; list-style: none; font-size: 12px; }
   .tasks li {
@@ -163,6 +171,13 @@
   }
   .tasks-toggle:hover { color: var(--fg); }
   .tasks-toggle:focus-visible { outline: 2px solid var(--m1); outline-offset: 2px; }
+  /* The Bash list's toggle: the same look as .tasks-toggle. */
+  .bash-row-toggle {
+    display: block; min-height: 32px; padding: 4px 0; border: 0;
+    background: none; color: var(--muted); font: inherit; font-size: 12px; text-align: left; cursor: pointer;
+  }
+  .bash-row-toggle:hover { color: var(--fg); }
+  .bash-row-toggle:focus-visible { outline: 2px solid var(--m1); outline-offset: 2px; }
   .card .dot {
     position: relative; align-self: start; width: 9px; height: 9px; margin-top: 6px;
     border-radius: 50%; background: var(--grid);
@@ -223,7 +238,7 @@
   .kind-toggle button[aria-pressed="true"] { background: var(--grid); font-weight: 600; }
   .kind-toggle button:focus-visible { outline: 2px solid var(--m1); outline-offset: -2px; }
   /* Wide screens: one line per session. Columns: dot, title block, context, branches, figures.
-     The active subagents list is a second line under the row, and the task list a third. */
+     The active subagents list is a second line under the row, the task list a third, and the Bash list a fourth. */
   @media (min-width: 760px) {
     .card {
       grid-template-columns: 9px minmax(220px, 2fr) 84px minmax(240px, 1.8fr) minmax(240px, 260px);
@@ -235,6 +250,7 @@
     .card-figs { grid-column: 5; grid-row: 1; }
     .card-subs { grid-column: 1 / -1; grid-row: 2; }
     .card-tasks { grid-column: 1 / -1; grid-row: 3; }
+    .card-bash { grid-column: 1 / -1; grid-row: 4; }
     .card-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: normal; }
   }
   /* Commands panel (renderBash in src/livepage.ts). Its classes are not chart classes. Long text ellipsizes. */

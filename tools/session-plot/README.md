@@ -35,6 +35,16 @@ Endpoints: `GET /api/live` (snapshot JSON), `GET /api/live/stream` (Server-Sent 
 `snapshot` after each debounced change, `changed` with the session ids that changed,
 `: ping` every 15 s).
 
+Each session card on `/live` has two expand toggles under its title. `▸ tasks` shows the
+session's task list. `▸ bash` shows its 10 longest Bash calls in the last 24 h, longest on top.
+Each row has the duration (a floor with "hit time limit" for a capped call), the command key,
+an error badge when the call failed, the command cut to 140 characters (the full text is in
+the hover title), and whether main or a subagent ran it. The list comes from
+`GET /api/live/bash?session=<id>`, which returns `{calls: BashCall[]}` already sorted longest
+first, at most 10 (the page sorts and caps again). The page fetches it when the toggle opens,
+on each snapshot and every 5 s while open, at most once per 3 s per session. The open state is
+kept in localStorage under `session-plot.bashOpen`.
+
 The live index reads each transcript from the 24 h window once at startup, then only the
 bytes appended since the last read. It watches `~/.claude/projects` with `fs.watch`
 (recursive) and falls back to a 2 s poll if that is unavailable. Snapshots are recomputed
@@ -104,7 +114,7 @@ requests whose `Host` header is `127.0.0.1:<port>`, `localhost:<port>` or `[::1]
 - `src/livepage.ts`: browser client for `/live`.
 - `src/bundle.ts`: esbuild bundling of the browser clients.
 - `server.ts`: HTTP server on port 4395 (`/api/sessions`, `/api/session/:id`,
-  `/api/live`, `/api/live/stream`, `/`, `/main.js`, `/live`, `/live.js`).
+  `/api/live`, `/api/live/stream`, `/api/live/bash`, `/`, `/main.js`, `/live`, `/live.js`).
 - `export.ts`: single-file HTML export.
 - `index.html`: session page shell and CSS (shared by the dev server and the export).
 - `live.html`: live page shell and CSS.
