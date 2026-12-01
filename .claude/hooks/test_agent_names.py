@@ -184,5 +184,11 @@ class T(unittest.TestCase):
         self.assertNotIn("effort", self.run_hook(self.p(subagent_type="general-purpose"), CLAUDE_LOCAL="1")["updatedInput"])
 
 
+    def test_lock_timeout_pinned_to_8s_below_hook_timeout(self):
+        # The hook timeout is 10 s; the counter lock must give up before that.
+        self.assertEqual(_mod.LOCK_TIMEOUT_SECONDS, 8.0)
+        self.assertLess(_mod.LOCK_TIMEOUT_SECONDS, 10.0)
+
+
 if __name__ == "__main__":
     unittest.main()

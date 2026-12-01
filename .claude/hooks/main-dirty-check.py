@@ -40,6 +40,12 @@ TOOLS = {"Bash", "PowerShell"}
 MAX_ROOTS = 3
 MAX_LISTED = 10
 GIT_TIMEOUT = 3
+# Stop taking snapshots this long after the call starts; the hook timeout is 10 s. Roots not
+# reached in time are left out and the check skips them silently.
+SNAPSHOT_BUDGET_SECONDS = 7.0
+# Repos under a .claude/worktrees/ checkout are written by executors and other sessions, not
+# by main, so they are never snapshotted.
+WORKTREE_MARK = "/.claude/worktrees/"
 STALE_SECS = 3600
 PLANS_PREFIX = ".claude/plans/"
 # Git subcommands that are main's coordination work: a call made only of these is not checked.
@@ -478,15 +484,32 @@ def sweep_stale(now):
             pass
 
 
+def _ignored_root(root):
+    """True for a repo under a .claude/worktrees/ checkout (executors and other sessions write there)."""
+    return WORKTREE_MARK in root.replace("\\", "/")
+
+
+def _over_budget(started):
+    return time.monotonic() - started >= SNAPSHOT_BUDGET_SECONDS
+
+
 def pre(cwd, cmd, sid, tid):
     if is_read_only(cmd) or is_git_only(cmd):
         return
+    started = time.monotonic()
     snaps, heads = {}, {}
     for root in find_roots(cwd, cmd):
+        if _ignored_root(root):
+            continue
+        if _over_budget(started):
+            break  # out of time: keep the roots snapshotted so far, skip the rest silently
         st = scan(root)
-        if st is not None:
-            snaps[root] = st
-            heads[root] = head(root)
+        if st is None:
+            continue
+        if _over_budget(started):
+            break  # the scan itself used up the budget: do not add this root
+        snaps[root] = st
+        heads[root] = head(root)
     if not snaps:
         return
     os.makedirs(state_dir(), exist_ok=True)
@@ -528,6 +551,8 @@ def post(sid, tid):
         heads = {}
     sentences = []
     for root, before in roots.items():
+        if _ignored_root(root):
+            continue
         after = scan(root)
         if after is None or not isinstance(before, dict):
             continue
@@ -538,15 +563,14 @@ def post(sid, tid):
         if files:
             listed = ", ".join(files[:MAX_LISTED]) + (" (+%d more)" % (len(files) - MAX_LISTED)
                                                       if len(files) > MAX_LISTED else "")
-            sentences.append("main session changed files in %s: %s." % (root, listed))
+            sentences.append("files changed during this call in %s: %s." % (root, listed))
         if moved:
-            sentences.append("HEAD moved in %s: main session made a commit or merge outside a git-only call."
-                             % root)
+            sentences.append("HEAD moved during this call in %s (may be another session)." % root)
         _log(sid, root, (["HEAD moved"] if moved else []) + files)
     if not sentences:
         return
-    reason = " ".join(sentences) + (" Main must not edit code; revert if unintended and "
-                                    "delegate edits to an executor.")
+    reason = " ".join(sentences) + (" Main must not edit code. Check who made the change first; "
+                                    "revert only if unintended, and delegate edits to an executor.")
     sys.stdout.write(json.dumps({"decision": "block", "reason": reason}) + "\n")
 
 

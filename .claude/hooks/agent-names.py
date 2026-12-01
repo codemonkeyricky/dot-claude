@@ -33,7 +33,8 @@ except ImportError:
 
 # Longest a dispatch waits for the counter lock. On timeout the lock raises, main() catches
 # it and returns without output, so the Agent call proceeds unnamed instead of hanging.
-LOCK_TIMEOUT_SECONDS = 10.0
+# Kept below the hook's 10 s timeout so the wait can never run into the timeout kill.
+LOCK_TIMEOUT_SECONDS = 8.0
 
 HOME = os.path.expanduser("~")
 AGENT_TOOLS = {"Agent", "Task"}

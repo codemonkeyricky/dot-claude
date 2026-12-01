@@ -1,5 +1,6 @@
-import json, os, re, shutil, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
+from unittest import mock
 
 HOME = os.path.expanduser("~")
 HOOK = str(Path(__file__).resolve().parent / "review-record.py")  # the worktree copy
@@ -270,6 +271,106 @@ class T(unittest.TestCase):
         self._run(json.dumps(p))
         self._run(json.dumps(p))
         self.assertEqual(len(self.records()), 2)
+
+
+def load_hook():
+    """The hook module loaded in-process, so tests can drive record_verdict with threads."""
+    spec = importlib.util.spec_from_file_location("review_record_under_test", HOOK)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class LockAndOrderTests(unittest.TestCase):
+    """Locking of the PR reviews log and the order rule for a replaced same-run APPROVE."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.prlog = os.path.join(self.root, "state", "pr-reviews.jsonl")
+        self.mod = load_hook()
+        patcher = mock.patch.object(self.mod, "PR_REVIEWS", self.prlog)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def match(self, verdict, pr=42, sha=SHA):
+        return self.mod.VERDICT_RE.search(verdict_text(verdict, pr=pr, sha=sha))
+
+    def record(self, agent_id, verdict, pr=42, sha=SHA):
+        p = {"agent_id": agent_id, "session_id": "sess-L"}
+        self.mod.record_verdict(p, verdict, self.match(verdict, pr=pr, sha=sha), "pr-reviewer-1")
+
+    def lines(self):
+        with open(self.prlog, encoding="utf-8") as f:
+            return [json.loads(x) for x in f.read().splitlines() if x]
+
+    def test_concurrent_records_lose_no_line(self):
+        os.makedirs(os.path.dirname(self.prlog), exist_ok=True)
+        self.record("seed", "APPROVE", pr=8)
+        errors = []
+
+        def changes_worker(i):
+            try:
+                for j in range(5):
+                    self.record("c-%d-%d" % (i, j), "CHANGES", pr=7)
+            except Exception as e:  # surfaced by the assertion below
+                errors.append(e)
+
+        def approve_worker():
+            try:
+                for _ in range(30):
+                    self.record("rw", "APPROVE", pr=8)  # repeat firings rewrite the file
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=changes_worker, args=(i,)) for i in range(4)]
+        threads += [threading.Thread(target=approve_worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        recs = self.lines()
+        changes = sorted(r["agent_id"] for r in recs if r["verdict"] == "CHANGES")
+        self.assertEqual(changes, sorted("c-%d-%d" % (i, j) for i in range(4) for j in range(5)))
+        self.assertEqual(sorted(r["agent_id"] for r in recs if r["verdict"] == "APPROVE"), ["rw", "seed"])
+
+    def test_rewrite_never_drops_another_runs_changes(self):
+        self.record("run-A", "CHANGES", pr=5)
+        self.record("run-B", "APPROVE", pr=5)
+        self.record("run-B", "APPROVE", pr=5)
+        self.assertEqual([(r["agent_id"], r["verdict"]) for r in self.lines()],
+                         [("run-A", "CHANGES"), ("run-B", "APPROVE")])
+
+    def test_repeat_approve_keeps_position_before_later_changes(self):
+        # run-P approves the head, run-Q then requests CHANGES on the same head. A repeat firing
+        # of run-P must not move its APPROVE past that CHANGES (the latest verdict must stay CHANGES).
+        self.record("run-P", "APPROVE", pr=9)
+        self.record("run-Q", "CHANGES", pr=9)
+        self.record("run-P", "APPROVE", pr=9)
+        self.assertEqual([(r["agent_id"], r["verdict"]) for r in self.lines()],
+                         [("run-P", "APPROVE"), ("run-Q", "CHANGES")])
+
+    def test_repeat_approve_moves_to_end_without_later_changes(self):
+        self.record("run-R", "APPROVE", pr=10)
+        self.record("run-S", "APPROVE", pr=11)
+        self.record("run-R", "APPROVE", pr=10)
+        self.assertEqual([r["agent_id"] for r in self.lines()], ["run-S", "run-R"])
+
+    def test_lock_timeout_appends_plain_line(self):
+        if self.mod.fcntl is None:
+            self.skipTest("no fcntl on this platform")
+        self.record("run-T", "APPROVE", pr=12)
+        holder = open(self.prlog + ".lock", "a+", encoding="utf-8")
+        self.addCleanup(holder.close)
+        self.mod.fcntl.flock(holder.fileno(), self.mod.fcntl.LOCK_EX)
+        with mock.patch.object(self.mod, "LOCK_TIMEOUT_SECONDS", 0.2):
+            self.record("run-T", "APPROVE", pr=12)
+        # The rewrite could not take the lock, so the repeat firing was appended, not rewritten.
+        self.assertEqual([(r["agent_id"], r["verdict"]) for r in self.lines()],
+                         [("run-T", "APPROVE"), ("run-T", "APPROVE")])
 
 
 if __name__ == "__main__":

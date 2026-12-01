@@ -80,10 +80,11 @@ class MainDirtyCheckTests(unittest.TestCase):
     def assert_blocked(self, out, rel):
         obj = json.loads(out)
         self.assertEqual(obj["decision"], "block")
-        self.assertIn("main session changed files in", obj["reason"])
+        self.assertIn("files changed during this call in", obj["reason"])
+        self.assertNotIn("main session", obj["reason"])
         self.assertIn(rel, obj["reason"])
-        self.assertIn("Main must not edit code; revert if unintended and delegate edits to an executor.",
-                      obj["reason"])
+        self.assertIn("Main must not edit code. Check who made the change first; revert only if unintended, "
+                      "and delegate edits to an executor.", obj["reason"])
         return obj
 
     def read_log(self):
@@ -247,7 +248,9 @@ class MainDirtyCheckTests(unittest.TestCase):
         out = self.pre_post("py fix.py && git commit -q -am y", mutate=edit_and_commit)
         obj = json.loads(out)
         self.assertEqual(obj["decision"], "block")
-        self.assertIn("HEAD moved", obj["reason"])
+        self.assertIn("HEAD moved during this call in", obj["reason"])
+        self.assertIn("(may be another session)", obj["reason"])
+        self.assertNotIn("main session", obj["reason"])
 
     def test_git_calls_with_quoted_text_or_cd_are_git_only(self):
         heredoc_msg = ("git add -A && git commit -m \"$(cat <<'EOF'\nmsg line\n\nCo-Authored-By: X\nEOF\n)\"")
@@ -305,6 +308,49 @@ class MainDirtyCheckTests(unittest.TestCase):
         self.assertFalse(os.path.exists(stale))
         self.assertTrue(os.path.exists(fresh))
         self.assertTrue(os.path.exists(os.path.join(self.state, "dirty-sess-1-tool-2.json")))
+
+    def test_worktree_checkout_is_not_snapshotted(self):
+        # An executor's checkout under .claude/worktrees/ is written by that executor, not main.
+        wt = os.path.join(self.tmp, "proj", ".claude", "worktrees", "exec-1")
+        os.makedirs(wt)
+        git(wt, "init", "-q")
+        with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("one\n")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", "init")
+
+        def mutate():
+            with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:
+                f.write("changed\n")
+
+        out = self.pre_post("npx prettier --write a.txt", cwd=wt, mutate=mutate)
+        self.assertEqual(out, "")
+        self.assertFalse(os.path.exists(self.log))
+
+    def test_snapshot_stops_at_seven_second_budget(self):
+        # Fake clock: each scan takes 3 s. Scans start at 0, 3 and 6 s; the third ends at 9 s,
+        # past the 7 s budget, so it is dropped and the fourth root is never scanned.
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("main_dirty_check_budget", HOOK)
+        md = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(md)
+        clock = [0.0]
+        roots = [os.path.join(self.tmp, "r%d" % i) for i in range(4)]
+
+        def fake_scan(root):
+            clock[0] += 3.0
+            return {}
+
+        with mock.patch.object(md, "find_roots", return_value=roots), \
+                mock.patch.object(md, "scan", side_effect=fake_scan) as scan, \
+                mock.patch.object(md, "head", return_value="h"), \
+                mock.patch.object(md.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.dict(os.environ, {"DIRTY_CHECK_STATE_DIR": self.state}):
+            md.pre(self.repo, "npx prettier --write a.txt", "sess-1", "tool-1")
+        self.assertEqual(scan.call_count, 3)
+        with open(os.path.join(self.state, "dirty-sess-1-tool-1.json"), encoding="utf-8") as f:
+            self.assertEqual(sorted(json.load(f)["roots"]), sorted(roots[:2]))
 
     def test_garbage_stdin_fails_open(self):
         env = dict(os.environ)

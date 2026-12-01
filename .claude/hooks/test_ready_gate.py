@@ -363,6 +363,44 @@ class T(unittest.TestCase):
         self.write_records(self.rec("APPROVE"))
         self.assertEqual(self.bash('NOTE="a b" gh pr ready https://github.com/Owner/Repo/pull/12').stdout, "")
 
+    # 35: draft=false as the attached forms of the field flags is gated like the bare token
+    def test_35_draft_false_attached_field_spellings_gated(self):
+        self.write_records()
+        for cmd in ["gh api -X PATCH repos/owner/repo/pulls/12 --field=draft=false",
+                    "gh api -X PATCH repos/owner/repo/pulls/12 --raw-field=draft=false",
+                    "gh api -X PATCH repos/owner/repo/pulls/12 -fdraft=false",
+                    "gh api -X PATCH repos/owner/repo/pulls/12 -Fdraft=false",
+                    "gh api -X PATCH repos/owner/repo/pulls/12 --field=DRAFT=FALSE"]:
+            r = self.bash(cmd)
+            self.assertEqual(decision(r), "deny", cmd)
+            self.assertIn("owner/repo#12", reason(r), cmd)
+        self.assertEqual(self.bash("gh api -X PATCH repos/owner/repo/pulls/12 --raw-field title=x").stdout, "")
+        self.assertEqual(self.bash("gh api -X PATCH repos/owner/repo/pulls/12 --field=title=draft=false").stdout, "")
+        self.write_records(self.rec("APPROVE"))
+        self.assertEqual(self.bash("gh api -X PATCH repos/owner/repo/pulls/12 --field=draft=false").stdout, "")
+
+    # 36: PATCH/POST with --input to a pulls/<n> path: the body is unknown, so fail closed
+    def test_36_api_input_on_pr_path_gated_fail_closed(self):
+        self.write_records()
+        for cmd in ["gh api -X PATCH repos/owner/repo/pulls/12 --input body.json",
+                    "gh api --method=POST repos/owner/repo/pulls/12 --input=body.json",
+                    "gh api -XPATCH repos/owner/repo/pulls/12 --input -",
+                    "gh api repos/owner/repo/pulls/12 --input body.json"]:
+            r = self.bash(cmd)
+            self.assertEqual(decision(r), "deny", cmd)
+            self.assertIn("owner/repo#12", reason(r), cmd)
+        self.write_records(self.rec("APPROVE"))
+        self.assertEqual(self.bash("gh api -X PATCH repos/owner/repo/pulls/12 --input body.json").stdout, "")
+
+    # 37: --input is not gated off a pulls/<n> path or for a method that cannot change the PR
+    def test_37_api_input_other_paths_and_methods_not_gated(self):
+        self.write_records()
+        for cmd in ["gh api -X POST repos/owner/repo/pulls/12/comments --input body.json",
+                    "gh api -X GET repos/owner/repo/pulls/12 --input body.json",
+                    "gh api -X PATCH repos/owner/repo/issues/12 --input body.json"]:
+            self.assertEqual(self.bash(cmd).stdout, "", cmd)
+        self.assertEqual(self.gh_calls(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

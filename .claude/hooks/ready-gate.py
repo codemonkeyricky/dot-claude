@@ -71,6 +71,9 @@ CREATE_RE = re.compile(GH_PROG + r"\s+pr\s+create\b", re.I)
 API_RE = re.compile(GH_PROG + r"\s+api\b", re.I)
 # repos/<o>/<r>/pulls/<n>, optionally behind a host prefix or a leading slash, nothing after <n>.
 API_PR_RE = re.compile(r"(?:^|/)repos/([^/\s]+)/([^/\s]+)/pulls/(\d+)/?(?:\?.*)?$")
+# A gh api field that sets draft=false: bare (-f/-F as a separate token), or attached to the flag
+# as --field=, --raw-field=, -f or -F. Matched case-insensitively, whole token.
+DRAFT_FALSE_RE = re.compile(r"^(?:--(?:raw-)?field=|-[fF])?draft=false$", re.I)
 # One leading wrapper: an env assignment (bare or with a quoted value), env/command/exec/time/sudo,
 # the PowerShell call operator &, or ! ( {. Applied repeatedly by strip_wrappers.
 WRAP_RE = re.compile(r"""(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)|env|command|exec|time|sudo|&)\s+|[!({]\s*""", re.I)
@@ -232,10 +235,30 @@ def ready_reason(rest, cwd):
     return gate_pr(ref, repo, cwd)
 
 
+def api_method(toks):
+    """The HTTP method named by -X / --method (any spelling), upper-cased, or None when absent."""
+    for i, t in enumerate(toks):
+        if t in ("-X", "--method") and i + 1 < len(toks):
+            return toks[i + 1].upper()
+        if t.startswith("--method="):
+            return t.split("=", 1)[1].upper()
+        if t.startswith("-X") and len(t) > 2:
+            return t[2:].upper()
+    return None
+
+
 def api_ready_reason(toks, cwd):
-    """Reason for a gh api call that sets draft=false on a pulls/<n> path (B4), or None."""
-    if not any(t.lower() == "draft=false" for t in toks):
-        return None
+    """Reason for a gh api call that may set draft=false on a pulls/<n> path (B4), or None.
+
+    Gated: any draft=false field. Also gated, fail closed: a PATCH or POST (explicit, or implied
+    when --input is given, since gh then sends a body) to a pulls/<n> path, because the body that
+    --input reads from a file is unknown. Other gh api calls are not gated.
+    """
+    draft = any(DRAFT_FALSE_RE.match(t) for t in toks)
+    body = any(t == "--input" or t.startswith("--input=") for t in toks)
+    if not draft:
+        if not body or api_method(toks) not in (None, "PATCH", "POST"):
+            return None
     for t in toks:
         m = API_PR_RE.search(t)
         if m:
@@ -264,7 +287,7 @@ def segment_reason(seg, cwd):
         except Exception as e:  # rule C: fail closed
             return "ready-gate error: %s: %s" % (type(e).__name__, e)
     m = API_RE.match(s)
-    if m and any(t.lower() == "draft=false" for t in tokenize(s[m.end():])):
+    if m:
         try:
             return api_ready_reason(tokenize(s[m.end():]), cwd)
         except ResolveError as e:

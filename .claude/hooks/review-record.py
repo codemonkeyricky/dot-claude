@@ -19,8 +19,10 @@ kind appears last:
                       "pr": <int>, "sha": "<40 hex, lowercased>", "verdict": "APPROVE"|"CHANGES",
                       "agent_type": ..., "agent_id": ..., "session_id": ...}
                      One reviewer run is keyed by (agent_id, session_id, repo, pr, sha). A later
-                     firing for the same run replaces that run's line (atomic rewrite) only while
-                     the run's line is APPROVE. A CHANGES line is never replaced: each CHANGES is a
+                     firing for the same run replaces that run's line (atomic rewrite, under the
+                     <PR_REVIEWS>.lock file lock) only while the run's line is APPROVE. A replaced
+                     APPROVE keeps its position when a CHANGES for the same head comes after it, so
+                     it never moves past that CHANGES. A CHANGES line is never replaced: each CHANGES is a
                      review round that ready-gate counts toward the 3-round cap, and a resumed
                      reviewer can print a second CHANGES on the same head, which must still count.
                      Payloads with no agent_id are appended as before. Nothing is written to stdout.
@@ -45,7 +47,22 @@ Env overrides (tests): REVIEW_RECORD_LOG (hook log, default
 ~/.claude/hooks/review-record.log) and PR_REVIEWS_LOG (PR reviews log, default
 ~/.claude/hooks/state/pr-reviews.jsonl).
 """
-import json, os, re, sys, time
+import json, os, re, sys, time, uuid
+
+# Locking backend is chosen at runtime: fcntl on POSIX, msvcrt on Windows. Neither import is
+# allowed to fail the script, because only one of them exists on any given platform.
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+# Longest a record waits for the PR reviews lock (<PR_REVIEWS>.lock). On timeout the record is
+# appended as a plain line without a rewrite, so no line is ever lost to a rewrite race.
+LOCK_TIMEOUT_SECONDS = 4.0
 
 HOME = os.path.expanduser("~")
 REVIEWER_TYPES = ("opus-reviewer",)
@@ -143,29 +160,89 @@ def parse_line(line):
     return o if isinstance(o, dict) else {}
 
 
+def acquire(fh):
+    """True when the exclusive lock on the open lock file fh is held, False when it could not be
+    taken within LOCK_TIMEOUT_SECONDS or no locking backend exists. Polled, so the deadline applies."""
+    if fcntl is None and msvcrt is None:
+        return False
+    deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                # msvcrt locks the byte at the current position, so pin it to 0.
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
+
+def is_changes_for_head(o, head):
+    """True when the log record o is a CHANGES verdict on head, a (repo, pr, sha) tuple."""
+    return o.get("verdict") == "CHANGES" and (o.get("repo"), o.get("pr"), o.get("sha")) == head
+
+
+def append_line(line):
+    with open(PR_REVIEWS, "a", encoding="utf-8", newline="\n") as f:
+        f.write(line + "\n")
+
+
+def rewrite_lines(lines):
+    """Atomic whole-file rewrite through a tmp name unique to this process and call."""
+    tmp = "%s.%d-%s.tmp" % (PR_REVIEWS, os.getpid(), uuid.uuid4().hex[:8])
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, PR_REVIEWS)
+
+
+def write_locked(rec, line):
+    """Append or same-run-replace one record. Caller holds the PR reviews lock."""
+    key = run_key(rec)
+    lines = []
+    if os.path.exists(PR_REVIEWS):
+        with open(PR_REVIEWS, encoding="utf-8", errors="replace") as f:
+            lines = [x for x in f.read().split("\n") if x]
+    pos = [i for i, x in enumerate(lines) if key is not None and run_key(parse_line(x)) == key]
+    if not pos or any(parse_line(lines[i]).get("verdict") == "CHANGES" for i in pos):
+        # New run, or a run that already printed CHANGES: every CHANGES round counts, so append.
+        append_line(line)
+        return
+    # Same run fired again and its lines are APPROVE: replace them. Any CHANGES line of the run
+    # is kept (it is never among pos here), so every CHANGES round still counts.
+    head = (rec["repo"], rec["pr"], rec["sha"])
+    later_changes = any(is_changes_for_head(parse_line(x), head) for x in lines[pos[0] + 1:])
+    ps = set(pos)
+    if later_changes:
+        # A CHANGES on this head came after the APPROVE: keep the replacement in the APPROVE's
+        # position, so the latest verdict is still the CHANGES, not an APPROVE moved past it.
+        out = []
+        for i, x in enumerate(lines):
+            if i == pos[0]:
+                out.append(line)
+            elif i not in ps:
+                out.append(x)
+    else:
+        out = [x for i, x in enumerate(lines) if i not in ps] + [line]
+    rewrite_lines(out)
+
+
 def record_verdict(p, verdict, m, agent_type):
     rec = {"ts": now_utc(), "repo": m.group(2).lower(), "pr": int(m.group(3)),
            "sha": m.group(4).lower(), "verdict": verdict, "agent_type": agent_type,
            "agent_id": p.get("agent_id"), "session_id": p.get("session_id")}
     os.makedirs(os.path.dirname(os.path.abspath(PR_REVIEWS)), exist_ok=True)
     line = json.dumps(rec, ensure_ascii=False)
-    key = run_key(rec)
-    lines = []
-    if key is not None and os.path.exists(PR_REVIEWS):
-        with open(PR_REVIEWS, encoding="utf-8", errors="replace") as f:
-            lines = [x for x in f.read().split("\n") if x]
-    same = [x for x in lines if key is not None and run_key(parse_line(x)) == key]
-    if same and not any(parse_line(x).get("verdict") == "CHANGES" for x in same):
-        # Same run fired again and its line is APPROVE: replace it (atomic rewrite).
-        # Any CHANGES line of the run is kept, so every CHANGES round still counts.
-        lines = [x for x in lines if run_key(parse_line(x)) != key] + [line]
-        tmp = PR_REVIEWS + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(tmp, PR_REVIEWS)
-        return
-    with open(PR_REVIEWS, "a", encoding="utf-8", newline="\n") as f:
-        f.write(line + "\n")
+    # The read-modify-write and the plain append both run under the lock, so concurrent records
+    # cannot interleave with a rewrite. On timeout the record is appended without a rewrite.
+    with open(PR_REVIEWS + ".lock", "a+", encoding="utf-8") as lk:
+        if not acquire(lk):
+            append_line(line)
+            return
+        write_locked(rec, line)
 
 
 def handle(p):
