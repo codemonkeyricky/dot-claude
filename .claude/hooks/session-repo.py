@@ -24,12 +24,26 @@ rename drops the prefix. Without a job name the title rules are unchanged.
 """
 
 import datetime
-import fcntl
 import json
 import os
 import re
 import sys
+import time
 
+# Locking backend is chosen at runtime: fcntl on POSIX, msvcrt on Windows. Neither import
+# is allowed to fail the script, because only one of them exists on any given platform.
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+# Longest an update waits for the session lock. On timeout the lock raises; the __main__
+# block catches it and exits 0 with no output, so a stuck lock never hangs the session.
+LOCK_TIMEOUT_SECONDS = 4.0
 DEFAULT_STATE_DIR = os.path.expanduser("~/.claude/hooks/state/session-repo")
 DEFAULT_JOBS_DIR = os.path.expanduser("~/.claude/jobs")
 DEBUG_MAX_BYTES = 100 * 1024
@@ -293,8 +307,44 @@ def _recompute_dominant(state):
     state["dominant"] = best
 
 
+def _lock(fh):
+    """Exclusive lock on the open lock file, waiting at most LOCK_TIMEOUT_SECONDS.
+
+    flock on POSIX (polled with LOCK_NB so the deadline applies), msvcrt.locking on Windows.
+    Raises OSError when the lock is still held at the deadline.
+    """
+    deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+    if fcntl is not None:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+    # msvcrt locks the byte at the current position, so pin it to 0 and poll for the lock.
+    fh.seek(0)
+    while True:
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+def _unlock(fh):
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return
+    fh.seek(0)
+    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def update_state(sid, mutate):
-    """Run mutate(state) -> bool under an exclusive flock; write the file if it returns True.
+    """Run mutate(state) -> bool under an exclusive lock; write the file if it returns True.
 
     Returns the state as it stood after mutate. The lock covers the whole
     read-modify-write because parallel subagents share one session file.
@@ -303,7 +353,7 @@ def update_state(sid, mutate):
     os.makedirs(sd, exist_ok=True)
     path = os.path.join(sd, safe_sid(sid) + ".json")
     with open(path + ".lock", "a") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        _lock(lock)
         try:
             state = _load_state(path, sid)
             if not mutate(state):
@@ -316,7 +366,7 @@ def update_state(sid, mutate):
             os.replace(tmp, path)
             return state
         finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            _unlock(lock)
 
 
 # ---------------------------------------------------------------- titler

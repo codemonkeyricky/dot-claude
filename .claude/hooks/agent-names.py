@@ -18,7 +18,22 @@ Rewrites the Agent input via updatedInput:
 Skips inputs already carrying a name. Fails open. Disable naming: CLAUDE_AGENT_NAMES=0.
 Disable the local-effort override: CLAUDE_LOCAL_EFFORT=0.
 """
-import fcntl, hashlib, json, os, sys
+import hashlib, json, os, sys, time
+
+# Locking backend is chosen at runtime: fcntl on POSIX, msvcrt on Windows. Neither import
+# is allowed to fail the script, because only one of them exists on any given platform.
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+# Longest a dispatch waits for the counter lock. On timeout the lock raises, main() catches
+# it and returns without output, so the Agent call proceeds unnamed instead of hanging.
+LOCK_TIMEOUT_SECONDS = 10.0
 
 HOME = os.path.expanduser("~")
 AGENT_TOOLS = {"Agent", "Task"}
@@ -54,12 +69,41 @@ def state_dir():
     return os.environ.get("CLAUDE_AGENT_NAMES_STATE") or os.path.join(HOME, ".claude", "hooks", "state", "agent-names")
 
 
+def _lock(fh):
+    """Exclusive lock on the open counter file, waiting at most LOCK_TIMEOUT_SECONDS.
+
+    flock on POSIX (polled with LOCK_NB so the deadline applies), msvcrt.locking on Windows.
+    Raises OSError when the lock is still held at the deadline. The lock is released when the
+    file is closed.
+    """
+    deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+    if fcntl is not None:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+    # msvcrt locks the byte at the current position, so pin it to 0 and poll for the lock.
+    fh.seek(0)
+    while True:
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 def next_name(session_id):
     sid = session_id if session_id and "/" not in session_id and not session_id.startswith(".") else "nosession"
     d = state_dir()
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, sid + ".count"), "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        _lock(f)
         f.seek(0)
         raw = f.read().strip()
         n = int(raw) if raw.isdigit() else 0

@@ -23,9 +23,11 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sys
 
 NO_REPO = "(no repo)"
+TITLE_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
 TITLE_PROMPT_CHARS = 60
 RESULT_TEXT_CHARS = 120
 UTC = datetime.timezone.utc
@@ -116,8 +118,10 @@ def session_view(state, results_by_sid, k):
     title_obj = state.get("title")
     applied = title_obj.get("applied") if isinstance(title_obj, dict) else None
     prompt = state.get("first_prompt")
-    if isinstance(applied, str) and applied.strip():
-        title = applied.strip()
+    # The stored applied title carries the "[repo] " prefix; render_text adds it back, so strip it.
+    base = TITLE_PREFIX_RE.sub("", applied.strip(), count=1) if isinstance(applied, str) else ""
+    if base:
+        title = base
     elif isinstance(prompt, str) and prompt.strip():
         title = " ".join(prompt.split())[:TITLE_PROMPT_CHARS]
     else:
