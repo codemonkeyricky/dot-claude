@@ -15,7 +15,15 @@ import {
 } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { turnCost } from "./cost";
-import { buildLiveBashStats, createBashPairer, type BashPairer, type BashSpan, type SessionSpan } from "./bashstats";
+import {
+  buildLiveBashStats,
+  createBashPairer,
+  topCallsBySession,
+  type BashCall,
+  type BashPairer,
+  type BashSpan,
+  type SessionSpan,
+} from "./bashstats";
 import {
   agentTypeOf,
   num,
@@ -181,6 +189,8 @@ export class LiveIndex extends EventEmitter {
   private poller: NodeJS.Timeout | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private latest: LiveSnapshot;
+  // Per session, the longest Bash calls, from the same compute() pass as latest (never in the snapshot).
+  private bashTopBySession = new Map<string, BashCall[]>();
 
   constructor(root: string = PROJECTS_DIR) {
     super();
@@ -200,6 +210,11 @@ export class LiveIndex extends EventEmitter {
 
   snapshot(): LiveSnapshot {
     return this.latest;
+  }
+
+  // The longest Bash calls of one session (at most 10) as of the latest recomputed snapshot; [] when none.
+  bashTop(sessionId: string): BashCall[] {
+    return [...(this.bashTopBySession.get(sessionId) ?? [])];
   }
 
   fileCount(): number {
@@ -807,6 +822,7 @@ export class LiveIndex extends EventEmitter {
     // Summed from costByDay so cost7d equals the sum of the per-day figures exactly.
     totals.cost7d = costByDay.reduce((sum, b) => sum + b.cost, 0);
     const bash = buildLiveBashStats(bashSpans, dayAgo, now, bashSessionSpans);
+    this.bashTopBySession = topCallsBySession(bashSpans);
     return { now, windowMin: WINDOW_MIN, totals, perMinute, sessions, bash };
   }
 }

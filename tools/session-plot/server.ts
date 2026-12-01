@@ -106,6 +106,14 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       return sendJson(res, 200, { tasks });
     }
 
+    if (path === "/api/live/bash") {
+      const session = url.searchParams.get("session");
+      if (session === null || !isValidSessionId(session)) {
+        return sendJson(res, 400, { error: "bad or missing session id" });
+      }
+      return sendJson(res, 200, { calls: live.bashTop(session) });
+    }
+
     if (path === "/api/live/stream") {
       return streamLive(req, res);
     }

@@ -851,3 +851,21 @@ export function buildLiveBashStats(
     totalMs,
   };
 }
+
+// Per session, the n longest Bash calls: the same filter and order as the slowest list (no gap, no bg;
+// ms descending, then earlier start). Capped calls are kept. Pure: the input array is not reordered.
+export function topCallsBySession(spans: readonly BashSpan[], n = 10): Map<string, BashCall[]> {
+  const bySession = new Map<string, BashSpan[]>();
+  for (const s of spans) {
+    if (s.gap || s.bg) continue;
+    const list = bySession.get(s.sessionId);
+    if (list) list.push(s);
+    else bySession.set(s.sessionId, [s]);
+  }
+  const out = new Map<string, BashCall[]>();
+  bySession.forEach((list, id) => {
+    list.sort((a, b) => b.ms - a.ms || a.start - b.start);
+    out.set(id, list.slice(0, Math.max(0, n)).map(toCall));
+  });
+  return out;
+}
