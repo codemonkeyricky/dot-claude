@@ -14,11 +14,16 @@ kind appears last:
   ^REVIEW-VERDICT:\\s+(APPROVE|CHANGES)\\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\\d+)@([0-9a-fA-F]{40})\\s*$
   ^REVIEW-VERDICT:\\s+ABSTAIN\\b
 
-  APPROVE / CHANGES  one JSON line is appended to the PR reviews log:
+  APPROVE / CHANGES  one JSON line is written to the PR reviews log:
                      {"ts": "<UTC %Y-%m-%dT%H:%M:%SZ>", "repo": "<owner/repo, lowercased>",
                       "pr": <int>, "sha": "<40 hex, lowercased>", "verdict": "APPROVE"|"CHANGES",
                       "agent_type": ..., "agent_id": ..., "session_id": ...}
-                     Nothing is written to stdout.
+                     One reviewer run is keyed by (agent_id, session_id, repo, pr, sha). A later
+                     firing for the same run replaces that run's line (atomic rewrite) only while
+                     the run's line is APPROVE. A CHANGES line is never replaced: each CHANGES is a
+                     review round that ready-gate counts toward the 3-round cap, and a resumed
+                     reviewer can print a second CHANGES on the same head, which must still count.
+                     Payloads with no agent_id are appended as before. Nothing is written to stdout.
   ABSTAIN            nothing is recorded and nothing is written to stdout.
   no verdict line    unless stop_hook_active is True, one JSON object is printed:
                      {"decision": "block", "reason": "..."}
@@ -120,13 +125,47 @@ def find_verdict(text):
     return best[1], best[2]
 
 
+def run_key(rec):
+    """(agent_id, session_id, repo, pr, sha) for one reviewer run on one head, or None when
+    the record has no agent_id. Works on a record read back from the log too."""
+    agent_id = rec.get("agent_id")
+    if not isinstance(agent_id, str) or not agent_id:
+        return None
+    return (agent_id, rec.get("session_id"), rec.get("repo"), rec.get("pr"), rec.get("sha"))
+
+
+def parse_line(line):
+    """The JSON object on one log line, or {} when the line is not one."""
+    try:
+        o = json.loads(line)
+    except ValueError:
+        return {}
+    return o if isinstance(o, dict) else {}
+
+
 def record_verdict(p, verdict, m, agent_type):
     rec = {"ts": now_utc(), "repo": m.group(2).lower(), "pr": int(m.group(3)),
            "sha": m.group(4).lower(), "verdict": verdict, "agent_type": agent_type,
            "agent_id": p.get("agent_id"), "session_id": p.get("session_id")}
     os.makedirs(os.path.dirname(os.path.abspath(PR_REVIEWS)), exist_ok=True)
+    line = json.dumps(rec, ensure_ascii=False)
+    key = run_key(rec)
+    lines = []
+    if key is not None and os.path.exists(PR_REVIEWS):
+        with open(PR_REVIEWS, encoding="utf-8", errors="replace") as f:
+            lines = [x for x in f.read().split("\n") if x]
+    same = [x for x in lines if key is not None and run_key(parse_line(x)) == key]
+    if same and not any(parse_line(x).get("verdict") == "CHANGES" for x in same):
+        # Same run fired again and its line is APPROVE: replace it (atomic rewrite).
+        # Any CHANGES line of the run is kept, so every CHANGES round still counts.
+        lines = [x for x in lines if run_key(parse_line(x)) != key] + [line]
+        tmp = PR_REVIEWS + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, PR_REVIEWS)
+        return
     with open(PR_REVIEWS, "a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.write(line + "\n")
 
 
 def handle(p):
