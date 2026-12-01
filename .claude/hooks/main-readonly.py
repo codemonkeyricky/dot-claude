@@ -44,7 +44,7 @@ are refused on every subcommand. rg --pre and --hostname-bin are refused.
 
 Write rules: the main session may write any path that is not code. A path is code when it lies inside
 a git work tree, checked as typed and as its realpath (code_root). Protected paths (_protected) are never
-writable by the main session: ~/.claude/hooks, ~/.claude/settings.json and ~/.claude/settings.local.json,
+writable by the main session: ~/.claude/hooks, ~/.claude/agents, ~/.claude/CLAUDE.md, ~/.claude/settings.json and ~/.claude/settings.local.json,
 checked as typed and by realpath, through the Write tools and shell writes alike. A write under an allowed
 root (cwd/.claude/plans, ~/.claude/plans, the job tmp dir, /tmp/claude-UID, or the memory dir) is allowed
 when it is not protected, as long as the lexical path and the realpath are both under the root and no root
@@ -154,13 +154,14 @@ def _in_memory_dir(typed, real):
 
 
 def _protected(path):
-    """True for a normalized path (typed or real) the main session never writes: anything under ~/.claude/hooks,
-    and ~/.claude/settings.json and settings.local.json. Both the typed and the resolved HOME are compared."""
+    """True for a normalized path (typed or real) the main session never writes: anything under ~/.claude/hooks or
+    ~/.claude/agents, ~/.claude/CLAUDE.md, ~/.claude/settings.json and settings.local.json. Both the typed and the resolved HOME are compared."""
     for home in {_lexical(HOME), _real(HOME)}:
-        hooks = os.path.join(home, ".claude", "hooks")
-        if _under(path, _lexical(hooks)) or _under(path, _real(hooks)):
-            return True
-        for name in ("settings.json", "settings.local.json"):
+        for d in ("hooks", "agents"):
+            top = os.path.join(home, ".claude", d)
+            if _under(path, _lexical(top)) or _under(path, _real(top)):
+                return True
+        for name in ("CLAUDE.md", "settings.json", "settings.local.json"):
             base = os.path.join(home, ".claude", name)
             if path in (_lexical(base), _real(base)):
                 return True
@@ -188,7 +189,7 @@ def write_denial(path, cwd, tmp_only=False):
     full = os.path.join(cwd or os.getcwd(), path)
     typed, real = _lexical(full), _real(full)
     if _protected(typed) or _protected(real):
-        return "%s is a protected harness path (hooks, settings.json, settings.local.json)" % full
+        return "%s is a protected harness path (hooks, agents, CLAUDE.md, settings.json, settings.local.json)" % full
     if _in_allowed_root(typed, real, cwd, tmp_only):
         return None
     if tmp_only:
@@ -955,11 +956,43 @@ SHELL_EXT = (".exe", ".cmd", ".bat", ".ps1")
 OPS = ("&>>", "&>", "&&", "||", "<<<", "<<-", "<<", ">>", ">|", ">&", "<&", ";", "|", "&", "<", ">", "(", ")", "\n")
 OPCH = set("&|;<>()\n")
 WRITE_REDIRS = ("&>>", "&>", ">>", ">|", ">")
-PREFIX_WORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "time", "nohup", "command",
-                "builtin", "exec"}
-WRAPPERS = {"env", "nice", "timeout", "sudo", "xargs"}  # run the command that follows (see _after_wrapper)
-SUDO_ARG = {"-u", "-g", "-C", "-D", "-p", "-r", "-t", "-T", "-U"}  # sudo options that take a value
-XARGS_ARG = {"-I", "-n", "-P", "-L", "-d", "-a", "-s", "-E"}      # xargs options that take a value
+PREFIX_WORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{"}  # reserved words, skipped first
+UNSAFE_WORD = re.compile(r"[$`\\]")  # a variable, substitution or backslash: a command name that cannot be checked
+BRACE = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")  # a brace expansion ({a,b} or {1..3}) in a word
+def _braced(word):
+    """True when word holds a brace expansion, which the policy cannot resolve."""
+    return bool(BRACE.search(word))
+
+
+def _option_brace(word):
+    """True when word is a brace expansion with an option alternative ({-delete,-print}, {-fprint,F}): find reads
+    those as flags, not as start paths, as the read-only allowlist tests document."""
+    m = re.fullmatch(r"([^{}]*)\{([^{}]*)\}([^{}]*)", word)
+    return bool(m) and any(alt.startswith("-") for alt in m.group(2).split(","))
+
+
+SUDO_ARG = {"-u", "-g", "-C", "-D", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--chdir", "--prompt",
+            "--role", "--type", "--command-timeout", "--other-user", "--close-from"}  # sudo options with a value
+XARGS_ARG = {"-I", "-n", "-P", "-L", "-d", "-a", "-s", "-E", "--max-args", "--max-procs", "--max-lines",
+             "--delimiter", "--arg-file", "--process-slot-var"}  # xargs options with a value
+# Wrappers run the command after their options: name -> (options with a value, operands before the command).
+# _after_wrapper skips them; env -S, flock -c and watch run the script their options name (see _strip_prefix).
+WRAPPERS = {
+    "env": ({"-u", "--unset", "-C", "--chdir"}, 0),
+    "nice": ({"-n", "--adjustment"}, 0),
+    "timeout": ({"-s", "--signal", "-k", "--kill-after"}, 1),  # then the DURATION operand
+    "sudo": (SUDO_ARG, 0),
+    "xargs": (XARGS_ARG, 0),
+    "nohup": (set(), 0), "command": (set(), 0), "builtin": (set(), 0), "busybox": (set(), 0),
+    "exec": ({"-a"}, 0), "setsid": (set(), 0), "unbuffer": (set(), 0),
+    "time": ({"-f", "--format", "-o", "--output"}, 0),
+    "stdbuf": ({"-i", "-o", "-e", "--input", "--output", "--error"}, 0),
+    "flock": ({"-w", "--timeout", "-E", "--conflict-exit-code"}, 1),  # then the FILE operand
+    "ionice": ({"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}, 0),
+    "taskset": (set(), 1),  # then the MASK operand
+    "chrt": ({"-T", "--sched-runtime", "-P", "--sched-period", "-D", "--sched-deadline"}, 1),  # then PRIORITY
+    "watch": ({"-n", "--interval"}, 0),
+}
 FIND_EXEC = ("-exec", "-execdir", "-ok", "-okdir")
 BUILD_NAMES = {"make", "gmake", "mingw32-make", "nmake", "msbuild", "ctest"}
 PY_NAMES = {"python", "python3", "py"}
@@ -1033,34 +1066,118 @@ def _cmd_name(word):
     return base
 
 
+def _takes_value(tok, values):
+    """True when option tok takes its argument as the next word: an exact value option, a unique long-option prefix of
+    one (getopt abbreviation), or a short cluster whose first value letter ends the word (-iu NAME). --opt=value and
+    -oVALUE carry their argument in the same word."""
+    if tok in values:
+        return True
+    if tok.startswith("--"):
+        return "=" not in tok and len([v for v in values if v.startswith(tok)]) == 1
+    for k in range(1, len(tok)):
+        if "-" + tok[k] in values:
+            return k == len(tok) - 1
+    return False
+
+
 def _after_wrapper(name, words):
-    """Index in words (words[0] is the wrapper) of the command a wrapper runs. Its own options and operands are
-    skipped: env's -u NAME, -C DIR and VAR=value pairs, nice's -n N, timeout's DURATION, sudo's -u USER, xargs' -I X."""
+    """Index in words (words[0] is the wrapper) of the first word after the wrapper's options and leading operands:
+    an option that takes a value consumes the next word, env's VAR=value pairs are skipped, and the operands
+    (timeout's DURATION, taskset's MASK, ...) are skipped too. A -- ends the options."""
+    values, operands = WRAPPERS[name]
     i, n = 1, len(words)
-    if name == "env":
-        while i < n and (words[i].startswith("-") or ENV_RE.match(words[i])):
-            i += 2 if words[i] in ("-u", "-C") else 1
-        return i
-    if name == "nice":
-        while i < n and words[i].startswith("-"):
-            i += 2 if words[i] == "-n" else 1
-        return i
-    if name == "timeout":
-        while i < n and words[i].startswith("-"):
-            i += 2 if words[i] in ("-s", "-k") else 1
-        return i + 1  # the DURATION operand
-    if name == "sudo":
-        while i < n and words[i].startswith("-"):
-            i += 2 if words[i] in SUDO_ARG else 1
-        return i
-    while i < n and words[i].startswith("-"):  # xargs
-        i += 2 if words[i] in XARGS_ARG else 1
-    return i
+    while i < n:
+        w = words[i]
+        if name == "env" and ENV_RE.match(w):
+            i += 1
+        elif w == "--":
+            i += 1
+            break
+        elif w.startswith("-") and len(w) > 1:
+            i += 2 if _takes_value(w, values) else 1
+        else:
+            break
+    return i + operands
+
+
+def _split_words(text):
+    """The words env -S makes of its string (shell-style splitting; no shell runs). A string that does not split
+    becomes one word holding a backtick, which the command-name rule denies."""
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return ["`unparsable`"]
+
+
+def _env_split(words, i):
+    """env -S STRING (also -SSTRING, -iS STRING, --split-string=STRING): the words that replace words[i:], or None
+    when env is not given a split string."""
+    j, n = i + 1, len(words)
+    while j < n and words[j] != "--":
+        w = words[j]
+        if ENV_RE.match(w):
+            j += 1
+            continue
+        if not (w.startswith("-") and len(w) > 1):
+            break
+        if w.startswith("--"):
+            if w == "--split-string" and j + 1 < n:
+                return _split_words(words[j + 1]) + words[j + 2:]
+            if w.startswith("--split-string="):
+                return _split_words(w.split("=", 1)[1]) + words[j + 1:]
+        else:
+            for k in range(1, len(w)):
+                if w[k] == "S":
+                    if w[k + 1:]:
+                        return _split_words(w[k + 1:]) + words[j + 1:]
+                    return _split_words(words[j + 1]) + words[j + 2:] if j + 1 < n else []
+                if "-" + w[k] in WRAPPERS["env"][0]:
+                    break
+        j += 2 if _takes_value(w, WRAPPERS["env"][0]) else 1
+    return None
+
+
+def _c_script(words, j):
+    """The script a flock option word at words[j] gives with -c (-c STRING, -cSTRING or -xc STRING in a cluster,
+    --command=STRING, --command STRING), or None when the word is not one of those."""
+    w = words[j]
+    if w.startswith("--command="):
+        return w.split("=", 1)[1]
+    if w == "--command" or (w.startswith("-") and not w.startswith("--") and "c" in w[1:]):
+        return words[j + 1] if j + 1 < len(words) else ""
+    return None
+
+
+def _flock_split(words, i):
+    """flock [options] FILE COMMAND, or flock [options] FILE -c STRING (-c may also come before FILE): the words that
+    replace words[i:], sh -c STRING for -c."""
+    values = WRAPPERS["flock"][0]
+    j, n = i + 1, len(words)
+    while j < n and words[j].startswith("-") and len(words[j]) > 1 and words[j] != "--":
+        s = _c_script(words, j)
+        if s is not None:
+            return ["sh", "-c", s]
+        j += 2 if _takes_value(words[j], values) else 1
+    if j < n and words[j] == "--":
+        j += 1
+    j += 1  # the FILE operand
+    s = _c_script(words, j) if j < n else None
+    if s is not None:
+        return ["sh", "-c", s]
+    return words[j:]
+
+
+def _watch_split(words, i):
+    """watch runs its command with sh -c, so the words after its options are one script."""
+    k = i + _after_wrapper("watch", words[i:])
+    return ["sh", "-c", " ".join(words[k:])] if k < len(words) else []
 
 
 def _strip_prefix(words, wrappers=None):
-    """Words after leading VAR=value assignments, reserved words and wrappers (do, then, time, env, timeout, ...).
-    The names of the wrappers passed through are appended to wrappers when that is a list."""
+    """Words after leading VAR=value assignments, reserved words and wrappers (do, then, env, timeout, command, ...).
+    A wrapper that runs a script its options name (env -S, flock -c, watch) is replaced by the words it runs. The
+    names of the wrappers passed through are appended to wrappers when that is a list."""
+    words = list(words)
     i = 0
     while i < len(words):
         name = _cmd_name(words[i])
@@ -1069,7 +1186,12 @@ def _strip_prefix(words, wrappers=None):
         elif name in WRAPPERS:
             if wrappers is not None:
                 wrappers.append(name)
-            i += _after_wrapper(name, words[i:])
+            splitter = {"env": _env_split, "flock": _flock_split, "watch": _watch_split}.get(name)
+            repl = splitter(words, i) if splitter else None
+            if repl is not None:
+                words = words[:i] + repl
+            else:
+                i += _after_wrapper(name, words[i:])
         else:
             break
     return words[i:]
@@ -1440,14 +1562,53 @@ def _has_git_within(top, levels, cap=5000):
     return False
 
 
+def _mv_split(args):
+    """(sources, target) of mv's args. -t DIR, -tDIR and --target-directory (DIR, =DIR or an unambiguous prefix) name
+    the target, so every operand is a source; otherwise the last operand is the target."""
+    target, ops, i = None, [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            ops.extend(args[i + 1:])
+            break
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if len(name) >= 3 and "--target-directory".startswith(name):
+                if eq:
+                    target = val
+                else:
+                    target = args[i + 1] if i + 1 < len(args) else ""
+                    i += 1
+        elif a.startswith("-") and len(a) > 1:
+            for k in range(1, len(a)):
+                if a[k] == "t":
+                    if k + 1 < len(a):
+                        target = a[k + 1:]
+                    else:
+                        target = args[i + 1] if i + 1 < len(args) else ""
+                        i += 1
+                    break
+        elif a:
+            ops.append(a)
+        i += 1
+    if target is not None:
+        return ops, target
+    return ops[:-1], (ops[-1] if ops else None)
+
+
 def _mv_denial(args, cwd, shown):
-    """rule 5: mv of a directory that is a git work tree, or holds a .git within 3 levels, would move a repo: denied
-    unless the directory is strictly under a scratch root. A walk that hits its cap is denied too."""
-    for s in _operands(args)[:-1]:
+    """rule 5: mv of a directory that is a git work tree, or holds a .git within 3 levels, or of a .git entry, would
+    move a repo: denied unless the source is strictly under a scratch root. A walk that hits its cap is denied too."""
+    sources, _ = _mv_split(args)
+    for s in sources:
         if "$" in s or "`" in s:
             return "rule 5 (delete): %s moves %s, which cannot be checked (variable or substitution)" % (shown, s)
         full = _resolve(s, cwd)
-        if not os.path.isdir(full) or _scratch_target(full):
+        if _scratch_target(full):
+            continue
+        if ".git" in full.split(os.sep):
+            return "rule 5 (delete): %s would move %s, a .git entry, outside scratch" % (shown, s)
+        if not os.path.isdir(full):
             continue
         found = _has_git_within(full, 3)
         if found is None or found:
@@ -1461,15 +1622,17 @@ def _find_denial(args, cwd, shown, depth, moved=False):
     run by -exec is checked too (find . -exec sh -c ... is a shell)."""
     starts = []
     for a in args:
-        if a.startswith("-") or a in ("(", "!", ")"):
+        if a.startswith("-") or a in ("(", "!", ")") or _option_brace(a):
             break
         starts.append(a)
+    if any(_braced(s) for s in starts):
+        return "rule 2 (brace expansion): %s has a brace expansion in its start path, which cannot be checked" % shown
     mutates = removes = "-delete" in args
     for i, a in enumerate(args):
         if a not in FIND_EXEC:
             continue
         end = next((j for j in range(i + 1, len(args)) if args[j] in (";", "+")), len(args))
-        inner = args[i + 1:end]
+        inner = _strip_prefix(args[i + 1:end])  # env, nice, command, ... name the command they run
         if not inner:
             continue
         mutates = mutates or _mutating(_cmd_name(inner[0]), inner[1:])
@@ -1527,6 +1690,15 @@ def _rule_denial(words, cwd, c, depth, fed=False, moved=False):
     command its targets on stdin, so the cwd stands for them. moved: an earlier cd in the same command changed cwd."""
     name, args = _cmd_name(words[0]), words[1:]
     shown = " ".join(words)[:160]
+    if UNSAFE_WORD.search(words[0]):
+        return ("rule 0 (command name): %s has a variable, substitution or backslash in its command name, which "
+                "cannot be checked" % shown)
+    if name in ("function", "coproc"):
+        return "rule 0 (shell construct): %s defines a function or coprocess, which cannot be checked" % shown
+    if fed and name in ("git", "gh"):
+        return "rule 6 or 7 (git/gh): %s takes its arguments from xargs on stdin, which cannot be checked" % shown
+    if (name in MUT_LAST or name in MUT_ALL) and any(_braced(a) for a in args):
+        return "rule 2 (brace expansion): %s has a brace expansion in its arguments, which cannot be checked" % shown
     if _is_build_test(name, args):
         return "rule 1 (build/test): %s runs a build or test runner" % shown
     if fed and _mutating(name, args):
@@ -1601,6 +1773,9 @@ def _simple_denial(c, cwd, depth, moved=False):
     """(denial reason or None, cwd after this simple command)."""
     for op, tgt in c["redirs"]:
         if op in WRITE_REDIRS or (op == ">&" and tgt != "-" and not tgt.isdigit()):
+            if _braced(tgt):
+                return ("rule 2 (brace expansion): redirect %s %s has a brace expansion, which cannot be checked"
+                        % (op, tgt)), cwd
             hit = _code_hit(tgt, cwd)
             if hit:
                 return ("rule 2 (code-path mutation): redirect %s %s writes inside %s"
@@ -1627,6 +1802,10 @@ def shell_denial(cmd, cwd=None, depth=0, moved=False):
         simple = _commands(_lex(cmd))
     except ValueError:
         return None  # bash refuses an unterminated quote too
+    if depth == 0 and any(UNSAFE_WORD.search(w) and re.sub(r"[$`\\]", "", w).lower() in ("git", "gh")
+                          for c in simple for w in c["words"]):
+        return ("rule 0 (safety net): a git or gh word is hidden by a variable, substitution or backslash, which "
+                "cannot be checked")
     for inner in _subst(cmd):
         why = shell_denial(inner, cwd, depth + 1, moved)
         if why:
