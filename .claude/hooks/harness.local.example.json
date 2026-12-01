@@ -38,5 +38,6 @@
   "subagent_allow_commands": [],
   "exempt_env": {
     "CLAUDE_LOCAL": ["1"]
-  }
+  },
+  "dirty_check": true
 }
