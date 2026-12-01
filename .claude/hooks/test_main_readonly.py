@@ -1252,5 +1252,78 @@ class MainNoLooserThanOrigin(unittest.TestCase):
                          "deny")
 
 
+class MainBypassFixes(unittest.TestCase):
+    """Bypasses of the main-session shell policy: obfuscated or wrapped git, gh and rm; brace expansion in targets;
+    mv destinations and .git sources; find -exec wrappers; and the protected ~/.claude agents and CLAUDE.md."""
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-bypass-"))
+        self.repo = _git_repo(os.path.join(self.root, "repo"))
+        self.plain = os.path.join(self.root, "plain")
+        os.makedirs(self.plain)
+        self.job = os.path.join(self.root, "job")
+        os.makedirs(os.path.join(self.job, "tmp"))
+        self.env = {"CLAUDE_JOB_DIR": self.job}
+        self.home = FAKE_HOME  # the hook subprocesses run with this HOME
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def bash(self, cmd, want="deny", cwd=None, env=None):
+        got = run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd or self.root}, env)
+        self.assertEqual(got, want, "Bash %r" % cmd)
+
+    def tool(self, name, inp, want, cwd=None):
+        got = run({"tool_name": name, "tool_input": inp, "cwd": cwd or self.root})
+        self.assertEqual(got, want, "%s %r" % (name, inp))
+
+    def test_command_word_obfuscation_is_denied(self):
+        for c in [r"g\it push origin HEAD", r"g\h pr merge 1", r"r\m -rf ~/deploy/x", "G=git; $G push",
+                  "$(printf git) push", "`printf git` push", "setsid git push", "stdbuf -o0 git push",
+                  "stdbuf -o 0 git push", "flock /tmp/l git push", "coproc git push",
+                  "function f { git push; }; f", "time -p git push", "setsid rm -rf ~/deploy/x",
+                  "timeout --signal KILL 5 git push", "timeout --signal=KILL 5 git push",
+                  "nice --adjustment 5 git push", "env --chdir /x git push", "env -S 'git push'",
+                  "env -iS 'git push'", "env A=1 -S 'git push'", "echo push | xargs --max-args 1 git",
+                  "command -p git push", "exec -a x git push", "ionice -c 2 git push", "taskset 1 git push",
+                  "chrt 1 git push", "busybox git push", "time -o /tmp/x git push", "flock -c 'git push' /tmp/l",
+                  "flock /tmp/l -c 'git push'", "watch git push", "sudo --user root git push",
+                  "sudo -u root git push", "nohup git push", "unbuffer git push"]:
+            self.bash(c)
+
+    def test_brace_expansion_in_targets_is_denied(self):
+        self.bash("rm -rf %s/tmp/{,../../repo}" % self.job, env=self.env)
+        self.bash("rm %s/tmp/{,../../repo/f.py}" % self.job, env=self.env)
+        self.bash("touch %s/{a,b}" % self.plain)
+        self.bash("echo x > %s/{a,b}" % self.plain)
+
+    def test_mv_target_directory_and_git_sources_are_denied(self):
+        self.bash("mv -t %s %s" % (self.plain, self.repo))
+        self.bash("mv --target-directory=%s %s" % (self.plain, self.repo))
+        self.bash("mv --target-directory %s %s" % (self.plain, self.repo))
+        self.bash("mv -T %s %s" % (self.repo, self.plain))
+        self.bash("mv %s/.git %s" % (self.repo, self.plain))
+        self.bash("mv -t %s %s/.git" % (self.plain, self.repo))
+
+    def test_find_exec_strips_wrappers_before_naming_the_command(self):
+        self.bash("find %s -exec env rm -rf {} +" % self.repo)
+        self.bash("find %s -exec nice rm -rf {} \\;" % self.plain)
+        self.bash("find %s -exec command rm -rf {} +" % self.plain)
+
+    def test_protected_agents_and_claude_md_are_not_writable(self):
+        self.tool("Write", {"file_path": os.path.join(self.home, ".claude", "agents", "x.md")}, "deny")
+        self.tool("Write", {"file_path": os.path.join(self.home, ".claude", "CLAUDE.md")}, "deny")
+        self.bash("echo x > %s" % os.path.join(self.home, ".claude", "CLAUDE.md"))
+        self.bash("echo x > ~/.claude/CLAUDE.md")
+        self.bash("tee %s" % os.path.join(self.home, ".claude", "agents", "x.md"))
+        self.bash("cp %s %s" % (self.repo, os.path.join(self.home, ".claude", "agents", "x.md")))
+
+    def test_benign_forms_stay_allowed(self):
+        self.bash("echo git", want="allow")
+        self.bash("echo $HOME", want="allow")
+        self.bash("rm -rf %s/tmp/x" % self.job, want="allow", env=self.env)
+        self.bash("mv -t %s %s" % (self.plain, os.path.join(self.plain, "x")), want="allow")
+        self.tool("Write", {"file_path": os.path.join(self.plain, "a.txt")}, "allow")
+
+
 if __name__ == "__main__":
     unittest.main()
