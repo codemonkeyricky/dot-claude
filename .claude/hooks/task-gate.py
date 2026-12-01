@@ -104,8 +104,8 @@ Pool (executors run in parallel, up to a cap; executors are the names in the exe
   stale         env TASK_GATE_RUNNING_STALE_SEC, else config "running_stale_sec", else 3600 s.
                 A malformed value (not a positive finite number) is skipped; the next source applies.
   require_background  config "require_background" (bool, default true). While on, an executor's Agent call
-                is refused when run_in_background is not exactly true and any task is ready (omitted counts
-                as foreground). Env TASK_GATE_REQUIRE_BACKGROUND=0 turns it off, =1 on. It is always off
+                is refused when run_in_background is an explicit false (false, 0, "false" or "0") and any task is
+                ready (an omitted field counts as background). Env TASK_GATE_REQUIRE_BACKGROUND=0 turns it off, =1 on. It is always off
                 when env LOCAL_DISPATCH is non-empty (hybrid mode dispatches one executor at a time).
   dispatch_pending_at  set on the executor's tasks when its Agent call is allowed (PreToolUse); the call's
                 PostToolUse turns it into dispatched_at and removes it
@@ -282,6 +282,19 @@ def pool_size():
 
 def stale_sec():
     return setting("TASK_GATE_RUNNING_STALE_SEC", "running_stale_sec", DEFAULT_STALE, _as_float)
+
+
+def run_in_background_explicit_false(v):
+    """Whether an Agent call's run_in_background value is an explicit false: bool False, the number 0, or the string
+    "false" or "0" in any case. A missing field, null or any other value is not false, so it counts as background
+    (current Claude Code builds may not carry the field at all, since subagents always run async)."""
+    if isinstance(v, bool):
+        return v is False
+    if isinstance(v, (int, float)):
+        return v == 0
+    if isinstance(v, str):
+        return v.strip().lower() in ("false", "0")
+    return False
 
 
 def require_background():
@@ -1032,14 +1045,14 @@ def clear_escalation(state, tid):
 
 
 def capacity_problem(state, subagent, ti, now):
-    """Why an executor's dispatch is refused for pool capacity, or for a foreground call while other tasks are
-    ready (require_background); None when it may proceed. Read-only."""
+    """Why an executor's dispatch is refused for pool capacity, or for an explicit foreground call (run_in_background
+    false) while other tasks are ready (require_background); None when it may proceed. Read-only."""
     pool = pool_size()
     others = running_ids(state, now, exclude=subagent)
     if len(others) >= pool:
         return ("Executor pool full: %d of %d running (%s). Wait for a report, mark it completed, then dispatch."
                 % (len(others), pool, ", ".join("#" + k for k in others)))
-    if require_background() and ti.get("run_in_background") is not True:
+    if require_background() and run_in_background_explicit_false(ti.get("run_in_background")):
         rdy = ready_ids(state)
         if rdy:
             return ("Dispatch executors with run_in_background: true while other tasks are ready: %s."

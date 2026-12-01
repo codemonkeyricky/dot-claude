@@ -1282,11 +1282,18 @@ class Pool(unittest.TestCase):
                       self.reason(r))
         self.assertEqual(self.raw_state(), before)
         self.assertEqual(self.pre("qorvax-tel", ti_extra={"run_in_background": True}).stdout, "")
-        # the key omitted counts as foreground: denied while #2 is ready
-        r = self.pre("qorvax-tel", omit_bg=True)
-        self.assertEqual(decision(r), "deny")
+        # the key omitted counts as background: allowed while #2 is ready
+        self.assertEqual(self.pre("qorvax-tel", omit_bg=True).stdout, "")
+        # every explicit false spelling is refused while #2 is ready
+        for v in (False, 0, "false", "0"):
+            r = self.pre("qorvax-tel", ti_extra={"run_in_background": v})
+            self.assertEqual(decision(r), "deny", v)
         self.update(2, metadata={"dispatch": False})  # no task is ready any more
         self.assertEqual(self.pre("qorvax-tel", ti_extra=fg).stdout, "")
+
+    def test_omitted_background_allowed_without_ready_tasks(self):
+        self.create(1)
+        self.update(1, status="in_progress", owner="qorvax-tel")
         self.assertEqual(self.pre("qorvax-tel", omit_bg=True).stdout, "")  # omitted and no ready task: allowed
 
     def test_post_sets_dispatched_at_and_clears_finished_and_pending(self):
