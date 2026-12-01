@@ -16,10 +16,15 @@ test("unfinished tasks come above completed ones, even when the completed one ha
     t("1", "completed", 5_000),
     t("2", "in_progress", 2_000),
   ];
-  assert.deepEqual(ids(orderTasksForDisplay(list)), ["3", "2", "9", "1"]);
+  assert.deepEqual(ids(orderTasksForDisplay(list)), ["2", "3", "9", "1"]);
 });
 
-test("unfinished tasks keep their current relative order, whatever their status or time", () => {
+test("in_progress tasks come above pending ones, even when a pending task comes first in the input", () => {
+  const list = [t("5", "pending", 9_000), t("4", "pending", 8_000), t("3", "in_progress", 1_000), t("2", "in_progress", 500)];
+  assert.deepEqual(ids(orderTasksForDisplay(list)), ["3", "2", "5", "4"]);
+});
+
+test("in_progress and pending tasks each keep their input order, whatever their time", () => {
   const list = [
     t("8", "in_progress", 100),
     t("7", "pending", 9_000),
@@ -27,6 +32,11 @@ test("unfinished tasks keep their current relative order, whatever their status 
     t("5", "pending", 1),
   ];
   assert.deepEqual(ids(orderTasksForDisplay(list)), ["8", "7", "6", "5"]);
+});
+
+test("completed tasks come below both in_progress and pending tasks", () => {
+  const list = [t("4", "completed", 9_000), t("3", "pending", 1), t("2", "completed", 8_000), t("1", "in_progress", 0)];
+  assert.deepEqual(ids(orderTasksForDisplay(list)), ["1", "3", "4", "2"]);
 });
 
 test("completed tasks sort by updatedMs, most recent first", () => {

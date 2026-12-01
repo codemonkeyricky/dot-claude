@@ -119,3 +119,12 @@ test("the order changes on refresh when a task completes", async () => {
   await flush();
   assert.deepEqual(renderedIds(), ["2", "4", "3", "1"]);
 });
+
+test("in_progress renders above a pending task listed first, and both above completed", async () => {
+  await loaded;
+  served = [task("5", "pending", T0 - 100), task("7", "completed", T0 - 50), task("6", "in_progress", T0 - 200)];
+  mock.timers.tick(4_000);
+  push(snapshot());
+  await flush();
+  assert.deepEqual(renderedIds(), ["6", "5", "7"]);
+});

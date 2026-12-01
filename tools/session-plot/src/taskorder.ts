@@ -1,14 +1,15 @@
 // Display order of a session's task list on /live. Pure and browser-safe (no Node imports).
-// Unfinished tasks (pending, in_progress, any other status) come first, in their current order.
+// In-progress tasks come first, then pending tasks (and any other unknown status), each group
+// in its current input order (the server lists tasks by id).
 // Completed tasks come below them, most recently completed (updatedMs, the file mtime) on top.
-// Deleted tasks come last, most recently changed first. Ties keep the input order (the server
-// lists tasks by id).
+// Deleted tasks come last, most recently changed first. Ties keep the input order.
 import type { LiveTask } from "./types";
 
 function rank(status: string): number {
-  if (status === "completed") return 1;
-  if (status === "deleted") return 2;
-  return 0;
+  if (status === "in_progress") return 0;
+  if (status === "completed") return 2;
+  if (status === "deleted") return 3;
+  return 1; // pending and any other unknown status
 }
 
 // Returns a new array; the input is not mutated.
@@ -18,6 +19,6 @@ export function orderTasksForDisplay(tasks: readonly LiveTask[]): LiveTask[] {
     const rb = rank(b.status);
     if (ra !== rb) return ra - rb;
     // Array sort is stable, so equal keys keep the input order.
-    return ra === 0 ? 0 : b.updatedMs - a.updatedMs;
+    return ra <= 1 ? 0 : b.updatedMs - a.updatedMs;
   });
 }
