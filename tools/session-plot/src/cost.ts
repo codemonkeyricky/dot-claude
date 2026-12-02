@@ -13,6 +13,25 @@ interface ModelPrice extends Tier {
   longPrompt?: Tier & { over: number };
 }
 
+export interface TokenStats {
+  in: number;
+  cacheWrite: number;
+  cacheRead: number;
+  out: number;
+  ctx: number;
+  supported: boolean;
+}
+
+const CODEX_IDS = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"] as const;
+
+function codexId(model: string): string | null {
+  const normalized = model.trim().toLowerCase();
+  for (const id of CODEX_IDS) {
+    if (normalized === id || normalized === `${id}[1m]`) return id;
+  }
+  return null;
+}
+
 interface Pricing {
   _source: string;
   models: Record<string, ModelPrice>;
@@ -38,6 +57,8 @@ function hasKey(obj: object, key: string): boolean {
 // Exact key, then the id without a trailing -YYYYMMDD date, then the longest key that prefixes the id.
 export function priceFor(model: string): ModelPrice | null {
   const models = PRICING.models;
+  const codex = codexId(model);
+  if (codex) return models[codex];
   if (hasKey(models, model)) return models[model];
   const stripped = model.replace(/-\d{8}$/, "");
   if (stripped !== model && hasKey(models, stripped)) return models[stripped];
@@ -45,7 +66,92 @@ export function priceFor(model: string): ModelPrice | null {
   for (const key of Object.keys(models)) {
     if (model.startsWith(key) && (best === null || key.length > best.length)) best = key;
   }
+  if (CODEX_IDS.some((id) => model.trim().toLowerCase().startsWith(id))) return null;
   return best === null ? null : models[best];
+}
+
+function tokenCount(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return value;
+}
+
+// Shared decoding for live and static views. OpenAI totals include cached input, while Claude
+// bridge counters split cache reads from uncached input. Unsupported or contradictory shapes stay
+// unpriced rather than inventing token buckets.
+export function tokenStats(model: string | undefined, usage: Record<string, unknown>): TokenStats {
+  const id = model ? codexId(model) : null;
+  if (!id) {
+    const input = num(usage.input_tokens);
+    const cacheWrite = num(usage.cache_creation_input_tokens);
+    const cacheRead = num(usage.cache_read_input_tokens);
+    const out = num(usage.output_tokens);
+    return { in: input, cacheWrite, cacheRead, out, ctx: input + cacheWrite + cacheRead, supported: true };
+  }
+
+  const unsupported = (output = 0): TokenStats => ({
+    in: 0, cacheWrite: 0, cacheRead: 0, out: output, ctx: 0, supported: false,
+  });
+  const outputRaw = usage.output_tokens ?? usage.completion_tokens;
+  const out = tokenCount(outputRaw);
+  if (out === null || !Number.isInteger(out)) return unsupported();
+
+  // Codex exposes OpenAI-style totals as prompt_tokens/input_tokens (including cached input),
+  // while the Claude bridge uses input_tokens for uncached input plus a separate cache-read count.
+  // Cache writes are not priced on these models; reject either wire format when present and nonzero.
+  const writeCounters = [usage.cache_creation_input_tokens, usage.cache_write_input_tokens];
+  for (const value of writeCounters) {
+    if (value !== undefined) {
+      const count = tokenCount(value);
+      if (count === null || !Number.isInteger(count) || count > 0) return unsupported(out);
+    }
+  }
+  if (usage.cache_creation !== undefined) return unsupported(out);
+
+  const inputs: number[] = [];
+  for (const value of [usage.prompt_tokens, usage.input_tokens]) {
+    if (value !== undefined) {
+      const count = tokenCount(value);
+      if (count === null || !Number.isInteger(count)) return unsupported(out);
+      inputs.push(count);
+    }
+  }
+  if (inputs.length === 0 || (inputs.length === 2 && inputs[0] !== inputs[1])) return unsupported(out);
+  const inputCount = inputs[0];
+
+  const bridgeRaw = usage.cache_read_input_tokens;
+  const cachedValues: number[] = [];
+  const detailsValues: unknown[] = [usage.prompt_tokens_details, usage.input_tokens_details];
+  for (const raw of detailsValues) {
+    if (raw !== undefined) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return unsupported(out);
+      const value = (raw as Record<string, unknown>).cached_tokens;
+      if (value !== undefined) cachedValues.push(value as number);
+    }
+  }
+  for (const raw of [usage.cached_tokens, usage.cached_input_tokens]) {
+    if (raw !== undefined) cachedValues.push(raw as number);
+  }
+  const cachedCounts = cachedValues.map(tokenCount);
+  if (cachedCounts.some((value) => value === null || !Number.isInteger(value))) return unsupported(out);
+  if (cachedCounts.length > 1 && cachedCounts.some((value) => value !== cachedCounts[0])) return unsupported(out);
+  const cached = cachedCounts[0] ?? null;
+
+  if (bridgeRaw !== undefined) {
+    const bridgeRead = tokenCount(bridgeRaw);
+    if (bridgeRead === null || !Number.isInteger(bridgeRead)) return unsupported(out);
+    if (cached !== null && cached !== bridgeRead) return unsupported(out);
+    if (cached !== null) {
+      if (cached > inputCount) return unsupported(out);
+      return { in: inputCount - cached, cacheWrite: 0, cacheRead: cached, out, ctx: inputCount, supported: true };
+    }
+    return { in: inputCount, cacheWrite: 0, cacheRead: bridgeRead, out, ctx: inputCount + bridgeRead, supported: true };
+  }
+
+  if (cached !== null) {
+    if (cached > inputCount) return unsupported(out);
+    return { in: inputCount - cached, cacheWrite: 0, cacheRead: cached, out, ctx: inputCount, supported: true };
+  }
+  return { in: inputCount, cacheWrite: 0, cacheRead: 0, out, ctx: inputCount, supported: true };
 }
 
 // 5m/1h cache-creation split from usage.cache_creation. Without it, all cache creation is 5m.
@@ -66,13 +172,11 @@ export function cacheSplit(usage: Record<string, unknown>): { w5: number; w1: nu
 export function turnCost(model: string | undefined, usage: Record<string, unknown>): TurnCost {
   // Synthetic placeholder messages are not billed and are not "unpriced".
   if (!model || model.startsWith("<")) return { usd: 0, unpriced: false };
+  const stats = tokenStats(model, usage);
+  if (!stats.supported) return { usd: 0, unpriced: true };
+  const { in: input, cacheWrite: cc, cacheRead: cr, out } = stats;
   const p = priceFor(model);
   if (!p) return { usd: 0, unpriced: true };
-
-  const input = num(usage.input_tokens);
-  const cc = num(usage.cache_creation_input_tokens);
-  const cr = num(usage.cache_read_input_tokens);
-  const out = num(usage.output_tokens);
 
   let rIn = p.in;
   let rOut = p.out;
@@ -91,7 +195,7 @@ export function turnCost(model: string | undefined, usage: Record<string, unknow
     rCr = p.longPrompt.cacheRead;
   }
 
-  const { w5, w1 } = cacheSplit(usage);
+  const { w5, w1 } = codexId(model) ? { w5: 0, w1: 0 } : cacheSplit(usage);
 
   const usd =
     (input * rIn +

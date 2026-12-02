@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import pricing from "../pricing.json" with { type: "json" };
-import { cacheSplit, fmtOutPerUsd, outPerUsd, priceFor, turnCost } from "../src/cost";
+import { cacheSplit, fmtOutPerUsd, outPerUsd, priceFor, tokenStats, turnCost } from "../src/cost";
 
 test("outPerUsd divides output tokens by list-price dollars", () => {
   const v = outPerUsd(764805, 16.97);
@@ -145,8 +145,91 @@ test("unknown model: cost 0 and reported as unpriced", () => {
   assert.deepEqual(turnCost(undefined, { input_tokens: 1000 }), { usd: 0, unpriced: false });
 });
 
-test("dated model ids resolve to their base entry; synthetic placeholders cost nothing", () => {
-  assert.equal(priceFor(`${OPUS}-20261101`), opus);
-  near(turnCost(`${OPUS}-20261101`, { input_tokens: 1000 }).usd, (1000 * opus.in) / M);
-  assert.deepEqual(turnCost("<synthetic>", { input_tokens: 1000 }), { usd: 0, unpriced: false });
+test("Codex ids normalize only the approved aliases", () => {
+  assert.equal(priceFor("GPT-6.2-SOL"), priceFor("gpt-6.2-sol"));
+  assert.equal(priceFor(" GpT-6.2-SoL[1M] "), priceFor("gpt-6.2-sol"));
+  assert.equal(priceFor("gpt-6.1-terra[1m]"), priceFor("gpt-6.1-terra"));
+  assert.equal(priceFor("gpt-6-luna[1M]"), priceFor("gpt-6-luna"));
+  assert.equal(priceFor("gpt-6.2-sol-extra"), null);
+  assert.equal(priceFor("gpt-6.2-sol-mini"), null);
+});
+
+test("Codex rate boundary uses standard rates through 272K and long rates above", () => {
+  const sol = models["gpt-6.2-sol"];
+  near(turnCost("gpt-6.2-sol", { input_tokens: 272000, output_tokens: 0 }).usd, (272000 * sol.in) / M);
+  near(turnCost("gpt-6.2-sol[1m]", { input_tokens: 272001, output_tokens: 0 }).usd, (272001 * sol.longPrompt!.in) / M);
+  const terra = models["gpt-6.1-terra"];
+  near(turnCost("gpt-6.1-terra", { input_tokens: 272000, output_tokens: 0 }).usd, (272000 * terra.in) / M);
+  near(turnCost("gpt-6.1-terra", { input_tokens: 272001, output_tokens: 0 }).usd, (272001 * terra.longPrompt!.in) / M);
+  const luna = models["gpt-6-luna"];
+  near(turnCost("gpt-6-luna", { input_tokens: 272000, output_tokens: 0 }).usd, (272000 * luna.in) / M);
+  near(turnCost("gpt-6-luna", { input_tokens: 272001, output_tokens: 0 }).usd, (272001 * luna.longPrompt!.in) / M);
+});
+
+test("OpenAI included-cache totals split cached tokens without double counting", () => {
+  const nested = { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 300 }, completion_tokens: 50 };
+  assert.deepEqual(tokenStats("gpt-6.2-sol", nested), {
+    in: 700, cacheWrite: 0, cacheRead: 300, out: 50, ctx: 1000, supported: true,
+  });
+  near(turnCost("gpt-6.2-sol", nested).usd, (700 * 2 + 300 * 0.1 + 50 * 10) / M);
+  const flat = { input_tokens: 1000, cached_tokens: 300, output_tokens: 50 };
+  assert.deepEqual(tokenStats("gpt-6.2-sol", flat), {
+    in: 700, cacheWrite: 0, cacheRead: 300, out: 50, ctx: 1000, supported: true,
+  });
+});
+
+test("Claude-compatible Codex bridge split-cache counters remain separate", () => {
+  const usage = { input_tokens: 700, cache_read_input_tokens: 300, output_tokens: 50 };
+  assert.deepEqual(tokenStats("gpt-6.2-sol", usage), {
+    in: 700, cacheWrite: 0, cacheRead: 300, out: 50, ctx: 1000, supported: true,
+  });
+  near(turnCost("gpt-6.2-sol", usage).usd, (700 * 2 + 300 * 0.1 + 50 * 10) / M);
+});
+
+test("Codex flat cached-input counters use OpenAI total semantics", () => {
+  const usage = { input_tokens: 100, cached_input_tokens: 10, output_tokens: 10 };
+  assert.deepEqual(tokenStats("gpt-6.2-sol", usage), {
+    in: 90, cacheWrite: 0, cacheRead: 10, out: 10, ctx: 100, supported: true,
+  });
+  near(turnCost("gpt-6.2-sol", usage).usd, (90 * 2 + 10 * 0.1 + 10 * 10) / M);
+  assert.equal(turnCost("gpt-6.2-sol", {
+    input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 5,
+    cache_creation: { ephemeral_5m_input_tokens: 50 },
+  }).unpriced, true);
+});
+
+test("Codex accepts equal cached counters but rejects contradictory representations", () => {
+  const matching = {
+    input_tokens: 100, output_tokens: 10, cached_input_tokens: 10, cached_tokens: 10,
+    prompt_tokens_details: { cached_tokens: 10 },
+  };
+  assert.equal(tokenStats("gpt-6.2-sol", matching).supported, true);
+  near(turnCost("gpt-6.2-sol", matching).usd, (90 * 2 + 10 * 0.1 + 10 * 10) / M);
+
+  for (const contradictory of [
+    { input_tokens: 100, output_tokens: 10, cached_input_tokens: 10, cached_tokens: 9 },
+    { input_tokens: 100, output_tokens: 10, cached_input_tokens: 10, cache_read_input_tokens: 9 },
+    { input_tokens: 100, prompt_tokens: 101, output_tokens: 10 },
+  ]) {
+    assert.equal(turnCost("gpt-6.2-sol", contradictory).unpriced, true);
+  }
+});
+
+test("Codex rejects cache writes and missing or fractional token counts", () => {
+  for (const usage of [
+    { input_tokens: 100, output_tokens: 10, cache_write_input_tokens: 1 },
+    { input_tokens: 100, cache_write_input_tokens: 10 },
+    { input_tokens: 100, cache_creation_input_tokens: 20, output_tokens: 1 },
+    { input_tokens: 100, cache_creation: {}, output_tokens: 1 },
+    { prompt_tokens: 10, prompt_tokens_details: { cached_tokens: 11 }, completion_tokens: 1 },
+    { input_tokens: 100 },
+    { input_tokens: 100.5, output_tokens: 10 },
+    { input_tokens: 100, output_tokens: 10.5 },
+  ]) {
+    assert.equal(turnCost("gpt-6.2-sol", usage).unpriced, true);
+  }
+});
+
+test("Codex cache-free totals remain conventionally billable", () => {
+  near(turnCost("gpt-6.2-sol", { input_tokens: 100, output_tokens: 10 }).usd, (100 * 2 + 10 * 10) / M);
 });
