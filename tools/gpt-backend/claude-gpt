@@ -8,6 +8,10 @@
 # Env: CLAUDE_GPT_DIRECT=1   also export CLAUDE_LOCAL=1 (harness exempt: work directly, no executor/task rules)
 #      CLAUDE_LOCAL_KILL=yes|no|ask   stale background-daemon cleanup, same knob as claude-local
 #      GPT_MODEL_MAIN / GPT_MODEL_SONNET / GPT_MODEL_SMALL   override the model IDs (keep the [1m] suffix)
+#      GPT_MAIN_MODEL=opusplan   main session model: opusplan (default) uses the OPUS slot (sol) in plan mode and
+#                                the SONNET slot (terra) otherwise; set a model ID such as gpt-6.2-sol[1m] to pin one
+#      Role mapping (harness aliases -> GPT): opus -> sol (plan mode, pr-reviewer-N, diagnoser-1),
+#      sonnet -> terra (coordinating), haiku -> luna (executors, Explore, web-fetch, claude-code-guide, no-model subagents)
 #      GPT_PROXY_PORT=18765   client side only (health check, URL, kill classification); the proxy's own port is set in its unit
 # One-time login (separate from the Codex CLI login): claude-code-proxy codex auth login
 set -euo pipefail
@@ -27,6 +31,8 @@ GPT_AUTH_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-code-proxy/codex/auth.js
 GPT_MODEL_MAIN="${GPT_MODEL_MAIN:-gpt-6.2-sol[1m]}"
 GPT_MODEL_SONNET="${GPT_MODEL_SONNET:-gpt-6.1-terra[1m]}"
 GPT_MODEL_SMALL="${GPT_MODEL_SMALL:-gpt-6-luna[1m]}"
+# Main session model. opusplan = OPUS slot in plan mode, SONNET slot otherwise; or a fixed model ID.
+GPT_MAIN_MODEL="${GPT_MAIN_MODEL:-opusplan}"
 GPT_COMPACT_WINDOW="${GPT_COMPACT_WINDOW:-272000}"
 
 # The settings JSON is built by a heredoc, so quotes and backslashes would break it.
@@ -34,7 +40,7 @@ if [[ ! "$GPT_COMPACT_WINDOW" =~ ^[1-9][0-9]*$ ]]; then
   echo "GPT_COMPACT_WINDOW must be a positive integer, got: $GPT_COMPACT_WINDOW" >&2
   exit 2
 fi
-for v in GPT_MODEL_MAIN GPT_MODEL_SONNET GPT_MODEL_SMALL GPT_PROXY_URL; do
+for v in GPT_MAIN_MODEL GPT_MODEL_MAIN GPT_MODEL_SONNET GPT_MODEL_SMALL GPT_PROXY_URL; do
   case "${!v}" in
     *\"*|*\\*) echo "$v must not contain a double quote or backslash, got: ${!v}" >&2; exit 2 ;;
   esac
@@ -59,7 +65,7 @@ fi
 export ANTHROPIC_BASE_URL="$GPT_PROXY_URL"
 export ANTHROPIC_AUTH_TOKEN=unused
 export ANTHROPIC_API_KEY=""
-export ANTHROPIC_MODEL="$GPT_MODEL_MAIN"
+export ANTHROPIC_MODEL="$GPT_MAIN_MODEL"
 export ANTHROPIC_DEFAULT_OPUS_MODEL="$GPT_MODEL_MAIN"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="$GPT_MODEL_SONNET"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="$GPT_MODEL_SMALL"
@@ -71,6 +77,8 @@ export CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1
 export DISABLE_TELEMETRY=1
 # Router variables from a claude-route or claude-hybrid shell must not leak into a GPT session.
 unset CLAUDE_ROUTER LOCAL_DISPATCH CLAUDE_ROUTE_ACTIVE
+# A forced subagent model would put reviewers and the diagnoser on the luna slot, so the launcher clears it.
+unset CLAUDE_CODE_SUBAGENT_MODEL_FORCE
 strip_dispatch_header  # drops x-local-dispatch from ANTHROPIC_CUSTOM_HEADERS, keeps other header lines
 if [[ "${CLAUDE_GPT_DIRECT:-0}" == 1 ]]; then
   export CLAUDE_LOCAL=1  # local-mode.py reads this to give the work-directly context
@@ -88,19 +96,25 @@ cat >"$SETTINGS_TMP" <<EOF
     "ANTHROPIC_BASE_URL": "$GPT_PROXY_URL",
     "ANTHROPIC_AUTH_TOKEN": "unused",
     "ANTHROPIC_API_KEY": "",
-    "ANTHROPIC_MODEL": "$GPT_MODEL_MAIN",
+    "ANTHROPIC_MODEL": "$GPT_MAIN_MODEL",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "$GPT_MODEL_MAIN",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "$GPT_MODEL_SONNET",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "$GPT_MODEL_SMALL",
     "ANTHROPIC_SMALL_FAST_MODEL": "$GPT_MODEL_SMALL",
     "CLAUDE_CODE_SUBAGENT_MODEL": "$GPT_MODEL_SMALL",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "$GPT_COMPACT_WINDOW",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
     "DISABLE_TELEMETRY": "1"
   },
   "autoCompactWindow": $GPT_COMPACT_WINDOW,
-  "model": "$GPT_MODEL_MAIN"
+  "model": "$GPT_MAIN_MODEL",
+  "modelSettings": {
+    "$GPT_MODEL_MAIN": { "effortLevel": "medium" },
+    "$GPT_MODEL_SONNET": { "effortLevel": "high" },
+    "$GPT_MODEL_SMALL": { "effortLevel": "medium" }
+  }
 }
 EOF
 if command -v jq >/dev/null 2>&1; then
