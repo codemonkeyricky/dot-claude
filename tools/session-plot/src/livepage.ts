@@ -3,7 +3,8 @@ import { isTokenKind, minuteTokens, minuteTokenTotal, TOKEN_KIND_LABELS, tokensO
 import type { BashCall, LiveBashStats, LiveBranches, LiveMinute, LiveSession, LiveSnapshot, LiveTask } from "./types";
 import { fmtBashMs } from "./bashprompt";
 import { AXIS_W, compressAxis } from "./livebranches";
-import { fmtOutPerUsd, outPerUsd } from "./cost";
+import { fmtOutPerUsd, outPerUsd, priceFor } from "./cost";
+import { legacyClaudeTier, modelPaletteToken, modelPaletteTokenForTier, modelProvider } from "./modelpalette";
 import { stableOrder } from "./order";
 import { orderTasksForDisplay } from "./taskorder";
 import { layoutTaskDag } from "./taskdag";
@@ -12,14 +13,14 @@ const CTX_LIMIT = 200_000;
 const LIVE_SEC = 120;
 // Fixed model-family colours: the first matching family wins. Codex model IDs are exact
 // (optionally suffixed with [1m]); Claude keeps its existing substring-based family matching.
-const FAMILIES: { key: string; color: string; exact?: boolean }[] = [
-  { key: "fable", color: "--model-fable" },
-  { key: "opus", color: "--model-opus" },
-  { key: "sonnet", color: "--model-sonnet" },
-  { key: "haiku", color: "--model-haiku" },
-  { key: "gpt-6.2-sol", color: "--model-sol", exact: true },
-  { key: "gpt-6.1-terra", color: "--model-terra", exact: true },
-  { key: "gpt-6-luna", color: "--model-luna", exact: true },
+const FAMILIES: { key: string; exact?: boolean }[] = [
+  { key: "fable" },
+  { key: "opus" },
+  { key: "sonnet" },
+  { key: "haiku" },
+  { key: "gpt-6.2-sol", exact: true },
+  { key: "gpt-6.1-terra", exact: true },
+  { key: "gpt-6-luna", exact: true },
 ];
 const USD_STEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
 const TOKEN_STEPS = [
@@ -150,8 +151,14 @@ function familyRank(model: string): number {
 }
 
 function colorOf(model: string): string {
-  const i = familyIndex(model);
-  return `var(${i < 0 ? "--model-other" : FAMILIES[i].color})`;
+  const provider = modelProvider(model);
+  const rate = provider ? priceFor(model)?.out : undefined;
+  if (provider && rate !== undefined && Number.isFinite(rate)) return `var(${modelPaletteToken(provider, rate)})`;
+  if (provider === "anthropic") {
+    const tier = legacyClaudeTier(model);
+    if (tier) return `var(${modelPaletteTokenForTier(provider, tier)})`;
+  }
+  return "var(--model-other)";
 }
 
 function loadTokenKind(): TokenKind {
