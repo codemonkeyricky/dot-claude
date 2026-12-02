@@ -113,9 +113,18 @@ class FakeEventSource {
   }
 }
 
+// The per-card Bash list loads /api/live/bash for each session. Each test sets the calls served for its session.
+const servedBash = new Map<string, BashCall[]>();
+const fakeFetch = async (url: string): Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }> => {
+  const u = new URL(url, "http://127.0.0.1/live");
+  if (u.pathname !== "/api/live/bash") return { ok: true, status: 200, json: async () => ({ tasks: [] }) };
+  const sid = u.searchParams.get("session") ?? "";
+  return { ok: true, status: 200, json: async () => ({ calls: servedBash.get(sid) ?? [] }) };
+};
+
 const pageDom = new JSDOM(`<!doctype html><html><body>${liveBody}</body></html>`, { url: "http://127.0.0.1/live" });
 const pageWin = pageDom.window;
-for (const [k, v] of Object.entries({ window: pageWin, document: pageWin.document, localStorage: pageWin.localStorage, EventSource: FakeEventSource })) {
+for (const [k, v] of Object.entries({ window: pageWin, document: pageWin.document, localStorage: pageWin.localStorage, EventSource: FakeEventSource, fetch: fakeFetch })) {
   Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
 }
 mock.timers.enable({ apis: ["Date", "setInterval"], now: T0 });
@@ -227,6 +236,22 @@ function doc(): Document {
   return pageWin.document;
 }
 
+function flush(): Promise<void> {
+  return new Promise((r) => setTimeout(r, 5));
+}
+
+// Pushes one session card, opens its Bash list (serving the given calls), and returns the card.
+async function openCardBash(sid: string, calls: BashCall[]): Promise<HTMLElement> {
+  servedBash.set(sid, calls);
+  push(snapshotWith([sessionRow(sid, "Session A")]));
+  await flush();
+  doc().querySelector<HTMLButtonElement>(`.card[data-id="${sid}"] button.bash-row-toggle`)?.click();
+  await flush();
+  const card = doc().querySelector<HTMLElement>(`.card[data-id="${sid}"]`);
+  if (!card?.querySelector(".card-bash")) throw new Error(`no Bash list on card ${sid}`);
+  return card;
+}
+
 test("a session row gets a bash chip with its busy share and time; none without an entry or with zero time", async () => {
   await livePage;
   const payload = bashPayload({
@@ -249,4 +274,58 @@ test("with no bash field the session rows still render, with no chip and no Comm
   assert.equal(doc().querySelector('[aria-label="Bash commands, last 24 hours"]'), null, "no Commands panel in the page");
   assert.equal(doc().querySelector('.card[data-id="sess-a"] .bash-chip'), null);
   assert.ok(doc().querySelector('.card[data-id="sess-a"]'), "the session row is still drawn");
+});
+
+test("the per-session Bash list: capped runs read 'hit time limit', never 'killed'", async () => {
+  await livePage;
+  const sid = "sess-capped";
+  const card = await openCardBash(sid, [
+    callOf({ sessionId: sid, capped: true, ms: 180_000, key: "sleep 900", cmd: "sleep 900" }),
+    callOf({ sessionId: sid, capped: true, ms: 180_000, key: "sleep 901", cmd: "sleep 901" }),
+  ]);
+  const durs = [...card.querySelectorAll(".card-bash .bash-dur")].map((el) => el.textContent);
+  assert.deepEqual(durs, ["≥ 3 min (hit time limit)", "≥ 3 min (hit time limit)"], "both capped calls are floors");
+  assert.doesNotMatch(card.querySelector(".card-bash")?.textContent ?? "", /killed/i);
+});
+
+test("the per-session Bash list: a capped run of 30 s reads its own duration, not 3 min", async () => {
+  await livePage;
+  const sid = "sess-capped-30s";
+  const card = await openCardBash(sid, [callOf({ sessionId: sid, capped: true, ms: 30_000, key: "sleep 30", cmd: "sleep 30" })]);
+  const dur = card.querySelector(".card-bash .bash-dur")?.textContent ?? "";
+  assert.equal(dur, "≥ 30 s (hit time limit)", "capped 30 s call");
+  assert.doesNotMatch(dur, /3 min/);
+});
+
+test("the per-session Bash list: a capped run of 10 min reads its own duration, not 3 min", async () => {
+  await livePage;
+  const sid = "sess-capped-10m";
+  const card = await openCardBash(sid, [callOf({ sessionId: sid, capped: true, ms: 600_000, key: "npm run long", cmd: "npm run long" })]);
+  const dur = card.querySelector(".card-bash .bash-dur")?.textContent ?? "";
+  assert.equal(dur, "≥ 10 min (hit time limit)", "capped 10 min call");
+  assert.doesNotMatch(dur, /3 min/);
+});
+
+test("the per-session Bash list: a wait call reads 'waiting on <launch>'", async () => {
+  await livePage;
+  const sid = "sess-wait";
+  const card = await openCardBash(sid, [
+    callOf({ sessionId: sid, kind: "wait", key: "sleep 60", cmd: "sleep 60", waitsOn: "npm run dev", ms: 60_000 }),
+  ]);
+  const where = card.querySelector(".card-bash .bash-where")?.textContent ?? "";
+  assert.equal(where, "main · waiting on npm run dev", "agent and launch the wait is on");
+  assert.equal(card.querySelector(".card-bash .bash-dur")?.textContent, "1 min", "wait duration");
+});
+
+test("the per-session Bash list: command text is escaped, markup in a key or command shows as text", async () => {
+  await livePage;
+  const sid = "sess-escape";
+  const evil = "<img src=x onerror=1>";
+  const card = await openCardBash(sid, [callOf({ sessionId: sid, key: evil, cmd: evil })]);
+  const list = card.querySelector<HTMLElement>(".card-bash")!;
+  assert.equal(list.querySelector("img"), null, "no element was created");
+  assert.ok(list.innerHTML.includes("&lt;img src=x onerror=1&gt;"), "escaped in the markup");
+  assert.equal(list.querySelector(".bash-ckey")?.textContent, evil, "key shown as text");
+  assert.equal(list.querySelector(".bash-cmd")?.getAttribute("title"), evil, "full command in the title");
+  assert.equal(list.querySelector(".bash-where")?.textContent, "main", "session and agent text");
 });
