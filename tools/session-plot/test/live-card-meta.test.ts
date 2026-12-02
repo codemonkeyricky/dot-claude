@@ -366,7 +366,7 @@ function legendColours(): Map<string, string> {
 test("a model seen only today gets its own colour; existing colours stay; the legend lists every model", async () => {
   await loaded;
   const tok = (cost: number) => ({ cost, out: 1, in: 1, cacheWrite: 0, cacheRead: 0 });
-  // Family names, so each model gets its family colour (colours are fixed per family, not per order).
+  // Legacy Claude names retain their mapped price-tier colour (fixed per model, not per order).
   const lastHour = { ...snapshot([]), perMinute: [{ t: T0 - 60_000, byModel: { "claude-opus-lh": tok(0.5) } }] };
   const today = { ...withSub(session("cl1", 5_000)), byModel: [{ model: "claude-haiku-today", cost: 1, tokens: tok(1) }] };
   push({ ...lastHour, sessions: [today] });
@@ -374,9 +374,9 @@ test("a model seen only today gets its own colour; existing colours stay; the le
   const lhColour = first.get("claude-opus-lh");
   const todayColour = first.get("claude-haiku-today");
   assert.ok(lhColour && todayColour, "both models are in the legend");
-  assert.equal(lhColour, "background:var(--model-opus)", "opus family colour");
-  assert.equal(todayColour, "background:var(--model-haiku)", "haiku family colour");
-  assert.notEqual(todayColour, lhColour, "different families have different colours");
+  assert.equal(lhColour, "background:var(--model-anthropic-warm)", "legacy Opus warm-tier colour");
+  assert.equal(todayColour, "background:var(--model-anthropic-cool)", "legacy Haiku cool-tier colour");
+  assert.notEqual(todayColour, lhColour, "different tiers have different colours");
 
   // The today-only model's bar segment uses the legend colour.
   const seg = w.document.querySelector<HTMLElement>(`.card[data-id="cl1"] .share-seg`);
@@ -389,7 +389,7 @@ test("a model seen only today gets its own colour; existing colours stay; the le
   assert.equal(second.get("claude-haiku-today"), todayColour, "today-only colour kept");
 });
 
-test("Sol, Terra, and Luna keep distinct live colors across legend, marks, cards, and theme tokens", async () => {
+test("Sol, Terra, and Luna use provider-tier colors across legend, marks, cards, and theme tokens", async () => {
   await loaded;
   const models = ["gpt-6.2-sol[1m]", "gpt-6.1-terra", "gpt-6-luna", "prefix-gpt-6.2-sol-suffix"];
   const tokens = { cost: 1, out: 1, in: 1, cacheWrite: 0, cacheRead: 0 };
@@ -399,9 +399,9 @@ test("Sol, Terra, and Luna keep distinct live colors across legend, marks, cards
   push({ ...snapshot([liveSession]), perMinute: [{ t: T0 - 60_000, byModel }] });
 
   const expected = new Map([
-    ["gpt-6.2-sol[1m]", "--model-sol"],
-    ["gpt-6.1-terra", "--model-terra"],
-    ["gpt-6-luna", "--model-luna"],
+    ["gpt-6.2-sol[1m]", "--model-openai-mid"],
+    ["gpt-6.1-terra", "--model-openai-mid"],
+    ["gpt-6-luna", "--model-openai-cool"],
     ["prefix-gpt-6.2-sol-suffix", "--model-other"],
   ]);
   const legend = legendColours();
@@ -427,17 +427,24 @@ test("Sol, Terra, and Luna keep distinct live colors across legend, marks, cards
     return value;
   };
   const themes = [
-    [block(":root {"), { sol: "#a07300", terra: "#176b37", luna: "#d84a9f" }],
-    [block(':root:not([data-theme="light"])'), { sol: "#b08a27", terra: "#287a49", luna: "#c05b96" }],
-    [block(':root[data-theme="dark"]'), { sol: "#b08a27", terra: "#287a49", luna: "#c05b96" }],
+    [block(":root {"), {
+      "model-anthropic-cool": "#0f8a6b", "model-anthropic-mid": "#1f5fbf", "model-anthropic-warm": "#a07300", "model-anthropic-hottest": "#c62828",
+      "model-openai-cool": "#176b9a", "model-openai-mid": "#754bb2", "model-openai-warm": "#b4572a", "model-openai-hottest": "#c2185b",
+    }],
+    [block(':root:not([data-theme="light"])'), {
+      "model-anthropic-cool": "#3fd1a6", "model-anthropic-mid": "#6aa7ff", "model-anthropic-warm": "#e7c35a", "model-anthropic-hottest": "#ff6b5f",
+      "model-openai-cool": "#57b5e5", "model-openai-mid": "#c895ff", "model-openai-warm": "#ff9a62", "model-openai-hottest": "#f27aa6",
+    }],
+    [block(':root[data-theme="dark"]'), {
+      "model-anthropic-cool": "#3fd1a6", "model-anthropic-mid": "#6aa7ff", "model-anthropic-warm": "#e7c35a", "model-anthropic-hottest": "#ff6b5f",
+      "model-openai-cool": "#57b5e5", "model-openai-mid": "#c895ff", "model-openai-warm": "#ff9a62", "model-openai-hottest": "#f27aa6",
+    }],
   ] as const;
   for (const [css, values] of themes) {
-    assert.equal(token(css, "model-sol"), values.sol);
-    assert.equal(token(css, "model-terra"), values.terra);
-    assert.equal(token(css, "model-luna"), values.luna);
+    for (const [name, value] of Object.entries(values)) assert.equal(token(css, name), value);
   }
-  assert.equal(legend.get("claude-opus-lh"), "background:var(--model-opus)", "existing Claude family color stays");
-  assert.equal(legend.get("claude-haiku-today"), "background:var(--model-haiku)", "Haiku teal stays distinct");
+  assert.equal(legend.get("claude-opus-lh"), "background:var(--model-anthropic-warm)", "existing Claude Opus warm-tier color stays");
+  assert.equal(legend.get("claude-haiku-today"), "background:var(--model-anthropic-cool)", "Haiku cool-tier color stays distinct");
 });
 
 test("a row with branches renders the branch graph, one path per branch, and the agentic share", async () => {
