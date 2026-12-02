@@ -2,15 +2,21 @@
 # Run Claude Code on OpenAI models through your ChatGPT subscription, via claude-code-proxy
 # (https://github.com/raine/claude-code-proxy). Normal `claude` and `claude-anthropic` are not affected.
 # Usage: claude-gpt [claude args...]
+# Lives in tools/gpt-backend/. It reuses the shared launcher files in tools/local-llm/ (config.sh and
+# claude-kill-bg.sh), so keep both directories together in the checkout. "local-llm" is only the name of
+# that shared directory: the GPT model itself is remote.
 # Env: CLAUDE_GPT_DIRECT=1   also export CLAUDE_LOCAL=1 (harness exempt: work directly, no executor/task rules)
 #      CLAUDE_LOCAL_KILL=yes|no|ask   stale background-daemon cleanup, same knob as claude-local
 #      GPT_MODEL_MAIN / GPT_MODEL_SONNET / GPT_MODEL_SMALL   override the model IDs (keep the [1m] suffix)
+#      GPT_PROXY_PORT=18765   client side only (health check, URL, kill classification); the proxy's own port is set in its unit
 # One-time login (separate from the Codex CLI login): claude-code-proxy codex auth login
 set -euo pipefail
 
+# DIR is this directory (tools/gpt-backend), resolved through symlinks, so ~/.local/bin/claude-gpt works.
 DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-# shellcheck source=config.sh
-source "$DIR/config.sh"
+LOCAL_LLM_DIR="$(cd "$DIR/../local-llm" && pwd)"
+# shellcheck source=../local-llm/config.sh
+source "$LOCAL_LLM_DIR/config.sh"
 
 GPT_PROXY_PORT="${GPT_PROXY_PORT:-18765}"
 GPT_PROXY_URL="http://127.0.0.1:$GPT_PROXY_PORT"
@@ -105,7 +111,7 @@ mv -f "$SETTINGS_TMP" "$SETTINGS"
 # Background Claude processes keep their settings, so stop daemon-tree processes started in another mode.
 # CLAUDE_LOCAL_KILL=yes kills without asking, =no skips the cleanup, unset asks (refuses without a terminal).
 MODE_FILE="$LOCAL_LLM_STATE_DIR/.mode"
-KILL="$DIR/claude-kill-bg.sh"
+KILL="$LOCAL_LLM_DIR/claude-kill-bg.sh"
 n="$("$KILL" --stale-for gpt --count)"
 if [[ "$n" -gt 0 ]]; then
   echo "found $n stale daemon-tree Claude process(es) (daemon not in gpt mode)" >&2

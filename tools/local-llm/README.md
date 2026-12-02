@@ -23,9 +23,9 @@ Runs this harness (Claude Code with the dot-claude config) on a local model serv
 - `claude-route`: starts Claude Code through the router, per `CLAUDE_ROUTER` and `LOCAL_DISPATCH`.
 - `claude-hybrid`: thin wrapper, the same as `LOCAL_DISPATCH=1 claude-route`.
 - `claude-local-all`: thin wrapper, the same as `LOCAL_DISPATCH=all claude-route`.
-- `claude-gpt`: runs Claude Code on GPT models through a ChatGPT subscription, via the claude-code-proxy (see GPT backend).
-- `claude-code-proxy.service`: optional systemd user unit template for the GPT proxy, started on demand by `claude-gpt`.
-- `GPT-BACKEND.md`: agent-followable setup and usage guide for `claude-gpt`.
+- [`../gpt-backend/claude-gpt`](../gpt-backend/claude-gpt): runs Claude Code on GPT models through a ChatGPT subscription, via the claude-code-proxy (see GPT backend). It reuses `config.sh` and `claude-kill-bg.sh` from this directory.
+- [`../gpt-backend/claude-code-proxy.service`](../gpt-backend/claude-code-proxy.service): optional systemd user unit template for the GPT proxy, started on demand by `claude-gpt`.
+- [`../gpt-backend/GPT-BACKEND.md`](../gpt-backend/GPT-BACKEND.md): agent-followable setup and usage guide for `claude-gpt`.
 
 ## Install
 
@@ -56,7 +56,7 @@ LOCAL_LLM_MODEL=qwen3.8:27b claude-local
 
 ## GPT backend
 
-`claude-gpt` runs the same harness on GPT models through a ChatGPT Plus/Pro subscription (no API key). It starts the [claude-code-proxy](https://github.com/raine/claude-code-proxy) on demand. Setup, the one-time login and troubleshooting are in [GPT-BACKEND.md](GPT-BACKEND.md), written as steps for a coding agent. Plain `claude` and `claude-anthropic` are not affected.
+`claude-gpt` runs the same harness on GPT models through a ChatGPT Plus/Pro subscription (no API key). It starts the [claude-code-proxy](https://github.com/raine/claude-code-proxy) on demand. Setup, the one-time login and troubleshooting are in [GPT-BACKEND.md](../gpt-backend/GPT-BACKEND.md), written as steps for a coding agent. The launcher itself lives in `tools/gpt-backend/`. Plain `claude` and `claude-anthropic` are not affected.
 
 ## Router modes
 

@@ -4,6 +4,8 @@ Run the Claude Code frontend (its tools, hooks, skills and subagents) on GPT mod
 
 **Written for coding agents.** Follow it top to bottom. Each step has a command, the expected result, and what to do if the result differs. Stop and ask the human only at steps marked **HUMAN**.
 
+**Where the files are.** The launcher, the unit template and this guide live in `tools/gpt-backend/`. `claude-gpt` reuses the shared `tools/local-llm/config.sh` and `tools/local-llm/claude-kill-bg.sh`, so keep both directories together in the checkout. `local-llm` is only the name of that shared-launcher directory: the GPT model itself is remote, not local.
+
 ## What it does
 
 ```
@@ -51,25 +53,34 @@ Expect every command found, `systemd-user-ok` and `path-ok`. For macOS, Windows 
 
 ## Step 1: install the proxy binary (checksum is mandatory)
 
+This is one self-contained block (run it with `bash -s`, so its variables and `set -e` live in its own shell). It downloads, checks the checksum, checks the archive entries, extracts and installs. Any failure exits non-zero and removes its temp dir:
+
 ```
+bash -s <<'EOF'
+set -euo pipefail
 tmp="$(mktemp -d)"
+fail() { echo "$1" >&2; rm -rf "$tmp"; exit 1; }
 gh release download --repo raine/claude-code-proxy --dir "$tmp" \
   --pattern 'claude-code-proxy-linux-amd64.tar.gz' \
-  --pattern 'claude-code-proxy-linux-amd64.sha256'
+  --pattern 'claude-code-proxy-linux-amd64.sha256' || fail "download failed"
 want="$(awk 'NR==1 {print $1}' "$tmp/claude-code-proxy-linux-amd64.sha256")"
 got="$(sha256sum "$tmp/claude-code-proxy-linux-amd64.tar.gz" | awk '{print $1}')"
-[ -n "$want" ] && [ "$want" = "$got" ] && echo checksum-ok || echo CHECKSUM-MISMATCH
-```
-
-If it prints `CHECKSUM-MISMATCH`, **stop**: delete `$tmp`, install nothing, and report the two hashes to the human. Otherwise:
-
-```
-tar -tzf "$tmp/claude-code-proxy-linux-amd64.tar.gz"      # expect one entry: claude-code-proxy (no absolute path, no ..)
-mkdir "$tmp/x" && tar -xzf "$tmp/claude-code-proxy-linux-amd64.tar.gz" -C "$tmp/x"
+if [ -z "$want" ] || [ "$want" != "$got" ]; then fail "CHECKSUM-MISMATCH expected=$want got=$got nothing installed"; fi
+echo checksum-ok
+entries="$(tar -tzf "$tmp/claude-code-proxy-linux-amd64.tar.gz")"
+if [ "$entries" != "claude-code-proxy" ]; then
+  fail "UNEXPECTED-ARCHIVE: expected exactly one entry named claude-code-proxy (no absolute path, no ..), got: $(printf '%s' "$entries" | tr '\n' ' ')"
+fi
+mkdir "$tmp/x"
+tar -xzf "$tmp/claude-code-proxy-linux-amd64.tar.gz" -C "$tmp/x"
 install -d ~/.local/bin
 install -m 0755 "$tmp/x/claude-code-proxy" ~/.local/bin/claude-code-proxy
-claude-code-proxy --version                              # expect: claude-code-proxy 0.1.x
+rm -rf "$tmp"
+~/.local/bin/claude-code-proxy --version                 # expect: claude-code-proxy 0.1.x
+EOF
 ```
+
+If the block prints `CHECKSUM-MISMATCH` or `UNEXPECTED-ARCHIVE`, **stop**: it has already deleted its temp dir and installed nothing. Report the printed hashes or archive listing to the human. Any other failure: read the message, fix that cause, and rerun the whole block.
 
 Do not use the upstream `curl ... | bash` installer: it skips the checksum.
 
@@ -96,9 +107,9 @@ Run from the root of this repo checkout:
 
 ```
 install -d ~/.config/systemd/user ~/.local/bin
-cp tools/local-llm/claude-code-proxy.service ~/.config/systemd/user/claude-code-proxy.service
+cp tools/gpt-backend/claude-code-proxy.service ~/.config/systemd/user/claude-code-proxy.service
 systemctl --user daemon-reload
-ln -sfn "$PWD/tools/local-llm/claude-gpt" ~/.local/bin/claude-gpt
+ln -sfn "$PWD/tools/gpt-backend/claude-gpt" ~/.local/bin/claude-gpt
 ln -sfn "$PWD/tools/local-llm/claude-anthropic" ~/.local/bin/claude-anthropic
 ```
 
@@ -139,7 +150,7 @@ Knobs (environment variables, all optional):
 
 - `GPT_MODEL_MAIN`, `GPT_MODEL_SONNET`, `GPT_MODEL_SMALL`: override the model IDs. **Keep the `[1m]` suffix**: it is a Claude Code compaction hint (the proxy strips it before sending upstream). Without it Claude Code assumes a 200k context window for unknown model IDs and compacts too early.
 - `GPT_COMPACT_WINDOW`: auto-compact threshold, default 272000.
-- `GPT_PROXY_PORT`: default 18765. Change it for `claude-kill-bg.sh` too (same variable).
+- `GPT_PROXY_PORT`: default 18765. This moves only the **client side**: claude-gpt's health check and URL, and the `gpt` classification in `claude-kill-bg.sh`. It does not change where the proxy listens. `claude-code-proxy serve --help` has `--port <PORT>` (it shows no default; this guide's facts table gives 18765), and the unit from step 3 does not pass it. For another port, edit your copy in `~/.config/systemd/user/` so `ExecStart` ends with `serve --no-monitor --port <PORT>`, run `systemctl --user daemon-reload`, restart the proxy, and set `GPT_PROXY_PORT` to the same number. Keep `CCP_BIND_ADDRESS=127.0.0.1`.
 - `CLAUDE_LOCAL_KILL=yes|no|ask`: what to do with stale background processes (below). Default `ask`, which refuses without a terminal.
 - `CLAUDE_GPT_DIRECT=1`: also exports `CLAUDE_LOCAL=1`, which tells the dot-claude harness to work directly (no executor/task rules, if the harness config exempts `CLAUDE_LOCAL`; see `exempt_env` in the repo README). Without it the harness rules stay on, and because every alias maps to a GPT model, "haiku" executors and "opus" reviewers all run on GPT.
 
@@ -178,7 +189,7 @@ With `CLAUDE_LOCAL_KILL=no` a stale daemon keeps its old settings, so new backgr
 
 ## Other platforms
 
-- macOS: `brew install raine/claude-code-proxy/claude-code-proxy`. There is no systemd, so start the proxy yourself first (`claude-code-proxy serve --no-monitor &`); `claude-gpt` only auto-starts it through `systemctl --user`. The launcher also needs `/proc` for the daemon check, so on macOS skip it with `CLAUDE_LOCAL_KILL=no` and expect that check to find nothing.
+- macOS: `brew install raine/claude-code-proxy/claude-code-proxy`. There is no systemd, so start the proxy yourself first (`claude-code-proxy serve --no-monitor &`); `claude-gpt` only auto-starts it through `systemctl --user`. `CLAUDE_LOCAL_KILL=no` skips only the kill, not the daemon check: `claude-gpt` always runs `claude-kill-bg.sh --stale-for gpt --count`. That check reads `/proc`, which macOS does not have. With no `/proc` the process scan finds nothing, so `--count` prints `0` and `claude-gpt` continues without a warning. Expect `0`, or comment the check out of a local copy. The kill script also uses `declare -A` (bash 4 or newer), and macOS's default `/bin/bash` is 3.2, so put a newer bash first in `PATH` (this was read from the script, not run on macOS).
 - Windows, or Linux on another CPU: use the matching release asset from <https://github.com/raine/claude-code-proxy/releases> and follow the upstream docs; the launcher is bash and Linux-oriented.
 
 ## Uninstall
