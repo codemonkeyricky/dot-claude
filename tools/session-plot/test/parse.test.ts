@@ -39,6 +39,26 @@ function sub(agentId: string, lines: string[], meta: Record<string, unknown> | n
   return { agentId, lines, meta, forked: null, forkedExists: false };
 }
 
+test("static Codex session decodes included cache once for context and billed cost", () => {
+  const lines = [
+    user("cost check", T0),
+    assistant("codex-dup", T0 + 1000, {
+      model: "GPT-6.2-SOL[1m]",
+      usage: { prompt_tokens: 600, prompt_tokens_details: { cached_tokens: 100 }, completion_tokens: 10 },
+    }),
+    assistant("codex-dup", T0 + 2000, {
+      model: "gpt-6.2-sol",
+      usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 300 }, completion_tokens: 50 },
+    }),
+  ];
+  const { data, stats } = assembleSession(SID, lines, []);
+  assert.equal(data.main.turns, 1);
+  assert.equal(data.main.peakCtx, 1000);
+  assert.equal(data.main.outputTokens, 50);
+  assert.ok(Math.abs(data.main.costUsd - 0.00193) < 1e-12);
+  assert.equal(stats.costByModel["gpt-6.2-sol"], data.main.costUsd);
+  assert.deepEqual(data.unpricedModels, []);
+});
 test("subagent with no timestamps and no matching toolUseId never starts at 0 or before the parent", () => {
   const untimed = [user("hello", null), assistant("s1", null)];
   const { data } = assembleSession(SID, mainLines, [sub("untimed", untimed, { agentType: "other-agent" })]);

@@ -10,12 +10,16 @@ import { layoutTaskDag } from "./taskdag";
 
 const CTX_LIMIT = 200_000;
 const LIVE_SEC = 120;
-// Fixed model-family colours: the first family whose key is a substring of the model name wins.
-const FAMILIES: [string, string][] = [
-  ["fable", "--model-fable"],
-  ["opus", "--model-opus"],
-  ["sonnet", "--model-sonnet"],
-  ["haiku", "--model-haiku"],
+// Fixed model-family colours: the first matching family wins. Codex model IDs are exact
+// (optionally suffixed with [1m]); Claude keeps its existing substring-based family matching.
+const FAMILIES: { key: string; color: string; exact?: boolean }[] = [
+  { key: "fable", color: "--model-fable" },
+  { key: "opus", color: "--model-opus" },
+  { key: "sonnet", color: "--model-sonnet" },
+  { key: "haiku", color: "--model-haiku" },
+  { key: "gpt-6.2-sol", color: "--model-sol", exact: true },
+  { key: "gpt-6.1-terra", color: "--model-terra", exact: true },
+  { key: "gpt-6-luna", color: "--model-luna", exact: true },
 ];
 const USD_STEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
 const TOKEN_STEPS = [
@@ -134,15 +138,20 @@ function niceStep(span: number, maxTicks: number, steps: number[]): number {
   return steps[steps.length - 1];
 }
 
-function familyRank(model: string): number {
+function familyIndex(model: string): number {
   const lower = model.toLowerCase();
-  const i = FAMILIES.findIndex(([key]) => lower.includes(key));
+  const withoutTier = lower.endsWith("[1m]") ? lower.slice(0, -4) : lower;
+  return FAMILIES.findIndex(({ key, exact }) => exact ? withoutTier === key : lower.includes(key));
+}
+
+function familyRank(model: string): number {
+  const i = familyIndex(model);
   return i < 0 ? FAMILIES.length : i;
 }
 
 function colorOf(model: string): string {
-  const hit = FAMILIES.find(([key]) => model.toLowerCase().includes(key));
-  return `var(${hit ? hit[1] : "--model-other"})`;
+  const i = familyIndex(model);
+  return `var(${i < 0 ? "--model-other" : FAMILIES[i].color})`;
 }
 
 function loadTokenKind(): TokenKind {

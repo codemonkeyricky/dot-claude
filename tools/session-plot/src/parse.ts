@@ -2,7 +2,7 @@
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { turnCost } from "./cost";
+import { tokenStats, turnCost } from "./cost";
 import type { Kind, Point, Series, SessionData, SessionSummary } from "./types";
 
 export const PROJECTS_DIR = join(homedir(), ".claude", "projects");
@@ -313,11 +313,12 @@ function parseTranscript(lines: string[]): Transcript {
   const turns: Turn[] = [];
   for (const v of byMsg.values()) {
     const u = v.usage;
+    const stats = tokenStats(v.model, u);
     const cost = turnCost(v.model, u);
     turns.push({
       t: v.t,
-      ctx: num(u.input_tokens) + num(u.cache_creation_input_tokens) + num(u.cache_read_input_tokens),
-      out: num(u.output_tokens),
+      ctx: stats.ctx,
+      out: stats.out,
       cost: cost.usd,
       unpriced: cost.unpriced,
       model: v.model,

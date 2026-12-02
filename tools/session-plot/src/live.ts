@@ -14,7 +14,7 @@ import {
   type Stats,
 } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { turnCost } from "./cost";
+import { tokenStats, turnCost } from "./cost";
 import {
   buildLiveBashStats,
   createBashPairer,
@@ -612,11 +612,8 @@ export class LiveIndex extends EventEmitter {
     const prev = st.seen.get(key);
     const model = typeof msg.model === "string" && msg.model ? msg.model : (prev?.model ?? "");
     const t = prev?.t ?? ts;
-    const input = num(usage.input_tokens);
-    const cw = num(usage.cache_creation_input_tokens);
-    const cr = num(usage.cache_read_input_tokens);
-    const out = num(usage.output_tokens);
-    const ctx = input + cw + cr;
+    const tokens = tokenStats(model, usage);
+    const { in: input, cacheWrite: cw, cacheRead: cr, out, ctx } = tokens;
     const usd = turnCost(model, usage).usd;
 
     // All-time summary: replaces this id's previous usage, so repeated lines count once.

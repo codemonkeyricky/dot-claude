@@ -27,16 +27,16 @@ function usageOf(input: number) {
 }
 
 function usageLine(msgId: string, input: number, ts: string = new Date().toISOString()): string {
+  return usageModelLine(msgId, MODEL, usageOf(input), ts);
+}
+
+function usageModelLine(msgId: string, model: string, usage: Record<string, unknown>, ts: string = new Date().toISOString()): string {
   return (
     JSON.stringify({
       type: "assistant",
       timestamp: ts,
       uuid: `uuid-${msgId}`,
-      message: {
-        id: msgId,
-        model: MODEL,
-        usage: usageOf(input),
-      },
+      message: { id: msgId, model, usage },
     }) + "\n"
   );
 }
@@ -64,6 +64,35 @@ function sessionOf(idx: LiveIndex) {
   return s;
 }
 
+test("Codex included-cache usage is deduplicated across live cost and token views", () => {
+  const { root, file } = fixture();
+  const idx = new LiveIndex(root);
+  try {
+    const ts = new Date().toISOString();
+    const first = usageModelLine("codex-dup", "GPT-6.2-SOL[1m]", {
+      prompt_tokens: 600, prompt_tokens_details: { cached_tokens: 100 }, completion_tokens: 10,
+    }, ts);
+    const final = usageModelLine("codex-dup", "gpt-6.2-sol", {
+      prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 300 }, completion_tokens: 50,
+    }, ts);
+    writeFileSync(file, first + final);
+    const session = sessionOf(idx);
+    assert.equal(session.mainTurns, 1);
+    assert.equal(session.mainCtx, 1000);
+    assert.equal(session.tokToday.in, 700);
+    assert.equal(session.tokToday.cacheRead, 300);
+    assert.equal(session.tokToday.out, 50);
+    assert.ok(Math.abs(session.costToday - 0.00193) < 1e-12);
+    const bucket = idx.snapshot().perMinute.find((m) => m.byModel["gpt-6.2-sol"]);
+    assert.ok(bucket);
+    assert.equal(bucket.byModel["gpt-6.2-sol"].in, 700);
+    assert.equal(bucket.byModel["gpt-6.2-sol"].cacheRead, 300);
+    assert.equal(bucket.byModel["gpt-6.2-sol"].cost, session.costToday);
+  } finally {
+    idx.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 test("a partial last line is not consumed until it is completed", () => {
   const { root, file } = fixture();
   const idx = new LiveIndex(root);
