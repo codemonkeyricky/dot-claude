@@ -19,14 +19,17 @@
     --m5: #b8860b;
     --m6: #c2185b;
     --model-other: #7a7f87;
-    --model-anthropic-cool: #0f8a6b;
-    --model-anthropic-mid: #1f5fbf;
-    --model-anthropic-warm: #a07300;
-    --model-anthropic-hottest: #c62828;
-    --model-openai-cool: #176b9a;
-    --model-openai-mid: #754bb2;
-    --model-openai-warm: #b4572a;
-    --model-openai-hottest: #c2185b;
+    /* Within each tier, anthropic is the darker shade and OpenAI the lighter shade. */
+    --model-anthropic-cool: hsl(216 72% 35%);
+    --model-openai-cool: hsl(216 72% 48%);
+    --model-anthropic-low-mid: hsl(248 60% 35%);
+    --model-openai-low-mid: hsl(248 60% 48%);
+    --model-anthropic-mid: hsl(276 58% 35%);
+    --model-openai-mid: hsl(276 58% 48%);
+    --model-anthropic-warm: hsl(34 80% 34%);
+    --model-openai-warm: hsl(34 80% 43%);
+    --model-anthropic-hottest: hsl(0 68% 38%);
+    --model-openai-hottest: hsl(0 68% 50%);
     --amber: #b26a00;
     --red: #c62828;
   }
@@ -44,14 +47,17 @@
       --m5: #e7c35a;
       --m6: #f27aa6;
       --model-other: #a5abb5;
-      --model-anthropic-cool: #3fd1a6;
-      --model-anthropic-mid: #6aa7ff;
-      --model-anthropic-warm: #e7c35a;
-      --model-anthropic-hottest: #ff6b5f;
-      --model-openai-cool: #57b5e5;
-      --model-openai-mid: #c895ff;
-      --model-openai-warm: #ff9a62;
-      --model-openai-hottest: #f27aa6;
+      /* Same hue within each tier; anthropic is darker and OpenAI lighter. */
+      --model-anthropic-cool: hsl(216 85% 61%);
+      --model-openai-cool: hsl(216 85% 72%);
+      --model-anthropic-low-mid: hsl(248 78% 62%);
+      --model-openai-low-mid: hsl(248 78% 74%);
+      --model-anthropic-mid: hsl(276 78% 64%);
+      --model-openai-mid: hsl(276 78% 76%);
+      --model-anthropic-warm: hsl(34 90% 58%);
+      --model-openai-warm: hsl(34 90% 70%);
+      --model-anthropic-hottest: hsl(0 82% 60%);
+      --model-openai-hottest: hsl(0 82% 72%);
       --amber: #f0a030;
       --red: #ff6b5f;
     }
@@ -69,14 +75,17 @@
     --m5: #e7c35a;
     --m6: #f27aa6;
     --model-other: #a5abb5;
-    --model-anthropic-cool: #3fd1a6;
-    --model-anthropic-mid: #6aa7ff;
-    --model-anthropic-warm: #e7c35a;
-    --model-anthropic-hottest: #ff6b5f;
-    --model-openai-cool: #57b5e5;
-    --model-openai-mid: #c895ff;
-    --model-openai-warm: #ff9a62;
-    --model-openai-hottest: #f27aa6;
+    /* Same hue within each tier; anthropic is darker and OpenAI lighter. */
+    --model-anthropic-cool: hsl(216 85% 61%);
+    --model-openai-cool: hsl(216 85% 72%);
+    --model-anthropic-low-mid: hsl(248 78% 62%);
+    --model-openai-low-mid: hsl(248 78% 74%);
+    --model-anthropic-mid: hsl(276 78% 64%);
+    --model-openai-mid: hsl(276 78% 76%);
+    --model-anthropic-warm: hsl(34 90% 58%);
+    --model-openai-warm: hsl(34 90% 70%);
+    --model-anthropic-hottest: hsl(0 82% 60%);
+    --model-openai-hottest: hsl(0 82% 72%);
     --amber: #f0a030;
     --red: #ff6b5f;
   }
@@ -300,6 +309,7 @@
   </section>
 
   <div id="legend" class="legend"></div>
+  <p class="muted small">Warmer hues indicate higher standard output-token prices; same hue means the same tier, and shade distinguishes providers.</p>
 
   <h2>Cost per minute (last 60 min)</h2>
   <section id="chart" class="chart" aria-label="Cost per minute, stacked by model"></section>

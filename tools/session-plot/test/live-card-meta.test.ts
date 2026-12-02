@@ -389,9 +389,9 @@ test("a model seen only today gets its own colour; existing colours stay; the le
   assert.equal(second.get("claude-haiku-today"), todayColour, "today-only colour kept");
 });
 
-test("Sol, Terra, and Luna use provider-tier colors across legend, marks, cards, and theme tokens", async () => {
+test("provider-tier colors cover mixed real models across legend, marks, cards, and theme tokens", async () => {
   await loaded;
-  const models = ["gpt-6.2-sol[1m]", "gpt-6.1-terra", "gpt-6-luna", "prefix-gpt-6.2-sol-suffix"];
+  const models = ["gpt-6.2-sol[1m]", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.2-astra", "gpt-6-astra", "prefix-gpt-6.2-sol-suffix", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
   const tokens = { cost: 1, out: 1, in: 1, cacheWrite: 0, cacheRead: 0 };
   const byModel = Object.fromEntries(models.map((model) => [model, tokens]));
   const parts = models.map((model) => ({ model, cost: 1, tokens: { in: 1, cacheWrite: 0, cacheRead: 0, out: 1 } }));
@@ -399,20 +399,21 @@ test("Sol, Terra, and Luna use provider-tier colors across legend, marks, cards,
   push({ ...snapshot([liveSession]), perMinute: [{ t: T0 - 60_000, byModel }] });
 
   const expected = new Map([
-    ["gpt-6.2-sol[1m]", "--model-openai-mid"],
-    ["gpt-6.1-terra", "--model-openai-mid"],
-    ["gpt-6-luna", "--model-openai-cool"],
-    ["prefix-gpt-6.2-sol-suffix", "--model-other"],
+    ["gpt-6.2-sol[1m]", "--model-openai-mid"], ["gpt-6.1-terra", "--model-openai-low-mid"],
+    ["gpt-6-luna", "--model-openai-cool"], ["gpt-6.2-astra", "--model-openai-hottest"],
+    ["gpt-6-astra", "--model-openai-hottest"], ["prefix-gpt-6.2-sol-suffix", "--model-other"],
+    ["claude-sonnet-5-5", "--model-anthropic-mid"], ["claude-haiku-5-5", "--model-anthropic-cool"],
+    ["claude-fable-5-2", "--model-anthropic-hottest"],
   ]);
   const legend = legendColours();
-  for (const [model, token] of expected) {
-    assert.equal(legend.get(model), `background:var(${token})`, `${model} legend swatch`);
+  for (const [model, colorToken] of expected) {
+    assert.equal(legend.get(model), `background:var(${colorToken})`, `${model} legend swatch`);
     const seg = [...w.document.querySelectorAll<SVGElement>(".chart .seg")]
       .find((mark) => mark.querySelector("title")?.textContent?.includes(` ${model} `));
-    assert.equal(seg?.getAttribute("style"), `fill:var(${token})`, `${model} chart mark`);
+    assert.equal(seg?.getAttribute("style"), `fill:var(${colorToken})`, `${model} chart mark`);
     const cardSeg = [...w.document.querySelectorAll<HTMLElement>(`.card[data-id="codex-colors"] .share-seg`)]
       .find((mark) => mark.getAttribute("aria-label")?.startsWith(model));
-    assert.ok(cardSeg?.getAttribute("style")?.includes(`background:var(${token})`), `${model} card mark`);
+    assert.ok(cardSeg?.getAttribute("style")?.includes(`background:var(${colorToken})`), `${model} card mark`);
   }
 
   const block = (selector: string): string => {
@@ -422,27 +423,34 @@ test("Sol, Terra, and Luna use provider-tier colors across legend, marks, cards,
     return html.slice(open + 1, html.indexOf("}", open));
   };
   const token = (css: string, name: string): string => {
-    const value = css.split(`--${name}:`)[1]?.match(/#[0-9a-f]+/i)?.[0];
-    assert.ok(value, `--${name} is defined`);
+    const value = css.split(`--${name}:`)[1]?.match(/hsl\([^)]*\)/i)?.[0];
+    assert.ok(value, `--${name} is defined as HSL`);
     return value;
   };
-  const themes = [
-    [block(":root {"), {
-      "model-anthropic-cool": "#0f8a6b", "model-anthropic-mid": "#1f5fbf", "model-anthropic-warm": "#a07300", "model-anthropic-hottest": "#c62828",
-      "model-openai-cool": "#176b9a", "model-openai-mid": "#754bb2", "model-openai-warm": "#b4572a", "model-openai-hottest": "#c2185b",
-    }],
-    [block(':root:not([data-theme="light"])'), {
-      "model-anthropic-cool": "#3fd1a6", "model-anthropic-mid": "#6aa7ff", "model-anthropic-warm": "#e7c35a", "model-anthropic-hottest": "#ff6b5f",
-      "model-openai-cool": "#57b5e5", "model-openai-mid": "#c895ff", "model-openai-warm": "#ff9a62", "model-openai-hottest": "#f27aa6",
-    }],
-    [block(':root[data-theme="dark"]'), {
-      "model-anthropic-cool": "#3fd1a6", "model-anthropic-mid": "#6aa7ff", "model-anthropic-warm": "#e7c35a", "model-anthropic-hottest": "#ff6b5f",
-      "model-openai-cool": "#57b5e5", "model-openai-mid": "#c895ff", "model-openai-warm": "#ff9a62", "model-openai-hottest": "#f27aa6",
-    }],
-  ] as const;
-  for (const [css, values] of themes) {
-    for (const [name, value] of Object.entries(values)) assert.equal(token(css, name), value);
+  const tiers = ["cool", "low-mid", "mid", "warm", "hottest"] as const;
+  const themes = [block(":root {"), block(':root:not([data-theme="light"])'), block(':root[data-theme="dark"]')];
+  const parsed = (value: string) => {
+    const match = value.match(/hsl\((\d+)\s+(\d+)%\s+(\d+)%\)/);
+    assert.ok(match, `valid HSL ${value}`);
+    return { hue: Number(match[1]), saturation: Number(match[2]), lightness: Number(match[3]) };
+  };
+  const values = themes.map((css) => new Map(tiers.flatMap((tier) => ["anthropic", "openai"].map((provider) => {
+    const name = `model-${provider}-${tier}`;
+    return [name, parsed(token(css, name))] as const;
+  }))));
+  for (const theme of values) {
+    for (const tier of tiers) {
+      const a = theme.get(`model-anthropic-${tier}`)!;
+      const o = theme.get(`model-openai-${tier}`)!;
+      assert.equal(a.hue, o.hue, `${tier} provider hue matches`);
+      assert.equal(a.saturation, o.saturation, `${tier} provider saturation matches`);
+      assert.ok(a.lightness < o.lightness, `${tier} Anthropic shade is darker`);
+    }
+    for (let i = 1; i < tiers.length; i++) {
+      assert.notEqual(theme.get(`model-anthropic-${tiers[i - 1]}`)?.hue, theme.get(`model-anthropic-${tiers[i]}`)?.hue, "adjacent tier roles have distinct hues");
+    }
   }
+  assert.deepEqual(values[1], values[2], "system dark and manual dark palettes match");
   assert.equal(legend.get("claude-opus-lh"), "background:var(--model-anthropic-warm)", "existing Claude Opus warm-tier color stays");
   assert.equal(legend.get("claude-haiku-today"), "background:var(--model-anthropic-cool)", "Haiku cool-tier color stays distinct");
 });

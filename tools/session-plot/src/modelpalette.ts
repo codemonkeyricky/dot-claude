@@ -1,13 +1,14 @@
 export type ModelProvider = "anthropic" | "openai";
-export type PriceTier = "cool" | "mid" | "warm" | "hottest";
+export type PriceTier = "cool" | "low-mid" | "mid" | "warm" | "hottest";
 
 const PALETTE: Record<ModelProvider, Record<PriceTier, string>> = {
-  anthropic: { cool: "--model-anthropic-cool", mid: "--model-anthropic-mid", warm: "--model-anthropic-warm", hottest: "--model-anthropic-hottest" },
-  openai: { cool: "--model-openai-cool", mid: "--model-openai-mid", warm: "--model-openai-warm", hottest: "--model-openai-hottest" },
+  anthropic: { cool: "--model-anthropic-cool", "low-mid": "--model-anthropic-low-mid", mid: "--model-anthropic-mid", warm: "--model-anthropic-warm", hottest: "--model-anthropic-hottest" },
+  openai: { cool: "--model-openai-cool", "low-mid": "--model-openai-low-mid", mid: "--model-openai-mid", warm: "--model-openai-warm", hottest: "--model-openai-hottest" },
 };
 
 function tierForRate(outputRate: number): PriceTier {
   if (outputRate < 5) return "cool";
+  if (outputRate < 10) return "low-mid";
   if (outputRate <= 15) return "mid";
   if (outputRate < 40) return "warm";
   return "hottest";
