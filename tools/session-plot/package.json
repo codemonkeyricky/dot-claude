@@ -2,7 +2,7 @@
   "name": "session-plot",
   "version": "0.1.0",
   "private": true,
-  "description": "Context-size and subagent-fork timeline for Claude Code session transcripts",
+  "description": "Context-size and subagent timelines for Claude Code and Codex sessions",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

@@ -1,7 +1,5 @@
 // Sanity check against one session (given as the first argument). Prints the numbers used for acceptance.
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { listSessions, parseLine, parseSessionDetailed, PROJECTS_DIR } from "../src/parse";
+import { parseSessionDetailed } from "../src/parse";
 import { cacheSplit, priceFor, turnCost } from "../src/cost";
 import pricing from "../pricing.json" with { type: "json" };
 
@@ -10,7 +8,7 @@ if (!id) {
   console.error("usage: npm run check -- <sessionId>");
   process.exit(1);
 }
-const { data, stats } = parseSessionDetailed(id);
+const { data, stats, sample: pick } = parseSessionDetailed(id);
 const all = [data.main, ...data.subagents];
 const first = Math.min(...all.map((s) => s.start));
 const last = Math.max(...all.map((s) => s.end));
@@ -44,22 +42,14 @@ console.log(
   ),
 );
 
-// Hand-verify one turn: the last priced assistant line in the main transcript.
-const session = listSessions().find((s) => s.id === id);
-if (!session) throw new Error("test session not listed");
-const file = join(PROJECTS_DIR, session.projectDir, `${id}.jsonl`);
-let pick: { model: string; usage: Record<string, any>; msgId: string } | null = null;
-for (const line of readFileSync(file, "utf8").split("\n")) {
-  const o = parseLine(line);
-  if (!o || o.type !== "assistant" || !o.message?.usage) continue;
-  const model = String(o.message.model ?? "");
-  if (model.startsWith("<") || !priceFor(model)) continue;
-  pick = { model, usage: o.message.usage, msgId: String(o.message.id ?? "") };
+// Hand-verify a priced request from the main transcript.
+if (!pick) {
+  if (data.source !== "codex") throw new Error("no priced assistant turn found");
+  console.log("No priced request to verify.");
+  process.exit(0);
 }
-if (!pick) throw new Error("no priced assistant turn found");
 
 const u = pick.usage;
-// Same rate lookup as turnCost (exact key, dated suffix stripped, then longest prefix).
 const p = priceFor(pick.model);
 if (!p) throw new Error(`no rates for ${pick.model}`);
 const input = u.input_tokens ?? 0;
@@ -90,8 +80,9 @@ const terms = {
 const handTotal = terms.input + terms.write5m + terms.write1h + terms.cacheRead + terms.output;
 const computed = turnCost(pick.model, u).usd;
 
-console.log("--- hand-verified turn ---");
-console.log(`message id: ${pick.msgId}`);
+const codex = data.source === "codex";
+console.log(`--- hand-verified ${codex ? "request" : "turn"} ---`);
+console.log(`${codex ? "request" : "message"} id: ${pick.id}`);
 console.log(`model: ${pick.model}`);
 console.log(`usage: ${JSON.stringify(u)}`);
 console.log(

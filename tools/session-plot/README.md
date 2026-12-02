@@ -1,9 +1,10 @@
 # session-plot
 
-Plots a Claude Code session over time: the main session's context size, plus every
-subagent (fork) and its own context size, and the API-equivalent cost of each. Reads the
-JSONL transcripts under `~/.claude/projects/<projectDir>/` directly. Browser UI is
-hand-built SVG with no external libraries.
+Plots context size, subagent activity, and estimated API cost over time for Claude Code and
+Codex sessions. It reads Claude Code transcripts from `~/.claude/projects/` and Codex rollouts
+from `$CODEX_HOME/sessions/` and `$CODEX_HOME/archived_sessions/`. Codex home defaults to
+`~/.codex`. The picker shows both sources. Each Codex point represents one model request,
+and linked subagent rollouts appear on the parent session's timeline.
 
 ## Run the dev server
 
@@ -22,9 +23,9 @@ http://127.0.0.1:4395/live shows usage as it happens:
 - Totals: $ today, $ last hour, output tokens in the last hour, and out/$ today and last hour (output tokens per dollar).
 - "Cost per minute (last 60 min)": stacked by model, hover or tap a bar for its breakdown.
 - One card per session active in the last 24 h, most recent first. Sessions active in the
-  last 2 minutes are marked live. Each card shows the main model, a context gauge
-  (filled in the main model's colour; the ctx number turns amber above 150k, red above 185k,
-  of 200k), $ today, $ last hour and out/$ today, and the active subagents. Cards link to
+  last 2 minutes are marked live. Each card shows the main model, context use, $ today,
+  $ last hour and out/$ today, and the active subagents. The gauge uses a 200k context window
+  for Claude Code and the window reported in the rollout for Codex. Cards link to
   the session plot with live refresh. Cards keep their order across updates: new sessions
   appear on top, and a reload resets to most-recent-first.
 
@@ -50,26 +51,27 @@ others sits in a column to the left of the tasks it blocks, and each blocker edg
 when its blocker is completed. The card scrolls horizontally inside itself when the graph is
 wider than the card. In-progress claims from task-gate (`~/.claude/hooks/state/task-gate/<session>.json`)
 are overlaid on the list, so executor work that is running shows as in progress, including
-ad-hoc executor work that has no task file.
+ad-hoc executor work that has no task file. On Codex rows, `▸ tasks` shows the main thread's
+latest recorded checklist and `▸ bash` shows completed shell commands with recorded durations
+from the main thread and its subagents.
 
-The live index reads each transcript from the 24 h window once at startup, then only the
-bytes appended since the last read. It watches `~/.claude/projects` with `fs.watch`
-(recursive) and falls back to a 2 s poll if that is unavailable. Snapshots are recomputed
-at most once per second.
+The live index reads recent transcripts at startup, then only the bytes appended since the
+last read. It watches `~/.claude/projects` with recursive `fs.watch` and falls back to a 2 s
+poll when watching is unavailable. It checks Codex rollout directories for updates every 2 s.
+Snapshots are recomputed at most once per second.
 
 ## Cost
 
-Each assistant turn is priced at the API list price for its model, using the rates in
-`pricing.json` at the repo root. Cache writes are priced at 1.25x input (5 min) or 2x
+Each request is priced using the rates in `pricing.json`. Codex estimates use
+[OpenAI Standard API rates](https://developers.openai.com/api/docs/models) and the 30-minute
+rate for aggregate cache writes. Claude cache writes are priced at 1.25x input (5 min) or 2x
 input (1 h), cache reads at the model's cache-read rate, and fast-mode turns use the fast
 rates. In a fast-mode turn the cache read and write multipliers apply to the fast rates:
 cache reads cost the fast input rate times the model's cache-read/input ratio, and cache
 writes cost 1.25x (5 min) or 2x (1 h) the fast input rate. Haiku uses its long-prompt rates
 above 100k prompt tokens.
 
-**This is the API-equivalent list price, not subscription billing.** A Claude subscription
-does not charge per token, so the numbers show what the same usage would cost through the
-API.
+The cost charts show what the recorded token usage would cost through the API.
 
 Models with no entry in `pricing.json` are counted as $0 and listed as `unpricedModels`
 (shown in the status line). Add an entry to `pricing.json` to price them. Edit the file and
@@ -119,8 +121,9 @@ IP address) restart the server. The default stays loopback only.
 - `src/parse.ts`: transcript parsing (Node only). Dedupes assistant turns by `message.id`,
   finds subagent spawn times via `tool_use` ids, merges compaction markers within 120 s,
   and prices each turn.
+- `src/codex.ts` discovers Codex rollouts, groups subagent threads with their parents, and decodes request usage.
 - `src/cost.ts`: turn pricing from `pricing.json` (Node and browser).
-- `pricing.json`: USD per million tokens per model, cache multipliers, source note.
+- `pricing.json`: USD per million tokens per model, cache multipliers, and pricing sources.
 - `src/live.ts`: live index over the last 24 h of transcripts (Node only).
 - `src/types.ts`: shared types.
 - `src/main.ts`: browser client for the session view (context chart, forks, a Branches graph
