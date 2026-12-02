@@ -7,7 +7,8 @@ import { JSDOM } from "jsdom";
 import type { LiveSession, LiveSnapshot, LiveTask } from "../src/types";
 
 // Drives the real browser client (src/livepage.ts) in jsdom with made-up task data, and checks the
-// order the expanded task list renders in, including after a refresh where a task completes.
+// order the task DAG renders in: column by column, and inside each column unfinished tasks first,
+// then completed, including after a refresh where a task completes.
 const T0 = 1_800_000_000_000;
 const here = dirname(fileURLToPath(import.meta.url));
 const html = readFileSync(join(here, "..", "live.html"), "utf8");
@@ -90,24 +91,28 @@ function flush(): Promise<void> {
   return new Promise((r) => setTimeout(r, 5));
 }
 
-// The ids of the rendered task rows, in display order.
-function renderedIds(): string[] {
-  return [...w.document.querySelectorAll<HTMLElement>(`.card[data-id="${SID}"] ul.tasks li .task-id`)].map((el) =>
-    (el.textContent ?? "").replace(/^#/, ""),
-  );
+// The ids of the rendered task nodes, grouped by DAG column. Each group is in DOM order (top to
+// bottom within the column), and the groups are in column order (left to right).
+function renderedColumns(): string[][] {
+  const cols: string[][] = [];
+  for (const el of w.document.querySelectorAll<SVGElement>(`.card[data-id="${SID}"] svg.tdag rect.tdag-node`)) {
+    const c = Number(el.getAttribute("data-col"));
+    (cols[c] ??= []).push(el.getAttribute("data-id") ?? "");
+  }
+  return cols;
 }
 
-function task(id: string, status: string, updatedMs: number): LiveTask {
-  return { id, subject: `subject ${id}`, status, blockedBy: [], updatedMs };
+function task(id: string, status: string, updatedMs: number, blockedBy: string[] = []): LiveTask {
+  return { id, subject: `subject ${id}`, status, blockedBy, updatedMs };
 }
 
-test("the expanded task list renders unfinished tasks first, then completed newest first", async () => {
+test("the task DAG renders unfinished tasks first, then completed newest first, in one column", async () => {
   await loaded;
   // Served in id order (highest first), as the server lists them.
   served = [task("4", "in_progress", T0 - 500), task("3", "completed", T0 - 1_000), task("2", "pending", T0 - 9_000), task("1", "completed", T0 - 5_000)];
   push(snapshot());
   await flush();
-  assert.deepEqual(renderedIds(), ["4", "2", "3", "1"]);
+  assert.deepEqual(renderedColumns(), [["4", "2", "3", "1"]]);
 });
 
 test("the order changes on refresh when a task completes", async () => {
@@ -117,7 +122,7 @@ test("the order changes on refresh when a task completes", async () => {
   mock.timers.tick(4_000);
   push(snapshot());
   await flush();
-  assert.deepEqual(renderedIds(), ["2", "4", "3", "1"]);
+  assert.deepEqual(renderedColumns(), [["2", "4", "3", "1"]]);
 });
 
 test("in_progress renders above a pending task listed first, and both above completed", async () => {
@@ -126,5 +131,20 @@ test("in_progress renders above a pending task listed first, and both above comp
   mock.timers.tick(4_000);
   push(snapshot());
   await flush();
-  assert.deepEqual(renderedIds(), ["6", "5", "7"]);
+  assert.deepEqual(renderedColumns(), [["6", "5", "7"]]);
+});
+
+test("within each column the same status order holds, and columns run left to right by blocking", async () => {
+  await loaded;
+  // "1" and "9" have no blockers (column 0). "2" and "3" are blocked by "1" (column 1).
+  served = [
+    task("3", "pending", T0 - 100, ["1"]),
+    task("1", "completed", T0 - 300),
+    task("9", "pending", T0 - 200),
+    task("2", "in_progress", T0 - 150, ["1"]),
+  ];
+  mock.timers.tick(4_000);
+  push(snapshot());
+  await flush();
+  assert.deepEqual(renderedColumns(), [["9", "1"], ["2", "3"]]);
 });

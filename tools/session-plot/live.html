@@ -150,20 +150,19 @@
   .bash-top-head { margin: 0 0 4px; }
   .bash-top { margin: 0; padding: 0 0 0 1.6em; font-size: 12px; min-width: 0; }
   .tasks-head { margin: 0 0 4px; }
-  .tasks { margin: 0; padding: 0; list-style: none; font-size: 12px; }
-  .tasks li {
-    display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 4px 0;
-    border-top: 1px dashed var(--grid); min-width: 0;
-  }
-  .task-chip {
-    flex: 0 0 auto; padding: 0 6px; border: 1px solid var(--grid); border-radius: 4px;
-    color: var(--muted); font-size: 11px; white-space: nowrap;
-  }
-  .task-in_progress .task-chip { color: var(--m1); border-color: var(--m1); font-weight: 600; }
-  .task-completed { opacity: 0.6; }
-  .task-id { color: var(--muted); font-variant-numeric: tabular-nums; }
-  .task-subject { flex: 1 1 200px; min-width: 0; word-break: break-word; }
-  .task-meta { min-width: 0; word-break: break-word; }
+  /* The task DAG (inline SVG, see livepage.ts tasksBlock). Only .task-dag-wrap scrolls sideways. */
+  .task-dag-wrap { overflow-x: auto; overflow-y: hidden; max-width: 100%; }
+  .tdag { display: block; font-size: 12px; }
+  .tdag-node { fill: var(--panel); stroke: var(--grid); stroke-width: 1; }
+  .tdag-node.tdag-st-in_progress { stroke: var(--m1); stroke-width: 1.5; }
+  .tdag-st-completed { opacity: 0.6; }
+  .tdag-title { fill: var(--fg); font-size: 12px; }
+  .tdag-meta, .tdag-ago { fill: var(--muted); font-size: 11px; }
+  .tdag-title.tdag-st-in_progress { fill: var(--m1); font-weight: 600; }
+  .tdag-edge { stroke: var(--muted); stroke-width: 1.2; }
+  .tdag-edge-done { stroke: var(--grid); stroke-dasharray: 4 3; opacity: 0.8; }
+  .tdag-arrow { fill: var(--muted); }
+  .tdag-arrow.tdag-edge-done { fill: var(--grid); }
   .card-toggles { display: flex; flex-wrap: wrap; gap: 0 16px; min-width: 0; }
   .tasks-toggle {
     display: block; min-height: 32px; padding: 4px 0; border: 0;

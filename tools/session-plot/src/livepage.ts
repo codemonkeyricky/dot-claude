@@ -6,6 +6,7 @@ import { AXIS_W, compressAxis } from "./livebranches";
 import { fmtOutPerUsd, outPerUsd } from "./cost";
 import { stableOrder } from "./order";
 import { orderTasksForDisplay } from "./taskorder";
+import { layoutTaskDag } from "./taskdag";
 
 const CTX_LIMIT = 200_000;
 const LIVE_SEC = 120;
@@ -515,8 +516,9 @@ function renderCards(s: LiveSnapshot): void {
   cardOrder = stableOrder(cardOrder, s.sessions);
   const byId = new Map(s.sessions.map((x) => [x.id, x] as const));
   const ordered = cardOrder.map((id) => byId.get(id)!);
-  // Scroll positions of each replaced task and Bash panel, put back after the cards are placed.
-  const keepScroll = new Map<string, Map<string, number>>();
+  // Scroll positions of each replaced task and Bash panel (and the task DAG's sideways scroll), put
+  // back after the cards are placed.
+  const keepScroll = new Map<string, ScrollKeep[]>();
   ordered.forEach((x, idx) => {
     const html = cardHtml(x, s.now, s);
     let el = cardEls.get(x.id);
@@ -528,12 +530,14 @@ function renderCards(s: LiveSnapshot): void {
       const active = document.activeElement as HTMLElement | null;
       const focusSel = active && el.contains(active) && (active.tagName === "BUTTON" || active.tagName === "A") ? focusSelectorOf(active) : null;
       if (focusSel) refocus = { id: x.id, sel: focusSel };
-      const scrolls = new Map<string, number>();
+      const keeps: ScrollKeep[] = [];
       for (const sel of [".card-tasks", ".card-bash"]) {
         const panel = el.querySelector<HTMLElement>(sel);
-        if (panel) scrolls.set(sel, panel.scrollTop);
+        if (panel) keeps.push({ sel, axis: "scrollTop", at: panel.scrollTop });
       }
-      keepScroll.set(x.id, scrolls);
+      const dag = el.querySelector<HTMLElement>(".task-dag-wrap");
+      if (dag) keeps.push({ sel: ".task-dag-wrap", axis: "scrollLeft", at: dag.scrollLeft });
+      keepScroll.set(x.id, keeps);
       const fresh = parseCard(html);
       el.replaceWith(fresh);
       el = fresh;
@@ -550,10 +554,10 @@ function renderCards(s: LiveSnapshot): void {
   for (const child of [...grid.children]) if (!current.has(child)) child.remove();
   // Every card built here starts with an empty last-activity text. Fill it now, so a re-render
   // from the kind chart or a toggle does not leave it blank until the next one-second tick.
-  for (const [id, scrolls] of keepScroll) {
-    for (const [sel, top] of scrolls) {
-      const panel = cardEls.get(id)?.querySelector<HTMLElement>(sel);
-      if (panel) panel.scrollTop = top;
+  for (const [id, keeps] of keepScroll) {
+    for (const k of keeps) {
+      const panel = cardEls.get(id)?.querySelector<HTMLElement>(k.sel);
+      if (panel) panel[k.axis] = k.at;
     }
   }
   tick();
@@ -764,11 +768,38 @@ function branchesBlock(x: LiveSession, now: number): string {
   );
 }
 
-const TASK_STATUS_LABEL: Record<LiveTask["status"], string> = {
+// Known task statuses have a label. Any other status is shown as its raw name (see taskLabel).
+const TASK_STATUS_LABEL: Record<string, string> = {
   pending: "pending",
   in_progress: "in progress",
   completed: "done",
 };
+
+function taskLabel(status: string): string {
+  return Object.prototype.hasOwnProperty.call(TASK_STATUS_LABEL, status) ? TASK_STATUS_LABEL[status] : status;
+}
+
+// The task DAG (see src/taskdag.ts): node size and gaps in SVG units, and the characters a node
+// text line holds (12 px sans-serif, about 6.6 px a glyph, 8 px inset on each side).
+const TDAG_NODE_W = 190;
+const TDAG_NODE_H = 50;
+const TDAG_COL_GAP = 44;
+const TDAG_ROW_GAP = 8;
+const TDAG_PAD = 6;
+const TDAG_FIT = Math.floor((TDAG_NODE_W - 16) / 6.6);
+
+// Cuts a string to max characters (code points), ending with an ellipsis when it is longer.
+function fitText(s: string, max: number): string {
+  const chars = Array.from(s);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : s;
+}
+
+// What the card rebuild keeps for one panel: its scroll position on one axis, put back after re-render.
+interface ScrollKeep {
+  sel: string;
+  axis: "scrollTop" | "scrollLeft";
+  at: number;
+}
 
 // The expanded task panel. It depends on the fetched data only (never on the snapshot time): the
 // "updated" text is a span that tick() fills in.
@@ -783,34 +814,75 @@ function tasksBlock(id: string): string {
   }
   const count = (st: LiveTask["status"]): number => list.filter((t) => t.status === st).length;
   const byId = new Map(list.map((t) => [t.id, t] as const));
-  // Unfinished tasks first, then completed (newest first); see src/taskorder.ts.
-  const items = orderTasksForDisplay(list).map((t) => {
-    // Blockers count only when they are in this list and not yet completed.
-    const blockers = t.blockedBy.filter((b) => {
-      const dep = byId.get(b);
-      return dep !== undefined && dep.status !== "completed";
-    });
-    const meta = [
-      t.owner ? `owner ${esc(t.owner)}` : "",
-      blockers.length > 0 ? `blocked by ${blockers.map((b) => `#${esc(b)}`).join(", ")}` : "",
-      `<span class="task-ago" data-updated="${t.updatedMs}"></span>`,
-    ]
-      .filter((s) => s !== "")
-      .join(" · ");
-    const desc = t.description ? ` title="${esc(t.description)}"` : "";
-    return (
-      `<li class="task task-${esc(t.status)}">` +
-      `<span class="task-chip">${TASK_STATUS_LABEL[t.status]}</span> ` +
-      `<span class="task-id">#${esc(t.id)}</span> ` +
-      `<span class="task-subject"${desc}>${esc(t.subject)}</span> ` +
-      `<span class="task-meta muted">${meta}</span></li>`
-    );
-  });
+  // Columns left to right (a blocker sits left of the task it blocks); inside a column the order is
+  // unfinished first, then completed (newest first). See src/taskdag.ts and src/taskorder.ts.
+  const layout = layoutTaskDag(list);
+  const cols = layout.columns.length;
+  const rows = layout.columns.reduce((m, c) => Math.max(m, c.length), 0);
+  const width = TDAG_PAD * 2 + cols * TDAG_NODE_W + (cols - 1) * TDAG_COL_GAP;
+  const height = TDAG_PAD * 2 + rows * TDAG_NODE_H + (rows - 1) * TDAG_ROW_GAP;
+  // Top-left corner of each node, by task id.
+  const at = new Map<string, { x: number; y: number }>();
+  const nodes = layout.columns
+    .map((column, c) =>
+      column
+        .map((t, r) => {
+          const x = TDAG_PAD + c * (TDAG_NODE_W + TDAG_COL_GAP);
+          const y = TDAG_PAD + r * (TDAG_NODE_H + TDAG_ROW_GAP);
+          if (!at.has(t.id)) at.set(t.id, { x, y });
+          const st = t.status.replace(/[^a-z0-9_-]/g, "_");
+          const label = taskLabel(t.status);
+          // Blockers count only when they are in this list and not yet completed.
+          const blockers = t.blockedBy.filter((b) => {
+            const dep = byId.get(b);
+            return dep !== undefined && dep.status !== "completed";
+          });
+          const titleLines = [`#${t.id} ${t.subject}`];
+          if (t.description) titleLines.push(t.description);
+          if (blockers.length > 0) titleLines.push(`blocked by ${blockers.map((b) => `#${b}`).join(", ")}`);
+          const line1 = fitText(`#${t.id} ${t.subject}`, TDAG_FIT);
+          const line2 = fitText(t.owner ? `${label} · owner ${t.owner}` : label, TDAG_FIT);
+          return (
+            `<rect class="tdag-node tdag-st-${esc(st)}" data-id="${esc(t.id)}" data-col="${c}" ` +
+            `x="${x}" y="${y}" width="${TDAG_NODE_W}" height="${TDAG_NODE_H}" rx="5">` +
+            `<title>${esc(titleLines.join("\n"))}</title></rect>` +
+            `<text class="tdag-line tdag-title tdag-st-${esc(st)}" x="${x + 8}" y="${y + 17}">${esc(line1)}</text>` +
+            `<text class="tdag-line tdag-meta tdag-st-${esc(st)}" x="${x + 8}" y="${y + 31}">${esc(line2)}</text>` +
+            `<text class="tdag-line tdag-ago tdag-st-${esc(st)}" x="${x + 8}" y="${y + 45}">` +
+            `<tspan class="task-ago" data-updated="${t.updatedMs}"></tspan></text>`
+          );
+        })
+        .join(""),
+    )
+    .join("");
+  // Edges go from the right side of the blocker to the left side of the blocked task, drawn under the nodes.
+  const edges = layout.edges
+    .map((e) => {
+      const a = at.get(e.from);
+      const b = at.get(e.to);
+      if (!a || !b) return "";
+      const x1 = a.x + TDAG_NODE_W;
+      const y1 = a.y + TDAG_NODE_H / 2;
+      const x2 = b.x;
+      const y2 = b.y + TDAG_NODE_H / 2;
+      const g = TDAG_COL_GAP / 2;
+      const cls = e.dashed ? "tdag-edge tdag-edge-done" : "tdag-edge";
+      const dash = e.dashed ? ` stroke-dasharray="4 3"` : "";
+      const tip = `${x2},${y2} ${x2 - 7},${y2 - 4} ${x2 - 7},${y2 + 4}`;
+      return (
+        `<path class="${cls}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" fill="none" d="M${x1} ${y1} C${x1 + g} ${y1} ${x2 - g} ${y2} ${x2} ${y2}"${dash}/>` +
+        `<polygon class="tdag-arrow${e.dashed ? " tdag-edge-done" : ""}" points="${tip}"/>`
+      );
+    })
+    .join("");
   const n = list.length;
   const head =
     `${n} task${n === 1 ? "" : "s"} · ${count("in_progress")} in progress · ` +
     `${count("pending")} pending · ${count("completed")} done`;
-  return `<div class="card-tasks"><p class="tasks-head muted small">${head}</p><ul class="tasks">${items.join("")}</ul></div>`;
+  const svg =
+    `<div class="task-dag-wrap"><svg class="tdag" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" ` +
+    `role="img" aria-label="Task dependency graph, ${n} task${n === 1 ? "" : "s"}">${edges}${nodes}</svg></div>`;
+  return `<div class="card-tasks"><p class="tasks-head muted small">${head}</p>${svg}</div>`;
 }
 
 // The expanded Bash list: the session's longest Bash calls (at most BASH_TOP_N), longest first. Like

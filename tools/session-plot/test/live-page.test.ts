@@ -13,6 +13,8 @@ const CHART_CLASSES = ["grid", "tick", "seg", "col", "sel"];
 const CARD_CLASSES = [
   "card", "card-main", "card-meta", "card-ctx", "card-figs", "card-subs", "card-link", "ctitle", "dot", "ago",
   "card-tasks", "card-toggles", "tasks", "task-chip",
+  "task-dag-wrap", "tdag", "tdag-node", "tdag-line", "tdag-title", "tdag-meta", "tdag-ago", "tdag-edge", "tdag-edge-done",
+  "tdag-arrow", "tdag-st-pending", "tdag-st-in_progress", "tdag-st-completed",
 ];
 
 function liveCss(): string {
