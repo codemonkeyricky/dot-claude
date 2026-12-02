@@ -76,6 +76,7 @@ Per-hook detail moved here from `.claude/CLAUDE.md`, which keeps one or two line
 ## Tools
 
 - **Local model (`tools/local-llm/`)**: runs this harness on a local Ollama model when the Claude plan quota is short. `tools/local-llm/setup.sh` installs the `claude-local` wrapper; see [tools/local-llm/README.md](tools/local-llm/README.md).
+- **GPT backend (`tools/gpt-backend/`)**: runs Claude Code through the ChatGPT subscription proxy; setup, model aliases and harness routing are documented in [GPT-BACKEND.md](tools/gpt-backend/GPT-BACKEND.md).
 - **`tools/session-plot/`**: plots the main-session and subagent context and fork timeline from a Claude Code session jsonl. Its own README has the usage (`npm run check -- <sessionId>` for the checks). It is a separate Node project with its own `package.json`, not part of the installed harness.
 
 ## Local config

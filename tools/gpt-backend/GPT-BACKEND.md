@@ -29,7 +29,7 @@ The proxy is the third-party project [raine/claude-code-proxy](https://github.co
 | systemd user unit | `~/.config/systemd/user/claude-code-proxy.service` (not enabled; `claude-gpt` starts it on demand) |
 | Launcher | `claude-gpt` (this directory) |
 | Generated Claude settings | `~/.local/state/claude-local/claude-gpt.settings.json` (rewritten on every launch) |
-| Model map | main and opus: `gpt-6.2-sol[1m]`; sonnet: `gpt-6.1-terra[1m]`; haiku, small-fast and subagents: `gpt-6-luna[1m]` |
+| Role map | plan mode, reviewers and diagnoser: `gpt-6.2-sol[1m]`; coordinating: `gpt-6.1-terra[1m]`; executors and haiku-model subagents: `gpt-6-luna[1m]` |
 | Compact window | 272000 tokens |
 
 Run `claude-code-proxy models` for the models the logged-in account can use. If an ID above is missing, override it (see Knobs).
@@ -148,11 +148,16 @@ systemctl --user stop claude-code-proxy.service    # stop the proxy
 
 Knobs (environment variables, all optional):
 
+- `GPT_MAIN_MODEL`: main-session model, default `opusplan` (sol during plan mode, terra otherwise); set a model ID such as `gpt-6.2-sol[1m]` to pin one model.
 - `GPT_MODEL_MAIN`, `GPT_MODEL_SONNET`, `GPT_MODEL_SMALL`: override the model IDs. **Keep the `[1m]` suffix**: it is a Claude Code compaction hint (the proxy strips it before sending upstream). Without it Claude Code assumes a 200k context window for unknown model IDs and compacts too early.
 - `GPT_COMPACT_WINDOW`: auto-compact threshold, default 272000.
 - `GPT_PROXY_PORT`: default 18765. This moves only the **client side**: claude-gpt's health check and URL, and the `gpt` classification in `claude-kill-bg.sh`. It does not change where the proxy listens. `claude-code-proxy serve --help` has `--port <PORT>` (it shows no default; this guide's facts table gives 18765), and the unit from step 3 does not pass it. For another port, edit your copy in `~/.config/systemd/user/` so `ExecStart` ends with `serve --no-monitor --port <PORT>`, run `systemctl --user daemon-reload`, restart the proxy, and set `GPT_PROXY_PORT` to the same number. Keep `CCP_BIND_ADDRESS=127.0.0.1`.
 - `CLAUDE_LOCAL_KILL=yes|no|ask`: what to do with stale background processes (below). Default `ask`, which refuses without a terminal.
-- `CLAUDE_GPT_DIRECT=1`: also exports `CLAUDE_LOCAL=1`, which tells the dot-claude harness to work directly (no executor/task rules, if the harness config exempts `CLAUDE_LOCAL`; see `exempt_env` in the repo README). Without it the harness rules stay on, and because every alias maps to a GPT model, "haiku" executors and "opus" reviewers all run on GPT.
+- `CLAUDE_GPT_DIRECT=1`: also exports `CLAUDE_LOCAL=1`, which tells the dot-claude harness to work directly (no executor/task rules, if the harness config exempts `CLAUDE_LOCAL`; see `exempt_env` in the repo README). Without it the harness rules stay on, and because aliases map to GPT models, "haiku" executors and "opus" reviewers run on GPT.
+
+## Harness on GPT
+
+Use only harness aliases (`opus`, `sonnet`, `haiku`) in Agent `model` fields: task-gate validates aliases and rejects explicit GPT IDs. On this launcher they map to sol (plan mode, reviewers, diagnoser), terra (coordinating) and luna (executors and haiku-model subagents). `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is cleared so a forced subagent model cannot move reviewers or diagnosis to luna. `CLAUDE_GPT_DIRECT=1` disables the harness task/executor rules for direct work. To verify routing, compare new `request_completed` entries in the proxy log against the model expected for each role; the log shows upstream model IDs, not harness roles, so correlate with the role invocation and timestamp.
 
 ## Sticky daemon (read before running `claude-gpt` from a session)
 
