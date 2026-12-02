@@ -1,0 +1,194 @@
+# GPT backend for Claude Code (`claude-gpt`)
+
+Run the Claude Code frontend (its tools, hooks, skills and subagents) on GPT models through the human's ChatGPT Plus/Pro subscription. No OpenAI API key is needed or used.
+
+**Written for coding agents.** Follow it top to bottom. Each step has a command, the expected result, and what to do if the result differs. Stop and ask the human only at steps marked **HUMAN**.
+
+## What it does
+
+```
+claude (frontend)  ->  http://127.0.0.1:18765  ->  ChatGPT Codex backend
+                       claude-code-proxy           (OAuth from the proxy's own login)
+                       Anthropic /v1/messages in, Responses API out
+```
+
+`claude-gpt` is a wrapper that starts the proxy on demand, points Claude Code at it and maps the model aliases to GPT models. Plain `claude` and `claude-anthropic` are not affected and stay on the Anthropic subscription.
+
+The proxy is the third-party project [raine/claude-code-proxy](https://github.com/raine/claude-code-proxy) (MIT, Rust). Its LLM-oriented docs are at <https://claude-code-proxy.raine.dev/llms.txt>. Tested here with v0.1.50.
+
+## Facts
+
+| Item | Value |
+| --- | --- |
+| Proxy URL | `http://127.0.0.1:18765` (loopback only; health check `GET /healthz` returns `{"ok":true}`, liveness only, not a credential check) |
+| Proxy binary | `~/.local/bin/claude-code-proxy` |
+| Proxy login (secret, never commit) | `~/.config/claude-code-proxy/codex/auth.json` |
+| Proxy request log | `~/.local/state/claude-code-proxy/proxy.log` |
+| systemd user unit | `~/.config/systemd/user/claude-code-proxy.service` (not enabled; `claude-gpt` starts it on demand) |
+| Launcher | `claude-gpt` (this directory) |
+| Generated Claude settings | `~/.local/state/claude-local/claude-gpt.settings.json` (rewritten on every launch) |
+| Model map | main and opus: `gpt-6.2-sol[1m]`; sonnet: `gpt-6.1-terra[1m]`; haiku, small-fast and subagents: `gpt-6-luna[1m]` |
+| Compact window | 272000 tokens |
+
+Run `claude-code-proxy models` for the models the logged-in account can use. If an ID above is missing, override it (see Knobs).
+
+## Tell the human before you start
+
+- This uses an unofficial client of an undocumented ChatGPT backend. The proxy's own README warns of account risk, and OpenAI can change the backend at any time.
+- The proxy accepts requests without checking any auth header. Anything that can reach port 18765 can spend the subscription, so it must stay on loopback.
+- Claude-only features do not carry over: prompt caching, extended-thinking blocks and server-side web search.
+
+## Step 0: check preconditions
+
+```
+uname -sm                                   # expect: Linux x86_64
+command -v claude curl gh sha256sum tar systemctl
+systemctl --user show-environment >/dev/null && echo systemd-user-ok
+case ":$PATH:" in *":$HOME/.local/bin:"*) echo path-ok ;; *) echo "add ~/.local/bin to PATH" ;; esac
+```
+
+Expect every command found, `systemd-user-ok` and `path-ok`. For macOS, Windows or no systemd, see "Other platforms". `gh` must be logged in (`gh auth status`) or the release download in step 1 fails.
+
+## Step 1: install the proxy binary (checksum is mandatory)
+
+```
+tmp="$(mktemp -d)"
+gh release download --repo raine/claude-code-proxy --dir "$tmp" \
+  --pattern 'claude-code-proxy-linux-amd64.tar.gz' \
+  --pattern 'claude-code-proxy-linux-amd64.sha256'
+want="$(awk 'NR==1 {print $1}' "$tmp/claude-code-proxy-linux-amd64.sha256")"
+got="$(sha256sum "$tmp/claude-code-proxy-linux-amd64.tar.gz" | awk '{print $1}')"
+[ -n "$want" ] && [ "$want" = "$got" ] && echo checksum-ok || echo CHECKSUM-MISMATCH
+```
+
+If it prints `CHECKSUM-MISMATCH`, **stop**: delete `$tmp`, install nothing, and report the two hashes to the human. Otherwise:
+
+```
+tar -tzf "$tmp/claude-code-proxy-linux-amd64.tar.gz"      # expect one entry: claude-code-proxy (no absolute path, no ..)
+mkdir "$tmp/x" && tar -xzf "$tmp/claude-code-proxy-linux-amd64.tar.gz" -C "$tmp/x"
+install -d ~/.local/bin
+install -m 0755 "$tmp/x/claude-code-proxy" ~/.local/bin/claude-code-proxy
+claude-code-proxy --version                              # expect: claude-code-proxy 0.1.x
+```
+
+Do not use the upstream `curl ... | bash` installer: it skips the checksum.
+
+## Step 2 (HUMAN): log the proxy in
+
+The proxy has its **own** login. It does not read the Codex CLI login (`~/.codex/auth.json`), so `codex login` does not help. The login is an interactive browser flow that an agent cannot complete. Ask the human to run, in their own terminal (in a Claude Code prompt: prefix with `!`):
+
+```
+claude-code-proxy codex auth login
+```
+
+Sign in with the ChatGPT Plus or Pro account, not an OpenAI API account. When the human says it is done, verify:
+
+```
+test -s ~/.config/claude-code-proxy/codex/auth.json && echo login-ok
+claude-code-proxy models | head -3        # first line starts with "codex:" and lists gpt-* models
+```
+
+Do not run the login command yourself and do not read or print the auth file.
+
+## Step 3: install the launcher and the service unit
+
+Run from the root of this repo checkout:
+
+```
+install -d ~/.config/systemd/user ~/.local/bin
+cp tools/local-llm/claude-code-proxy.service ~/.config/systemd/user/claude-code-proxy.service
+systemctl --user daemon-reload
+ln -sfn "$PWD/tools/local-llm/claude-gpt" ~/.local/bin/claude-gpt
+ln -sfn "$PWD/tools/local-llm/claude-anthropic" ~/.local/bin/claude-anthropic
+```
+
+Expect no output. Do **not** `systemctl --user enable` the unit (it has no `[Install]` section on purpose); `claude-gpt` starts it when `/healthz` does not answer. The unit runs `%h/.local/bin/claude-code-proxy serve --no-monitor` with `CCP_BIND_ADDRESS=127.0.0.1`, so step 1 must have used that path.
+
+`tools/local-llm/setup.sh` also creates the `claude-gpt` symlink, but it first requires Ollama and a pulled local model (it is written for `claude-local`). On a machine without Ollama, use the `ln` lines above.
+
+## Step 4: verify end to end
+
+Always set `CLAUDE_LOCAL_KILL=no` when you run `claude-gpt` non-interactively or from inside a Claude Code background job (see "Sticky daemon"):
+
+```
+CLAUDE_LOCAL_KILL=no claude-gpt -p "Reply with exactly the single word: pong"
+```
+
+Expect `pong`. A `claude-code:unrecognized_model` line and a "claude.ai connectors are disabled" warning on stderr are normal in this mode. Then confirm the request really went to a GPT model:
+
+```
+curl -s http://127.0.0.1:18765/healthz                    # {"ok":true}
+ss -ltn | grep 18765                                      # listens on 127.0.0.1:18765, never 0.0.0.0 or [::]
+grep '"msg":"request_completed"' ~/.local/state/claude-code-proxy/proxy.log | tail -1
+# expect "provider":"codex", "model":"gpt-6.2-sol" and "status":200
+```
+
+The `pong` alone is not proof: check the log line. Also confirm plain `claude` is untouched: `env | grep ANTHROPIC_BASE_URL` in a normal shell prints nothing.
+
+## Everyday use
+
+```
+claude-gpt                      # interactive session on GPT models
+claude-gpt -p "..."            # one-shot prompt
+claude-anthropic                # back to the Anthropic subscription
+claude-code-proxy monitor       # live dashboard of proxy requests
+systemctl --user stop claude-code-proxy.service    # stop the proxy
+```
+
+Knobs (environment variables, all optional):
+
+- `GPT_MODEL_MAIN`, `GPT_MODEL_SONNET`, `GPT_MODEL_SMALL`: override the model IDs. **Keep the `[1m]` suffix**: it is a Claude Code compaction hint (the proxy strips it before sending upstream). Without it Claude Code assumes a 200k context window for unknown model IDs and compacts too early.
+- `GPT_COMPACT_WINDOW`: auto-compact threshold, default 272000.
+- `GPT_PROXY_PORT`: default 18765. Change it for `claude-kill-bg.sh` too (same variable).
+- `CLAUDE_LOCAL_KILL=yes|no|ask`: what to do with stale background processes (below). Default `ask`, which refuses without a terminal.
+- `CLAUDE_GPT_DIRECT=1`: also exports `CLAUDE_LOCAL=1`, which tells the dot-claude harness to work directly (no executor/task rules, if the harness config exempts `CLAUDE_LOCAL`; see `exempt_env` in the repo README). Without it the harness rules stay on, and because every alias maps to a GPT model, "haiku" executors and "opus" reviewers all run on GPT.
+
+## Sticky daemon (read before running `claude-gpt` from a session)
+
+Claude Code background jobs inherit settings from the Claude Code daemon (`claude daemon run`). `claude-gpt` therefore checks whether the daemon tree runs in `gpt` mode, using `claude-kill-bg.sh --stale-for gpt` (a daemon's mode is read from `ANTHROPIC_BASE_URL` in `/proc/<pid>/environ`; `127.0.0.1:18765` is `gpt`). If the daemon is on Anthropic (usual case), it reports `found N stale daemon-tree Claude process(es)`.
+
+**Killing the daemon tree ends every running background Claude job, including the session that is running you.** So:
+
+- From a background job or any non-interactive run: always `CLAUDE_LOCAL_KILL=no`.
+- Never run `claude-kill-bg.sh` without `--dry-run` or `--count` from inside a Claude Code session.
+- Only the human decides to kill: `CLAUDE_LOCAL_KILL=yes claude-gpt` after they have confirmed nothing important is running. Mark a process to keep with `CLAUDE_LOCAL_KEEP=1`.
+
+With `CLAUDE_LOCAL_KILL=no` a stale daemon keeps its old settings, so new background jobs may still start on Anthropic. The interactive `claude-gpt` session itself is unaffected.
+
+## Rules for agents
+
+- Do not edit `~/.claude/settings.json` to point at the proxy: that would move every plain `claude` session to GPT. Use `claude-gpt`.
+- Do not set `ANTHROPIC_API_KEY` for this mode (the wrapper sets it empty), and never bind the proxy to anything but `127.0.0.1` (`CCP_BIND_ADDRESS`).
+- Do not read, print, copy or commit `~/.config/claude-code-proxy/` (it holds the OAuth tokens). Everything in this repo uses `$HOME`, `~` and `%h`; keep personal paths and account details out of commits.
+- Do not run the interactive login yourself (step 2).
+- Do not dispatch `claude-gpt` sessions in a loop: each one spends the human's ChatGPT subscription quota.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `claude-code-proxy: command not found` | Step 1 not done, or `~/.local/bin` is not on PATH. |
+| `claude-code-proxy is not logged in (missing ...)` from `claude-gpt` | Step 2. |
+| `could not start claude-code-proxy.service` | Run `systemctl --user status claude-code-proxy.service`. Usual causes: unit not copied (step 3), binary not at `~/.local/bin/claude-code-proxy`, port 18765 already in use (`ss -ltnp \| grep 18765`). |
+| `claude-code-proxy did not become healthy` | Same checks; read `journalctl --user -u claude-code-proxy.service -n 30` and the proxy log. |
+| Request fails and the proxy log shows an upstream auth error | The login expired or was revoked. Ask the human to repeat step 2. |
+| Session compacts far too early | A model ID lost its `[1m]` suffix (a `GPT_MODEL_*` override). |
+| A subagent still shows a Claude model | The generated settings file is stale or `claude` was not started through `claude-gpt`. Check `jq .env.CLAUDE_CODE_SUBAGENT_MODEL ~/.local/state/claude-local/claude-gpt.settings.json` (expect `gpt-6-luna[1m]`). |
+| `found N stale daemon-tree Claude process(es)` | See "Sticky daemon". |
+
+## Other platforms
+
+- macOS: `brew install raine/claude-code-proxy/claude-code-proxy`. There is no systemd, so start the proxy yourself first (`claude-code-proxy serve --no-monitor &`); `claude-gpt` only auto-starts it through `systemctl --user`. The launcher also needs `/proc` for the daemon check, so on macOS skip it with `CLAUDE_LOCAL_KILL=no` and expect that check to find nothing.
+- Windows, or Linux on another CPU: use the matching release asset from <https://github.com/raine/claude-code-proxy/releases> and follow the upstream docs; the launcher is bash and Linux-oriented.
+
+## Uninstall
+
+```
+systemctl --user stop claude-code-proxy.service
+rm -f ~/.config/systemd/user/claude-code-proxy.service ~/.local/bin/claude-gpt ~/.local/bin/claude-code-proxy
+systemctl --user daemon-reload
+rm -rf ~/.config/claude-code-proxy ~/.local/state/claude-code-proxy     # deletes the proxy login and logs
+rm -f ~/.local/state/claude-local/claude-gpt.settings.json
+```
+
+Ask the human before the `rm -rf` line: it deletes the proxy login, and they would have to repeat step 2.

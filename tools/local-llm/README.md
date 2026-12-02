@@ -13,7 +13,7 @@ Runs this harness (Claude Code with the dot-claude config) on a local model serv
 - `config.sh`: shared defaults (model, context, host, auto-compact window, router port, state dir) and `strip_dispatch_header`. Each value can be overridden from the environment.
 - `ollama-up.sh`: starts `ollama serve` detached with the local settings (flash attention, q8_0 KV cache, one parallel slot, one loaded model, 30 min keep-alive). Does nothing if a server already answers.
 - `ollama-down.sh`: stops the server started by `ollama-up.sh`.
-- `setup.sh`: idempotent one-time setup. Checks ollama, starts the server, verifies the model is pulled, warms it, and links `claude-local` and `claude-anthropic` into `~/.local/bin`.
+- `setup.sh`: idempotent one-time setup. Checks ollama, starts the server, verifies the model is pulled, warms it, and links `claude-local`, `claude-anthropic` and `claude-gpt` into `~/.local/bin`.
 - `claude-local`: the wrapper for a fully local session. Starts the server if needed, points Claude Code at it, writes the generated settings file and runs `claude` with that settings file. Sets `CLAUDE_LOCAL=1`.
 - `claude-anthropic`: runs plain `claude` on the subscription. It unsets the router and local variables and runs the daemon cleanup for anthropic mode.
 - `claude-kill-bg.sh`: lists and stops the Claude Code daemon tree (see below).
@@ -23,6 +23,9 @@ Runs this harness (Claude Code with the dot-claude config) on a local model serv
 - `claude-route`: starts Claude Code through the router, per `CLAUDE_ROUTER` and `LOCAL_DISPATCH`.
 - `claude-hybrid`: thin wrapper, the same as `LOCAL_DISPATCH=1 claude-route`.
 - `claude-local-all`: thin wrapper, the same as `LOCAL_DISPATCH=all claude-route`.
+- `claude-gpt`: runs Claude Code on GPT models through a ChatGPT subscription, via the claude-code-proxy (see GPT backend).
+- `claude-code-proxy.service`: optional systemd user unit template for the GPT proxy, started on demand by `claude-gpt`.
+- `GPT-BACKEND.md`: agent-followable setup and usage guide for `claude-gpt`.
 
 ## Install
 
@@ -50,6 +53,10 @@ Switch model for one run:
 ```
 LOCAL_LLM_MODEL=qwen3.8:27b claude-local
 ```
+
+## GPT backend
+
+`claude-gpt` runs the same harness on GPT models through a ChatGPT Plus/Pro subscription (no API key). It starts the [claude-code-proxy](https://github.com/raine/claude-code-proxy) on demand. Setup, the one-time login and troubleshooting are in [GPT-BACKEND.md](GPT-BACKEND.md), written as steps for a coding agent. Plain `claude` and `claude-anthropic` are not affected.
 
 ## Router modes
 
@@ -122,9 +129,9 @@ Runtime state goes to `LOCAL_LLM_STATE_DIR`, never into the script directory: `o
 
 ## Sticky daemon and background jobs
 
-Claude Code background jobs keep the settings they started with, and those settings come from the Claude Code daemon (`claude daemon run`). So `claude-local`, `claude-anthropic`, `claude-route` and `claude-hybrid` check the daemon before they start. `claude-hybrid` and `claude-route` do not run this check themselves; the wrappers above do. If the daemon tree runs in the other mode, they report how many processes are stale and apply `CLAUDE_LOCAL_KILL`.
+Claude Code background jobs keep the settings they started with, and those settings come from the Claude Code daemon (`claude daemon run`). So `claude-local`, `claude-anthropic`, `claude-gpt`, `claude-route` and `claude-hybrid` check the daemon before they start. `claude-hybrid` and `claude-route` do not run this check themselves; the wrappers above do. If the daemon tree runs in the other mode, they report how many processes are stale and apply `CLAUDE_LOCAL_KILL`.
 
-- A daemon's mode is read from `ANTHROPIC_BASE_URL` in `/proc/<pid>/environ`: `hybrid` when it points at the router (`127.0.0.1:$HYBRID_PORT`, or `localhost` on that port, with no path), `local` when it points at the Ollama host, otherwise `anthropic`. An unreadable environment counts as stale.
+- A daemon's mode is read from `ANTHROPIC_BASE_URL` in `/proc/<pid>/environ`: `hybrid` when it points at the router (`127.0.0.1:$HYBRID_PORT`, or `localhost` on that port, with no path), `local` when it points at the Ollama host, `gpt` when it points at the GPT proxy (`127.0.0.1:$GPT_PROXY_PORT`, default 18765), otherwise `anthropic`. An unreadable environment counts as stale.
 - The target set is the daemon plus all of its descendants. Interactive sessions, the chrome native host and other processes outside the daemon tree are not touched.
 - The cleanup script, its ancestors and anything marked with `CLAUDE_LOCAL_KEEP` are always excluded.
 
@@ -138,7 +145,7 @@ tools/local-llm/claude-kill-bg.sh --dry-run --stale-for local
 tools/local-llm/claude-kill-bg.sh --dry-run --all
 ```
 
-The script's options are `--dry-run` (list only), `--yes` (no prompt), `--count` (print the number), `--all` (every claude process, not just the daemon tree) and `--stale-for local|hybrid|anthropic`.
+The script's options are `--dry-run` (list only), `--yes` (no prompt), `--count` (print the number), `--all` (every claude process, not just the daemon tree) and `--stale-for local|hybrid|anthropic|gpt`.
 
 ## Caveats
 
