@@ -1,12 +1,12 @@
 // Browser client for /live. No external libraries; the charts are hand-built SVG.
 import { isTokenKind, minuteTokens, minuteTokenTotal, TOKEN_KIND_LABELS, tokensOf, type TokenKind } from "./tokens";
-import type { BashCall, BashGroup, LiveBashStats, LiveBranches, LiveMinute, LiveSession, LiveSnapshot, LiveTask } from "./types";
-import { fmtBashMs, investigationPrompt } from "./bashprompt";
-import { UNATTRIBUTED } from "./bashstats";
+import type { BashCall, LiveBashStats, LiveBranches, LiveMinute, LiveSession, LiveSnapshot, LiveTask } from "./types";
+import { fmtBashMs } from "./bashprompt";
 import { AXIS_W, compressAxis } from "./livebranches";
 import { fmtOutPerUsd, outPerUsd } from "./cost";
 import { stableOrder } from "./order";
 import { orderTasksForDisplay } from "./taskorder";
+import { layoutTaskDag } from "./taskdag";
 
 const CTX_LIMIT = 200_000;
 const LIVE_SEC = 120;
@@ -62,10 +62,6 @@ let cardOrder: string[] = [];
 // during the press, so the click that ends the press reaches the same button.
 let held: { id: string; timer: ReturnType<typeof setTimeout> } | null = null;
 const HOLD_MS = 2000;
-// Commands panel (see renderBash). The stalled list's expansion is kept across snapshots, and the last
-// panel HTML is kept so an unchanged panel is not rebuilt (its hover and focus survive a snapshot).
-let stalledOpen = false;
-let bashHtml = "";
 // The snapshot's Bash stats, or undefined when the server sends none. The session chips read it.
 let bashNow: LiveBashStats | undefined;
 
@@ -453,15 +449,7 @@ function bashOf(s: LiveSnapshot): LiveBashStats | undefined {
   return (s as SnapWithBash).bash ?? undefined;
 }
 
-// "Copy for investigation": the copied group key shows "Copied" for COPIED_MS. The state lives outside the
-// panel HTML, so a re-render inside that window keeps the label.
-const COPIED_MS = 2000;
-let copiedKey: string | null = null;
-let copiedTimer: ReturnType<typeof setTimeout> | undefined;
-
 const BASH_CHIP_TITLE = "share of this session's active time with at least one Bash command running";
-const BASH_STALLED_NOTE = "These ran past their timeout, probably machine sleep or a stall. They are left out of totals.";
-const BASH_SLOWEST_SHOWN = 10;
 
 // The session row's chip. Omitted when there is no entry for the session or its Bash time is zero.
 function bashChip(id: string): string {
@@ -497,164 +485,6 @@ function callHtml(c: BashCall, s: LiveSnapshot, titles: Map<string, string>, opt
   );
 }
 
-// One command key: a bar of run and wait time on the scale of the largest group, then the counts.
-// index is the group's place in the snapshot: the copy button carries it, never the key or command text.
-function groupHtml(g: BashGroup, max: number, index: number): string {
-  const runW = max > 0 ? (g.runMs / max) * 100 : 0;
-  const waitW = max > 0 ? (g.waitMs / max) * 100 : 0;
-  const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
-  const parts = [plural(g.count, "run"), `p50 ${fmtBashMs(g.p50)}`, `max ${fmtBashMs(g.max)}`, plural(g.errors, "error")];
-  if (g.capped > 0) parts.push(`${g.capped} hit time limit`);
-  const split = `running ${fmtBashMs(g.runMs)} · waiting on it ${fmtBashMs(g.waitMs)}`;
-  const copy =
-    g.key === UNATTRIBUTED
-      ? ""
-      : `<button type="button" class="bash-copy" data-copy-group="${index}">${
-          copiedKey === g.key ? "Copied" : "Copy for investigation"
-        }</button>`;
-  return (
-    `<div class="bash-group" title="${esc(g.sample)}">` +
-    `<div class="bash-head"><span class="bash-key">${esc(g.key)}</span>` +
-    `<span class="bash-total mono">${fmtBashMs(g.totalMs)}</span></div>` +
-    `<div class="bash-bar" title="${esc(split)}"><i class="bash-seg-run" style="width:${runW.toFixed(2)}%"></i>` +
-    `<i class="bash-seg-wait" style="width:${waitW.toFixed(2)}%"></i></div>` +
-    `<div class="bash-foot"><div class="muted small bash-meta">${esc(parts.join(" · "))}</div>${copy}</div>` +
-    `</div>`
-  );
-}
-
-// The unattributed wait group: its total wait time and a plain explanation. No runs, no copy button, and its
-// bar is clamped to the full width so a large value cannot squash the script bars.
-function unattributedHtml(g: BashGroup, max: number): string {
-  const note = "waiting that couldn't be tied to a script";
-  const waitW = max > 0 ? Math.min(100, (g.waitMs / max) * 100) : 100;
-  return (
-    `<div class="bash-group bash-unattributed">` +
-    `<div class="bash-head"><span class="bash-key">${esc(g.key)}</span>` +
-    `<span class="bash-total mono">${fmtBashMs(g.waitMs)}</span></div>` +
-    `<div class="bash-bar" title="${esc(note)}"><i class="bash-seg-wait" style="width:${waitW.toFixed(2)}%"></i></div>` +
-    `<div class="bash-foot"><div class="muted small bash-meta">${esc(note)}</div></div>` +
-    `</div>`
-  );
-}
-
-// Script groups first, scaled to the largest of them; the unattributed group comes last. Each script row keeps
-// its index in the snapshot's groups, which its copy button carries.
-function groupsHtml(groups: BashGroup[]): string {
-  if (groups.length === 0) return `<p class="muted">No Bash calls in the last 24 h.</p>`;
-  const scripts = groups.map((g, i) => ({ g, i })).filter((x) => x.g.key !== UNATTRIBUTED);
-  const unattributed = groups.find((g) => g.key === UNATTRIBUTED);
-  const max = Math.max(0, ...scripts.map((x) => x.g.totalMs));
-  const legend =
-    `<div class="bash-legend small muted"><span><i class="sw bash-seg-run"></i>running</span>` +
-    `<span><i class="sw bash-seg-wait"></i>waiting on it</span></div>`;
-  const rows = scripts.map((x) => groupHtml(x.g, max, x.i)).join("");
-  return legend + rows + (unattributed ? unattributedHtml(unattributed, max) : "");
-}
-
-// Fallback when the clipboard is unavailable or refuses: the text sits in a selected read-only textarea
-// in a box outside the panel's HTML, so the panel's re-render does not remove it.
-function showCopyFallback(text: string): void {
-  const box = $<HTMLElement>("bashCopy");
-  box.replaceChildren();
-  const note = document.createElement("p");
-  note.className = "muted small bash-note";
-  note.textContent = "Copying is not available here. The text is selected below: copy it by hand.";
-  const area = document.createElement("textarea");
-  area.className = "bash-copy-text";
-  area.readOnly = true;
-  area.rows = 10;
-  area.value = text;
-  const hide = document.createElement("button");
-  hide.type = "button";
-  hide.className = "bash-copy-hide";
-  hide.textContent = "Hide";
-  hide.addEventListener("click", () => {
-    box.hidden = true;
-    box.replaceChildren();
-  });
-  box.append(note, area, hide);
-  box.hidden = false;
-  area.focus();
-  area.select();
-}
-
-// Shows "Copied" for the group and re-renders; clears the label after COPIED_MS.
-function markCopied(key: string): void {
-  copiedKey = key;
-  if (copiedTimer !== undefined) clearTimeout(copiedTimer);
-  copiedTimer = setTimeout(() => {
-    copiedKey = null;
-    copiedTimer = undefined;
-    if (snap) renderBash(snap);
-  }, COPIED_MS);
-  if (snap) renderBash(snap);
-}
-
-// Builds the prompt from the latest snapshot at click time and copies it.
-function copyInvestigation(btn: HTMLElement): void {
-  const g = snap ? bashOf(snap)?.groups[Number(btn.dataset.copyGroup)] : undefined;
-  if (!g || g.key === UNATTRIBUTED) return;
-  const text = investigationPrompt(g);
-  const clip = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
-  if (!clip || typeof clip.writeText !== "function") {
-    showCopyFallback(text);
-    return;
-  }
-  let written: Promise<void>;
-  try {
-    written = clip.writeText(text);
-  } catch {
-    showCopyFallback(text);
-    return;
-  }
-  written.then(
-    () => {
-      $<HTMLElement>("bashCopy").hidden = true;
-      markCopied(g.key);
-    },
-    () => showCopyFallback(text),
-  );
-}
-
-function slowestHtml(calls: BashCall[], s: LiveSnapshot, titles: Map<string, string>): string {
-  if (calls.length === 0) return "";
-  const rows = calls
-    .slice(0, BASH_SLOWEST_SHOWN)
-    .map((c) => callHtml(c, s, titles))
-    .join("");
-  return `<h3 class="bash-sub">Slowest calls</h3><ul class="bash-list">${rows}</ul>`;
-}
-
-// Collapsed to one line with a count; the note and the list show only while it is expanded.
-function stalledHtml(calls: BashCall[], s: LiveSnapshot, titles: Map<string, string>): string {
-  const n = calls.length;
-  const label = `Stalled / clock gap · ${n} call${n === 1 ? "" : "s"}, left out of totals`;
-  const head =
-    `<button type="button" class="bash-toggle" aria-expanded="${String(stalledOpen)}">` +
-    `${stalledOpen ? "▾" : "▸"} ${esc(label)}</button>`;
-  if (!stalledOpen) return head;
-  const rows = calls.map((c) => callHtml(c, s, titles)).join("");
-  return `${head}<p class="muted small bash-note">${esc(BASH_STALLED_NOTE)}</p><ul class="bash-list">${rows}</ul>`;
-}
-
-function renderBash(s: LiveSnapshot): void {
-  const st = bashOf(s);
-  $<HTMLElement>("bashPanel").hidden = !st;
-  if (!st) {
-    bashHtml = "";
-    $<HTMLElement>("bash").innerHTML = "";
-    return;
-  }
-  const titles = new Map(s.sessions.map((x) => [x.id, x.title] as const));
-  let html = groupsHtml(st.groups) + slowestHtml(st.slowest, s, titles);
-  if (st.stalled.length > 0) html += stalledHtml(st.stalled, s, titles);
-  // Rebuilt only when the HTML changed, so an unchanged panel keeps its hover and focus.
-  if (html === bashHtml) return;
-  bashHtml = html;
-  $<HTMLElement>("bash").innerHTML = html;
-}
-
 function parseCard(html: string): HTMLElement {
   const tpl = document.createElement("template");
   tpl.innerHTML = html;
@@ -686,8 +516,9 @@ function renderCards(s: LiveSnapshot): void {
   cardOrder = stableOrder(cardOrder, s.sessions);
   const byId = new Map(s.sessions.map((x) => [x.id, x] as const));
   const ordered = cardOrder.map((id) => byId.get(id)!);
-  // Scroll positions of each replaced task and Bash panel, put back after the cards are placed.
-  const keepScroll = new Map<string, Map<string, number>>();
+  // Scroll positions of each replaced task and Bash panel (and the task DAG's sideways scroll), put
+  // back after the cards are placed.
+  const keepScroll = new Map<string, ScrollKeep[]>();
   ordered.forEach((x, idx) => {
     const html = cardHtml(x, s.now, s);
     let el = cardEls.get(x.id);
@@ -699,12 +530,14 @@ function renderCards(s: LiveSnapshot): void {
       const active = document.activeElement as HTMLElement | null;
       const focusSel = active && el.contains(active) && (active.tagName === "BUTTON" || active.tagName === "A") ? focusSelectorOf(active) : null;
       if (focusSel) refocus = { id: x.id, sel: focusSel };
-      const scrolls = new Map<string, number>();
+      const keeps: ScrollKeep[] = [];
       for (const sel of [".card-tasks", ".card-bash"]) {
         const panel = el.querySelector<HTMLElement>(sel);
-        if (panel) scrolls.set(sel, panel.scrollTop);
+        if (panel) keeps.push({ sel, axis: "scrollTop", at: panel.scrollTop });
       }
-      keepScroll.set(x.id, scrolls);
+      const dag = el.querySelector<HTMLElement>(".task-dag-wrap");
+      if (dag) keeps.push({ sel: ".task-dag-wrap", axis: "scrollLeft", at: dag.scrollLeft });
+      keepScroll.set(x.id, keeps);
       const fresh = parseCard(html);
       el.replaceWith(fresh);
       el = fresh;
@@ -721,10 +554,10 @@ function renderCards(s: LiveSnapshot): void {
   for (const child of [...grid.children]) if (!current.has(child)) child.remove();
   // Every card built here starts with an empty last-activity text. Fill it now, so a re-render
   // from the kind chart or a toggle does not leave it blank until the next one-second tick.
-  for (const [id, scrolls] of keepScroll) {
-    for (const [sel, top] of scrolls) {
-      const panel = cardEls.get(id)?.querySelector<HTMLElement>(sel);
-      if (panel) panel.scrollTop = top;
+  for (const [id, keeps] of keepScroll) {
+    for (const k of keeps) {
+      const panel = cardEls.get(id)?.querySelector<HTMLElement>(k.sel);
+      if (panel) panel[k.axis] = k.at;
     }
   }
   tick();
@@ -935,11 +768,38 @@ function branchesBlock(x: LiveSession, now: number): string {
   );
 }
 
-const TASK_STATUS_LABEL: Record<LiveTask["status"], string> = {
+// Known task statuses have a label. Any other status is shown as its raw name (see taskLabel).
+const TASK_STATUS_LABEL: Record<string, string> = {
   pending: "pending",
   in_progress: "in progress",
   completed: "done",
 };
+
+function taskLabel(status: string): string {
+  return Object.prototype.hasOwnProperty.call(TASK_STATUS_LABEL, status) ? TASK_STATUS_LABEL[status] : status;
+}
+
+// The task DAG (see src/taskdag.ts): node size and gaps in SVG units, and the characters a node
+// text line holds (12 px sans-serif, about 6.6 px a glyph, 8 px inset on each side).
+const TDAG_NODE_W = 190;
+const TDAG_NODE_H = 50;
+const TDAG_COL_GAP = 44;
+const TDAG_ROW_GAP = 8;
+const TDAG_PAD = 6;
+const TDAG_FIT = Math.floor((TDAG_NODE_W - 16) / 6.6);
+
+// Cuts a string to max characters (code points), ending with an ellipsis when it is longer.
+function fitText(s: string, max: number): string {
+  const chars = Array.from(s);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : s;
+}
+
+// What the card rebuild keeps for one panel: its scroll position on one axis, put back after re-render.
+interface ScrollKeep {
+  sel: string;
+  axis: "scrollTop" | "scrollLeft";
+  at: number;
+}
 
 // The expanded task panel. It depends on the fetched data only (never on the snapshot time): the
 // "updated" text is a span that tick() fills in.
@@ -954,34 +814,75 @@ function tasksBlock(id: string): string {
   }
   const count = (st: LiveTask["status"]): number => list.filter((t) => t.status === st).length;
   const byId = new Map(list.map((t) => [t.id, t] as const));
-  // Unfinished tasks first, then completed (newest first); see src/taskorder.ts.
-  const items = orderTasksForDisplay(list).map((t) => {
-    // Blockers count only when they are in this list and not yet completed.
-    const blockers = t.blockedBy.filter((b) => {
-      const dep = byId.get(b);
-      return dep !== undefined && dep.status !== "completed";
-    });
-    const meta = [
-      t.owner ? `owner ${esc(t.owner)}` : "",
-      blockers.length > 0 ? `blocked by ${blockers.map((b) => `#${esc(b)}`).join(", ")}` : "",
-      `<span class="task-ago" data-updated="${t.updatedMs}"></span>`,
-    ]
-      .filter((s) => s !== "")
-      .join(" · ");
-    const desc = t.description ? ` title="${esc(t.description)}"` : "";
-    return (
-      `<li class="task task-${esc(t.status)}">` +
-      `<span class="task-chip">${TASK_STATUS_LABEL[t.status]}</span> ` +
-      `<span class="task-id">#${esc(t.id)}</span> ` +
-      `<span class="task-subject"${desc}>${esc(t.subject)}</span> ` +
-      `<span class="task-meta muted">${meta}</span></li>`
-    );
-  });
+  // Columns left to right (a blocker sits left of the task it blocks); inside a column the order is
+  // unfinished first, then completed (newest first). See src/taskdag.ts and src/taskorder.ts.
+  const layout = layoutTaskDag(list);
+  const cols = layout.columns.length;
+  const rows = layout.columns.reduce((m, c) => Math.max(m, c.length), 0);
+  const width = TDAG_PAD * 2 + cols * TDAG_NODE_W + (cols - 1) * TDAG_COL_GAP;
+  const height = TDAG_PAD * 2 + rows * TDAG_NODE_H + (rows - 1) * TDAG_ROW_GAP;
+  // Top-left corner of each node, by task id.
+  const at = new Map<string, { x: number; y: number }>();
+  const nodes = layout.columns
+    .map((column, c) =>
+      column
+        .map((t, r) => {
+          const x = TDAG_PAD + c * (TDAG_NODE_W + TDAG_COL_GAP);
+          const y = TDAG_PAD + r * (TDAG_NODE_H + TDAG_ROW_GAP);
+          if (!at.has(t.id)) at.set(t.id, { x, y });
+          const st = t.status.replace(/[^a-z0-9_-]/g, "_");
+          const label = taskLabel(t.status);
+          // Blockers count only when they are in this list and not yet completed.
+          const blockers = t.blockedBy.filter((b) => {
+            const dep = byId.get(b);
+            return dep !== undefined && dep.status !== "completed";
+          });
+          const titleLines = [`#${t.id} ${t.subject}`];
+          if (t.description) titleLines.push(t.description);
+          if (blockers.length > 0) titleLines.push(`blocked by ${blockers.map((b) => `#${b}`).join(", ")}`);
+          const line1 = fitText(`#${t.id} ${t.subject}`, TDAG_FIT);
+          const line2 = fitText(t.owner ? `${label} · owner ${t.owner}` : label, TDAG_FIT);
+          return (
+            `<rect class="tdag-node tdag-st-${esc(st)}" data-id="${esc(t.id)}" data-col="${c}" ` +
+            `x="${x}" y="${y}" width="${TDAG_NODE_W}" height="${TDAG_NODE_H}" rx="5">` +
+            `<title>${esc(titleLines.join("\n"))}</title></rect>` +
+            `<text class="tdag-line tdag-title tdag-st-${esc(st)}" x="${x + 8}" y="${y + 17}">${esc(line1)}</text>` +
+            `<text class="tdag-line tdag-meta tdag-st-${esc(st)}" x="${x + 8}" y="${y + 31}">${esc(line2)}</text>` +
+            `<text class="tdag-line tdag-ago tdag-st-${esc(st)}" x="${x + 8}" y="${y + 45}">` +
+            `<tspan class="task-ago" data-updated="${t.updatedMs}"></tspan></text>`
+          );
+        })
+        .join(""),
+    )
+    .join("");
+  // Edges go from the right side of the blocker to the left side of the blocked task, drawn under the nodes.
+  const edges = layout.edges
+    .map((e) => {
+      const a = at.get(e.from);
+      const b = at.get(e.to);
+      if (!a || !b) return "";
+      const x1 = a.x + TDAG_NODE_W;
+      const y1 = a.y + TDAG_NODE_H / 2;
+      const x2 = b.x;
+      const y2 = b.y + TDAG_NODE_H / 2;
+      const g = TDAG_COL_GAP / 2;
+      const cls = e.dashed ? "tdag-edge tdag-edge-done" : "tdag-edge";
+      const dash = e.dashed ? ` stroke-dasharray="4 3"` : "";
+      const tip = `${x2},${y2} ${x2 - 7},${y2 - 4} ${x2 - 7},${y2 + 4}`;
+      return (
+        `<path class="${cls}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" fill="none" d="M${x1} ${y1} C${x1 + g} ${y1} ${x2 - g} ${y2} ${x2} ${y2}"${dash}/>` +
+        `<polygon class="tdag-arrow${e.dashed ? " tdag-edge-done" : ""}" points="${tip}"/>`
+      );
+    })
+    .join("");
   const n = list.length;
   const head =
     `${n} task${n === 1 ? "" : "s"} · ${count("in_progress")} in progress · ` +
     `${count("pending")} pending · ${count("completed")} done`;
-  return `<div class="card-tasks"><p class="tasks-head muted small">${head}</p><ul class="tasks">${items.join("")}</ul></div>`;
+  const svg =
+    `<div class="task-dag-wrap"><svg class="tdag" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" ` +
+    `role="img" aria-label="Task dependency graph, ${n} task${n === 1 ? "" : "s"}">${edges}${nodes}</svg></div>`;
+  return `<div class="card-tasks"><p class="tasks-head muted small">${head}</p>${svg}</div>`;
 }
 
 // The expanded Bash list: the session's longest Bash calls (at most BASH_TOP_N), longest first. Like
@@ -1061,7 +962,7 @@ function cardHtml(x: LiveSession, now: number, s: LiveSnapshot): string {
   const bashToggle =
     `<button type="button" class="bash-row-toggle" aria-expanded="${String(bashRowOn)}">` +
     `${bashRowOn ? "▾" : "▸"} bash</button>`;
-  const bashPanel = bashRowOn ? bashRowBlock(x.id, s) : "";
+  const bashBlock = bashRowOn ? bashRowBlock(x.id, s) : "";
   const modelFull = x.mainModel ?? "main";
   const modelShort = modelFull.replace(/^claude-/, "");
   return (
@@ -1081,7 +982,7 @@ function cardHtml(x: LiveSession, now: number, s: LiveSnapshot): string {
     `<div class="card-figs">${figures}<div class="card-bars">${bars}</div></div>` +
     subsBlock +
     tasksPanel +
-    bashPanel +
+    bashBlock +
     `</div>`
   );
 }
@@ -1138,7 +1039,6 @@ function render(s: LiveSnapshot): void {
   renderTokens(s);
   renderReadout(s);
   renderCards(s);
-  renderBash(s);
   refreshOpenTasks(s);
   refreshOpenBash(s);
   tick();
@@ -1359,21 +1259,6 @@ cardsEl.addEventListener("click", (e) => {
   if (!id || target?.closest?.("a, button, .card-tasks, .card-bash")) return;
   if ((window.getSelection()?.toString() ?? "") !== "") return;
   setTasksOpen(id, !tasksOpen.has(id), false);
-});
-
-// The stalled list's toggle. A keyboard press rebuilds the panel, so focus goes back to the new toggle.
-const bashEl = $<HTMLElement>("bash");
-bashEl.addEventListener("click", (e) => {
-  const copy = (e.target as Element | null)?.closest?.("button.bash-copy");
-  if (copy) {
-    copyInvestigation(copy as HTMLElement);
-    return;
-  }
-  const btn = (e.target as Element | null)?.closest?.("button.bash-toggle");
-  if (!btn) return;
-  stalledOpen = !stalledOpen;
-  if (snap) renderBash(snap);
-  if (e.detail === 0) bashEl.querySelector<HTMLButtonElement>("button.bash-toggle")?.focus();
 });
 
 setInterval(tick, 1000);

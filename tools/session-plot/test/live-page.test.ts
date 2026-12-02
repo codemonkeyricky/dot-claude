@@ -5,7 +5,6 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import type { BashCall, BashGroup, LiveBashStats, LiveSession, LiveSnapshot } from "../src/types";
-import { UNATTRIBUTED } from "../src/bashstats";
 
 // The chart's SVG classes. A CSS rule that targets one of them outside ".chart" would restyle
 // the chart (for example ".seg" width collapses the bars).
@@ -14,6 +13,8 @@ const CHART_CLASSES = ["grid", "tick", "seg", "col", "sel"];
 const CARD_CLASSES = [
   "card", "card-main", "card-meta", "card-ctx", "card-figs", "card-subs", "card-link", "ctitle", "dot", "ago",
   "card-tasks", "card-toggles", "tasks", "task-chip",
+  "task-dag-wrap", "tdag", "tdag-node", "tdag-line", "tdag-title", "tdag-meta", "tdag-ago", "tdag-edge", "tdag-edge-done",
+  "tdag-arrow", "tdag-st-pending", "tdag-st-in_progress", "tdag-st-completed",
 ];
 
 function liveCss(): string {
@@ -90,12 +91,12 @@ test("livepage.ts stores the open task lists and fetches them from /api/live/tas
   assert.match(src, /\/api\/live\/tasks\?session=/);
 });
 
-// The long command ellipsizes instead of widening the panel.
-test("a long bash command ellipsizes in the commands panel", () => {
+// The long command ellipsizes instead of widening the bash list.
+test("a long bash command ellipsizes in the per-session bash list", () => {
   assert.match(liveCss(), /\.bash-cmd \{[^}]*text-overflow: ellipsis/);
 });
 
-// ---- DOM tests: the commands panel and the session chip, through the real client (src/livepage.ts) ----
+// ---- DOM tests: the session chip, through the real client (src/livepage.ts) ----
 // Same setup as live-card-meta.test.ts: the page's markup in jsdom, a fake EventSource that keeps the
 // snapshot listener, and a mocked clock so the one-second tick does not keep the process alive.
 
@@ -114,9 +115,18 @@ class FakeEventSource {
   }
 }
 
+// The per-card Bash list loads /api/live/bash for each session. Each test sets the calls served for its session.
+const servedBash = new Map<string, BashCall[]>();
+const fakeFetch = async (url: string): Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }> => {
+  const u = new URL(url, "http://127.0.0.1/live");
+  if (u.pathname !== "/api/live/bash") return { ok: true, status: 200, json: async () => ({ tasks: [] }) };
+  const sid = u.searchParams.get("session") ?? "";
+  return { ok: true, status: 200, json: async () => ({ calls: servedBash.get(sid) ?? [] }) };
+};
+
 const pageDom = new JSDOM(`<!doctype html><html><body>${liveBody}</body></html>`, { url: "http://127.0.0.1/live" });
 const pageWin = pageDom.window;
-for (const [k, v] of Object.entries({ window: pageWin, document: pageWin.document, localStorage: pageWin.localStorage, EventSource: FakeEventSource })) {
+for (const [k, v] of Object.entries({ window: pageWin, document: pageWin.document, localStorage: pageWin.localStorage, EventSource: FakeEventSource, fetch: fakeFetch })) {
   Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
 }
 mock.timers.enable({ apis: ["Date", "setInterval"], now: T0 });
@@ -228,92 +238,21 @@ function doc(): Document {
   return pageWin.document;
 }
 
-test("commands panel: one row per group, run and wait segments, legend, sample as the row title", async () => {
-  await livePage;
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
-  assert.equal(doc().querySelector<HTMLElement>("#bashPanel")?.hidden, false, "panel shown");
-  const rows = doc().querySelectorAll<HTMLElement>("#bash .bash-group");
-  assert.equal(rows.length, 1);
-  const row = rows[0];
-  assert.equal(row.getAttribute("title"), "npm run gates --verbose", "sample is the row title");
-  assert.match(row.textContent ?? "", /npm run gates/);
-  assert.equal(row.querySelector(".bash-total")?.textContent, "3 min", "total time");
-  assert.equal(row.querySelector<HTMLElement>(".bash-seg-run")?.style.width, "66.67%", "run segment");
-  assert.equal(row.querySelector<HTMLElement>(".bash-seg-wait")?.style.width, "33.33%", "wait segment");
-  assert.match(row.textContent ?? "", /3 runs · p50 30 s · max 2 min · 1 error/);
-  const legend = doc().querySelector("#bash .bash-legend")?.textContent ?? "";
-  assert.match(legend, /running/);
-  assert.match(legend, /waiting on it/);
-});
+function flush(): Promise<void> {
+  return new Promise((r) => setTimeout(r, 5));
+}
 
-test("capped runs read 'hit time limit', never 'killed'", async () => {
-  await livePage;
-  const payload = bashPayload({
-    groups: [groupOf("sleep 900", { capped: 2 })],
-    slowest: [callOf({ capped: true, ms: 180_000, key: "sleep 900", cmd: "sleep 900" })],
-  });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], payload));
-  const panel = doc().querySelector<HTMLElement>("#bash")!;
-  assert.match(panel.textContent ?? "", /2 hit time limit/, "group count");
-  assert.equal(panel.querySelector(".bash-dur")?.textContent, "≥ 3 min (hit time limit)", "capped call is a floor");
-  assert.doesNotMatch(panel.textContent ?? "", /killed/i);
-});
-
-test("a capped run of 30 s reads its own duration, not 3 min", async () => {
-  await livePage;
-  const payload = bashPayload({
-    groups: [groupOf("sleep 30", { capped: 1 })],
-    slowest: [callOf({ capped: true, ms: 30_000, key: "sleep 30", cmd: "sleep 30" })],
-  });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], payload));
-  const panel = doc().querySelector<HTMLElement>("#bash")!;
-  assert.equal(panel.querySelector(".bash-dur")?.textContent, "≥ 30 s (hit time limit)", "capped 30 s call");
-});
-
-test("a capped run of 10 min reads its own duration, not 3 min", async () => {
-  await livePage;
-  const payload = bashPayload({
-    groups: [groupOf("npm run long", { capped: 1 })],
-    slowest: [callOf({ capped: true, ms: 600_000, key: "npm run long", cmd: "npm run long" })],
-  });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], payload));
-  const panel = doc().querySelector<HTMLElement>("#bash")!;
-  assert.equal(panel.querySelector(".bash-dur")?.textContent, "≥ 10 min (hit time limit)", "capped 10 min call");
-});
-
-test("a wait call reads 'waiting on <launch>'", async () => {
-  await livePage;
-  const payload = bashPayload({
-    slowest: [callOf({ kind: "wait", key: "sleep 60", cmd: "sleep 60", waitsOn: "npm run dev", ms: 60_000 })],
-  });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], payload));
-  const call = doc().querySelector<HTMLElement>("#bash .bash-call")!;
-  assert.match(call.textContent ?? "", /waiting on npm run dev/);
-  assert.match(call.textContent ?? "", /1 min/);
-  assert.match(call.textContent ?? "", /Session A · executor|Session A · main/, "session title shown");
-});
-
-test("the stalled list is absent when empty, and one collapsed line with a count when not", async () => {
-  await livePage;
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload({ stalled: [] })));
-  assert.equal(doc().querySelector("#bash .bash-toggle"), null, "no stalled toggle");
-  assert.doesNotMatch(doc().querySelector("#bash")?.textContent ?? "", /Stalled/);
-
-  const stalled = [callOf({ ms: 9_000_000, key: "sleep 9999", cmd: "sleep 9999" }), callOf({ ms: 8_000_000, key: "sleep 8888", cmd: "sleep 8888" })];
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload({ stalled })));
-  const toggle = doc().querySelector<HTMLButtonElement>("#bash .bash-toggle")!;
-  assert.equal(toggle.getAttribute("aria-expanded"), "false");
-  assert.match(toggle.textContent ?? "", /Stalled \/ clock gap · 2 calls/);
-  assert.equal(doc().querySelector("#bash .bash-note"), null, "the note shows only when expanded");
-
-  toggle.dispatchEvent(new pageWin.MouseEvent("click", { bubbles: true, detail: 1 }));
-  assert.equal(doc().querySelector("#bash .bash-toggle")?.getAttribute("aria-expanded"), "true");
-  assert.match(doc().querySelector("#bash .bash-note")?.textContent ?? "", /probably machine sleep or a stall/);
-
-  // Collapse again so later tests start from the default.
-  doc().querySelector<HTMLButtonElement>("#bash .bash-toggle")!.dispatchEvent(new pageWin.MouseEvent("click", { bubbles: true, detail: 1 }));
-  assert.equal(doc().querySelector("#bash .bash-note"), null);
-});
+// Pushes one session card, opens its Bash list (serving the given calls), and returns the card.
+async function openCardBash(sid: string, calls: BashCall[]): Promise<HTMLElement> {
+  servedBash.set(sid, calls);
+  push(snapshotWith([sessionRow(sid, "Session A")]));
+  await flush();
+  doc().querySelector<HTMLButtonElement>(`.card[data-id="${sid}"] button.bash-row-toggle`)?.click();
+  await flush();
+  const card = doc().querySelector<HTMLElement>(`.card[data-id="${sid}"]`);
+  if (!card?.querySelector(".card-bash")) throw new Error(`no Bash list on card ${sid}`);
+  return card;
+}
 
 test("a session row gets a bash chip with its busy share and time; none without an entry or with zero time", async () => {
   await livePage;
@@ -331,129 +270,64 @@ test("a session row gets a bash chip with its busy share and time; none without 
   assert.equal(doc().querySelector('.card[data-id="sess-c"] .bash-chip'), null, "no entry: no chip");
 });
 
-test("command text is escaped: markup in a key, sample or command shows as text", async () => {
-  await livePage;
-  const evil = "<img src=x onerror=1>";
-  const payload = bashPayload({ groups: [groupOf(evil, { sample: evil })], slowest: [callOf({ key: evil, cmd: evil })] });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], payload));
-  const panel = doc().querySelector<HTMLElement>("#bash")!;
-  assert.equal(panel.querySelector("img"), null, "no element was created");
-  assert.ok(panel.innerHTML.includes("&lt;img src=x onerror=1&gt;"), "escaped in the markup");
-  assert.equal(panel.querySelector(".bash-key")?.textContent, evil, "shown as text");
-  assert.equal(panel.querySelector(".bash-cmd")?.getAttribute("title"), evil, "full command in the title");
-});
-
-test("with no bash field the panel stays hidden, renders nothing, and the session rows still render", async () => {
+test("with no bash field the session rows still render, with no chip and no Commands panel", async () => {
   await livePage;
   push(snapshotWith([sessionRow("sess-a", "Session A")]));
-  assert.equal(doc().querySelector<HTMLElement>("#bashPanel")?.hidden, true);
-  assert.equal(doc().querySelector("#bash")?.innerHTML, "");
+  assert.equal(doc().querySelector('[aria-label="Bash commands, last 24 hours"]'), null, "no Commands panel in the page");
   assert.equal(doc().querySelector('.card[data-id="sess-a"] .bash-chip'), null);
   assert.ok(doc().querySelector('.card[data-id="sess-a"]'), "the session row is still drawn");
 });
 
-// Replaces navigator in the page's global scope (the page reads it at click time).
-function stubClipboard(writeText: ((text: string) => Promise<void>) | undefined): void {
-  const clipboard = writeText ? { writeText } : undefined;
-  Object.defineProperty(globalThis, "navigator", { value: { clipboard }, configurable: true, writable: true });
-}
-
-// Lets the promise from the clipboard call settle.
-function settle(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-function clickEl(el: Element): void {
-  el.dispatchEvent(new pageWin.MouseEvent("click", { bubbles: true, detail: 1 }));
-}
-
-test("copy button: one per attributed group row, none on the unattributed row", async () => {
+test("the per-session Bash list: capped runs read 'hit time limit', never 'killed'", async () => {
   await livePage;
-  const payload = bashPayload({ groups: [groupOf("npm run gates"), groupOf("(wait, unattributed)")] });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], payload));
-  const rows = doc().querySelectorAll<HTMLElement>("#bash .bash-group");
-  assert.equal(rows.length, 2);
-  assert.equal(rows[0]?.querySelectorAll("button.bash-copy").length, 1, "attributed group has the button");
-  assert.equal(rows[0]?.querySelector("button.bash-copy")?.textContent, "Copy for investigation");
-  assert.equal(rows[1]?.querySelectorAll("button.bash-copy").length, 0, "unattributed group has none");
+  const sid = "sess-capped";
+  const card = await openCardBash(sid, [
+    callOf({ sessionId: sid, capped: true, ms: 180_000, key: "sleep 900", cmd: "sleep 900" }),
+    callOf({ sessionId: sid, capped: true, ms: 180_000, key: "sleep 901", cmd: "sleep 901" }),
+  ]);
+  const durs = [...card.querySelectorAll(".card-bash .bash-dur")].map((el) => el.textContent);
+  assert.deepEqual(durs, ["≥ 3 min (hit time limit)", "≥ 3 min (hit time limit)"], "both capped calls are floors");
+  assert.doesNotMatch(card.querySelector(".card-bash")?.textContent ?? "", /killed/i);
 });
 
-test("copy click: the investigation text goes to navigator.clipboard and the button reads Copied across a re-render", async () => {
+test("the per-session Bash list: a capped run of 30 s reads its own duration, not 3 min", async () => {
   await livePage;
-  const writeText = mock.fn(async (_text: string) => {});
-  stubClipboard(writeText);
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
-  clickEl(doc().querySelector("#bash button.bash-copy")!);
-  assert.equal(writeText.mock.callCount(), 1, "one clipboard write");
-  const text = writeText.mock.calls[0]?.arguments[0] ?? "";
-  assert.ok(text.startsWith("Find out why `npm run gates` is slow. Last 24 h: 3 runs,"), text);
-  assert.ok(text.includes("Working directory: /home/example/work/app (it may be a worktree"), text);
-  assert.ok(text.includes("Transcript: /home/example/.claude/projects/-home-example-app/sess-a.jsonl (session sess-a, agent main)"), text);
-  assert.ok(text.includes("```\nnpm run gates --verbose\n```"), text);
-  await settle();
-  assert.equal(doc().querySelector("#bash button.bash-copy")?.textContent, "Copied");
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
-  assert.equal(doc().querySelector("#bash button.bash-copy")?.textContent, "Copied", "a re-render keeps the label");
-  assert.equal(doc().querySelector<HTMLElement>("#bashCopy")?.hidden, true, "no fallback box on success");
+  const sid = "sess-capped-30s";
+  const card = await openCardBash(sid, [callOf({ sessionId: sid, capped: true, ms: 30_000, key: "sleep 30", cmd: "sleep 30" })]);
+  const dur = card.querySelector(".card-bash .bash-dur")?.textContent ?? "";
+  assert.equal(dur, "≥ 30 s (hit time limit)", "capped 30 s call");
+  assert.doesNotMatch(dur, /3 min/);
 });
 
-test("copy refused: the text shows in a selected read-only textarea, kept across a re-render", async () => {
+test("the per-session Bash list: a capped run of 10 min reads its own duration, not 3 min", async () => {
   await livePage;
-  stubClipboard(async () => {
-    throw new Error("clipboard refused");
-  });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
-  clickEl(doc().querySelector("#bash button.bash-copy")!);
-  await settle();
-  const box = doc().querySelector<HTMLElement>("#bashCopy")!;
-  assert.equal(box.hidden, false, "fallback box shown");
-  const area = box.querySelector<HTMLTextAreaElement>("textarea");
-  assert.ok(area, "a textarea holds the text");
-  assert.equal(area.readOnly, true);
-  assert.ok(area.value.startsWith("Find out why `npm run gates` is slow."), area.value);
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
-  assert.equal(box.querySelector("textarea")?.value, area.value, "the panel re-render leaves the box alone");
+  const sid = "sess-capped-10m";
+  const card = await openCardBash(sid, [callOf({ sessionId: sid, capped: true, ms: 600_000, key: "npm run long", cmd: "npm run long" })]);
+  const dur = card.querySelector(".card-bash .bash-dur")?.textContent ?? "";
+  assert.equal(dur, "≥ 10 min (hit time limit)", "capped 10 min call");
+  assert.doesNotMatch(dur, /3 min/);
 });
 
-test("no clipboard API: the fallback textarea shows at once", async () => {
+test("the per-session Bash list: a wait call reads 'waiting on <launch>'", async () => {
   await livePage;
-  stubClipboard(undefined);
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload()));
-  clickEl(doc().querySelector("#bash button.bash-copy")!);
-  const box = doc().querySelector<HTMLElement>("#bashCopy")!;
-  assert.equal(box.hidden, false);
-  assert.equal(box.querySelector("textarea")?.readOnly, true);
+  const sid = "sess-wait";
+  const card = await openCardBash(sid, [
+    callOf({ sessionId: sid, kind: "wait", key: "sleep 60", cmd: "sleep 60", waitsOn: "npm run dev", ms: 60_000 }),
+  ]);
+  const where = card.querySelector(".card-bash .bash-where")?.textContent ?? "";
+  assert.equal(where, "main · waiting on npm run dev", "agent and launch the wait is on");
+  assert.equal(card.querySelector(".card-bash .bash-dur")?.textContent, "1 min", "wait duration");
 });
 
-test("the unattributed group renders after the script groups, with its wait total and an explanation only", async () => {
+test("the per-session Bash list: command text is escaped, markup in a key or command shows as text", async () => {
   await livePage;
-  const unattributed = groupOf(UNATTRIBUTED, { count: 0, runMs: 0, waitMs: 600_000, totalMs: 600_000, p50: 0, p90: 0, max: 0, errors: 0 });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload({ groups: [unattributed, groupOf("npm run gates")] })));
-  const rows = doc().querySelectorAll<HTMLElement>("#bash .bash-group");
-  assert.equal(rows.length, 2);
-  assert.equal(rows[0]?.classList.contains("bash-unattributed"), false, "script first");
-  const last = rows[1]!;
-  assert.equal(last.classList.contains("bash-unattributed"), true, "unattributed last");
-  assert.ok(last.textContent?.includes("waiting that couldn't be tied to a script"));
-  assert.equal(last.textContent?.includes("runs"), false, "no run count");
-  assert.equal(last.textContent?.includes("p50"), false, "no percentiles");
-  assert.equal(last.querySelectorAll("button.bash-copy").length, 0);
-});
-
-test("bars scale to the largest script; the unattributed bar is clamped to full width", async () => {
-  await livePage;
-  // script max 180 s; unattributed 900 s would be 500% of that without the clamp
-  const unattributed = groupOf(UNATTRIBUTED, { count: 0, runMs: 0, waitMs: 900_000, totalMs: 900_000, p50: 0, p90: 0, max: 0, errors: 0 });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload({ groups: [groupOf("npm run gates"), unattributed] })));
-  const rows = doc().querySelectorAll<HTMLElement>("#bash .bash-group");
-  assert.equal(rows[0]?.querySelector("i.bash-seg-run")?.getAttribute("style"), "width:66.67%");
-  assert.equal(rows[0]?.querySelector("i.bash-seg-wait")?.getAttribute("style"), "width:33.33%");
-  assert.equal(rows[1]?.querySelector("i.bash-seg-wait")?.getAttribute("style"), "width:100.00%");
-});
-
-test("copy buttons still carry the snapshot index when the unattributed group is listed first", async () => {
-  await livePage;
-  const unattributed = groupOf(UNATTRIBUTED, { count: 0, runMs: 0, waitMs: 60_000, totalMs: 60_000 });
-  push(snapshotWith([sessionRow("sess-a", "Session A")], bashPayload({ groups: [unattributed, groupOf("npm test")] })));
-  assert.equal(doc().querySelector("#bash button.bash-copy")?.getAttribute("data-copy-group"), "1");
+  const sid = "sess-escape";
+  const evil = "<img src=x onerror=1>";
+  const card = await openCardBash(sid, [callOf({ sessionId: sid, key: evil, cmd: evil })]);
+  const list = card.querySelector<HTMLElement>(".card-bash")!;
+  assert.equal(list.querySelector("img"), null, "no element was created");
+  assert.ok(list.innerHTML.includes("&lt;img src=x onerror=1&gt;"), "escaped in the markup");
+  assert.equal(list.querySelector(".bash-ckey")?.textContent, evil, "key shown as text");
+  assert.equal(list.querySelector(".bash-cmd")?.getAttribute("title"), evil, "full command in the title");
+  assert.equal(list.querySelector(".bash-where")?.textContent, "main", "session and agent text");
 });
