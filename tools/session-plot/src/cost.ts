@@ -38,10 +38,11 @@ function hasKey(obj: object, key: string): boolean {
 // Match an exact id or a dated snapshot. Claude also uses suffixed ids for variants of a model.
 export function priceFor(model: string): ModelPrice | null {
   const models = PRICING.models;
-  if (hasKey(models, model)) return models[model];
-  const stripped = model.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, "");
-  if (stripped !== model && hasKey(models, stripped)) return models[stripped];
-  if (model.startsWith("gpt-")) return null;
+  const normalized = model.startsWith("gpt-") ? model.replace(/\[1m\]$/i, "") : model;
+  if (hasKey(models, normalized)) return models[normalized];
+  const stripped = normalized.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, "");
+  if (stripped !== normalized && hasKey(models, stripped)) return models[stripped];
+  if (normalized.startsWith("gpt-")) return null;
   let best: string | null = null;
   for (const key of Object.keys(models)) {
     if (model.startsWith(key) && (best === null || key.length > best.length)) best = key;

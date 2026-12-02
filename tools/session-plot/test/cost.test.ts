@@ -3,6 +3,25 @@ import assert from "node:assert/strict";
 import pricing from "../pricing.json" with { type: "json" };
 import { cacheSplit, fmtOutPerUsd, outPerUsd, priceFor, turnCost } from "../src/cost";
 
+test("GPT [1m] suffixes retain base and dated-snapshot pricing", () => {
+  for (const model of ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]) {
+    assert.equal(priceFor(`${model}[1m]`), priceFor(model));
+  }
+  assert.equal(priceFor("gpt-5.4-2026-03-05[1m]")?.in, 2.5);
+  assert.equal(priceFor("gpt-unknown[1m]"), null);
+
+  const usage = { input_tokens: 1000, output_tokens: 1000 };
+  const base = turnCost("gpt-6.2-sol", usage);
+  const suffixed = turnCost("gpt-6.2-sol[1m]", usage);
+  assert.equal(suffixed.unpriced, false);
+  near(suffixed.usd, base.usd);
+
+  const sol = models["gpt-6.2-sol"];
+  assert.ok(sol.longPrompt);
+  near(turnCost("gpt-6.2-sol[1m]", { input_tokens: 272000 }).usd, (272000 * sol.in) / M);
+  near(turnCost("gpt-6.2-sol[1m]", { input_tokens: 272001 }).usd, (272001 * sol.longPrompt.in) / M);
+});
+
 test("outPerUsd divides output tokens by list-price dollars", () => {
   const v = outPerUsd(764805, 16.97);
   assert.ok(v !== null && Math.abs(v - 45068.06) < 0.01, String(v));
