@@ -45,6 +45,13 @@ first, at most 10 (the page sorts and caps again). The page fetches it when the 
 on each snapshot and every 5 s while open, at most once per 3 s per session. The open state is
 kept in localStorage under `session-plot.bashOpen`.
 
+The `▸ tasks` list is drawn as a DAG (`layoutTaskDag` in `src/taskdag.ts`). A task that blocks
+others sits in a column to the left of the tasks it blocks, and each blocker edge is dashed
+when its blocker is completed. The card scrolls horizontally inside itself when the graph is
+wider than the card. In-progress claims from task-gate (`~/.claude/hooks/state/task-gate/<session>.json`)
+are overlaid on the list, so executor work that is running shows as in progress, including
+ad-hoc executor work that has no task file.
+
 The live index reads each transcript from the 24 h window once at startup, then only the
 bytes appended since the last read. It watches `~/.claude/projects` with `fs.watch`
 (recursive) and falls back to a 2 s poll if that is unavailable. Snapshots are recomputed
@@ -97,6 +104,16 @@ The server listens on `127.0.0.1` at port 4395, or at `PORT` when set. It answer
 requests whose `Host` header is `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`
 (DNS-rebinding guard); other hosts get 403.
 
+**LAN mode is opt-in.** Start the server with `--lan` (or `SESSION_PLOT_LAN=1`) to bind
+`0.0.0.0` instead of loopback. In that mode it also accepts this machine's hostname and its
+non-internal IPv4 addresses as `Host` values, bare or with the port (the `lanNames` function
+in `src/host.ts`). These names are computed once at startup, so after a network change (a new
+IP address) restart the server. The default stays loopback only.
+
+> **Warning:** LAN mode exposes session data (prompts, transcripts and tasks) to everyone on
+> the local network who can reach the port. Use it only on a network you trust, and do not
+> port-forward it.
+
 ## Layout
 
 - `src/parse.ts`: transcript parsing (Node only). Dedupes assistant turns by `message.id`,
@@ -112,6 +129,7 @@ requests whose `Host` header is `127.0.0.1:<port>`, `localhost:<port>` or `[::1]
 - `src/branches.ts`: pure lane layout for the Branches panel (`branchLanes`).
   The `/live` branch graph shows only the last 8 h; older activity is clipped at the left edge.
 - `src/livepage.ts`: browser client for `/live`.
+- `src/taskdag.ts`: pure layout for the `/live` task DAG (`layoutTaskDag`).
 - `src/bundle.ts`: esbuild bundling of the browser clients.
 - `server.ts`: HTTP server on port 4395 (`/api/sessions`, `/api/session/:id`,
   `/api/live`, `/api/live/stream`, `/api/live/bash`, `/`, `/main.js`, `/live`, `/live.js`).
