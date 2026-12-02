@@ -29,7 +29,8 @@ The proxy is the third-party project [raine/claude-code-proxy](https://github.co
 | systemd user unit | `~/.config/systemd/user/claude-code-proxy.service` (not enabled; `claude-gpt` starts it on demand) |
 | Launcher | `claude-gpt` (this directory) |
 | Generated Claude settings | `~/.local/state/claude-local/claude-gpt.settings.json` (rewritten on every launch) |
-| Model map | main and opus: `gpt-6.2-sol[1m]`; sonnet: `gpt-6.1-terra[1m]`; haiku, small-fast and subagents: `gpt-6-luna[1m]` |
+| Model map | main and opus alias: `gpt-6.2-sol[1m]`; sonnet alias: `gpt-6.1-terra[1m]`; haiku and small-fast aliases: `gpt-6-luna[1m]`; executor and review roles use Claude Code's `haiku` and `opus` aliases, respectively |
+| Effort | launcher-generated Claude settings request `high`; the proxy service's `CCP_CODEX_EFFORT=high` selects upstream Codex effort (CLI effort and actual proxy effort are separate controls) |
 | Compact window | 272000 tokens |
 
 Run `claude-code-proxy models` for the models the logged-in account can use. If an ID above is missing, override it (see Knobs).
@@ -113,7 +114,23 @@ ln -sfn "$PWD/tools/gpt-backend/claude-gpt" ~/.local/bin/claude-gpt
 ln -sfn "$PWD/tools/local-llm/claude-anthropic" ~/.local/bin/claude-anthropic
 ```
 
-Expect no output. Do **not** `systemctl --user enable` the unit (it has no `[Install]` section on purpose); `claude-gpt` starts it when `/healthz` does not answer. The unit runs `%h/.local/bin/claude-code-proxy serve --no-monitor` with `CCP_BIND_ADDRESS=127.0.0.1`, so step 1 must have used that path.
+Expect no output. Do **not** `systemctl --user enable` the unit (it has no `[Install]` section on purpose); `claude-gpt` starts it when `/healthz` does not answer. The unit runs `%h/.local/bin/claude-code-proxy serve --no-monitor` with `CCP_BIND_ADDRESS=127.0.0.1` and `CCP_CODEX_EFFORT=high`, so step 1 must have used that path. The service environment sets the upstream Codex effort; it is independent of Claude Code's launcher `effortLevel` setting.
+
+Replacing the unit does not change an already-running service. If the proxy is active, first verify that no session or request depends on it; only when safe, apply the new unit with `systemctl --user daemon-reload` and `systemctl --user restart claude-code-proxy.service`. Do not stop or restart a service blindly while it may be serving a session.
+
+For an upgrade from an existing install, run from this checkout to replace the unit and refresh the launcher link:
+
+```
+cp tools/gpt-backend/claude-code-proxy.service ~/.config/systemd/user/claude-code-proxy.service
+ln -sfn "$PWD/tools/gpt-backend/claude-gpt" ~/.local/bin/claude-gpt
+systemctl --user daemon-reload
+# Only after confirming the proxy is idle and safe to restart:
+systemctl --user restart claude-code-proxy.service
+# Then start a fresh session:
+claude-gpt
+```
+
+Skip the restart command if it is not safe to interrupt the service; the new unit environment applies when it next starts.
 
 `tools/local-llm/setup.sh` also creates the `claude-gpt` symlink, but it first requires Ollama and a pulled local model (it is written for `claude-local`). On a machine without Ollama, use the `ln` lines above.
 
@@ -146,13 +163,19 @@ claude-code-proxy monitor       # live dashboard of proxy requests
 systemctl --user stop claude-code-proxy.service    # stop the proxy
 ```
 
+Start a **fresh Claude Code session** with `claude-gpt` after changing the launcher or unit; a session already running with another launcher keeps its existing settings. The proxy is used only by processes started through `claude-gpt` in GPT mode. Plain `claude` and `claude-anthropic` continue to use their existing backend; do not point global settings at the proxy.
+
 Knobs (environment variables, all optional):
 
 - `GPT_MODEL_MAIN`, `GPT_MODEL_SONNET`, `GPT_MODEL_SMALL`: override the model IDs. **Keep the `[1m]` suffix**: it is a Claude Code compaction hint (the proxy strips it before sending upstream). Without it Claude Code assumes a 200k context window for unknown model IDs and compacts too early.
 - `GPT_COMPACT_WINDOW`: auto-compact threshold, default 272000.
 - `GPT_PROXY_PORT`: default 18765. This moves only the **client side**: claude-gpt's health check and URL, and the `gpt` classification in `claude-kill-bg.sh`. It does not change where the proxy listens. `claude-code-proxy serve --help` has `--port <PORT>` (it shows no default; this guide's facts table gives 18765), and the unit from step 3 does not pass it. For another port, edit your copy in `~/.config/systemd/user/` so `ExecStart` ends with `serve --no-monitor --port <PORT>`, run `systemctl --user daemon-reload`, restart the proxy, and set `GPT_PROXY_PORT` to the same number. Keep `CCP_BIND_ADDRESS=127.0.0.1`.
 - `CLAUDE_LOCAL_KILL=yes|no|ask`: what to do with stale background processes (below). Default `ask`, which refuses without a terminal.
-- `CLAUDE_GPT_DIRECT=1`: also exports `CLAUDE_LOCAL=1`, which tells the dot-claude harness to work directly (no executor/task rules, if the harness config exempts `CLAUDE_LOCAL`; see `exempt_env` in the repo README). Without it the harness rules stay on, and because every alias maps to a GPT model, "haiku" executors and "opus" reviewers all run on GPT.
+The generated Claude settings request launcher effort `high`. Separately, the service exports `CCP_CODEX_EFFORT=high` to select upstream Codex effort; this proxy-side control is independent of Claude Code's CLI effort setting.
+
+With normal harness rules enabled, Claude Code's `opus` and `haiku` aliases route review/diagnosis roles to Sol and executor roles to Luna via `ANTHROPIC_DEFAULT_OPUS_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL`; sonnet stays Terra. Both `CLAUDE_CODE_SUBAGENT_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` are deliberately empty in the launcher environment and generated settings, preventing the installed harness's fallback Haiku pin from overriding role aliases.
+
+`CLAUDE_GPT_DIRECT=1` also exports `CLAUDE_LOCAL=1`, which tells the dot-claude harness to work directly (no executor/task rules, if the harness config exempts `CLAUDE_LOCAL`; see `exempt_env` in the repo README). Without it, the harness rules stay on.
 
 ## Sticky daemon (read before running `claude-gpt` from a session)
 
@@ -184,7 +207,7 @@ With `CLAUDE_LOCAL_KILL=no` a stale daemon keeps its old settings, so new backgr
 | `claude-code-proxy did not become healthy` | Same checks; read `journalctl --user -u claude-code-proxy.service -n 30` and the proxy log. |
 | Request fails and the proxy log shows an upstream auth error | The login expired or was revoked. Ask the human to repeat step 2. |
 | Session compacts far too early | A model ID lost its `[1m]` suffix (a `GPT_MODEL_*` override). |
-| A subagent still shows a Claude model | The generated settings file is stale or `claude` was not started through `claude-gpt`. Check `jq .env.CLAUDE_CODE_SUBAGENT_MODEL ~/.local/state/claude-local/claude-gpt.settings.json` (expect `gpt-6-luna[1m]`). |
+| A subagent still shows a Claude model | The generated settings file is stale or `claude` was not started through `claude-gpt`. Start a fresh `claude-gpt` session and verify `jq '.env | {ANTHROPIC_DEFAULT_OPUS_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL, CLAUDE_CODE_SUBAGENT_MODEL, CLAUDE_CODE_SUBAGENT_MODEL_FORCE}' ~/.local/state/claude-local/claude-gpt.settings.json`: expect Sol and Luna GPT IDs for the aliases and empty strings for both subagent pins. |
 | `found N stale daemon-tree Claude process(es)` | See "Sticky daemon". |
 
 ## Other platforms
