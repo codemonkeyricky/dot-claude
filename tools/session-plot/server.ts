@@ -5,13 +5,18 @@ import { fileURLToPath } from "node:url";
 import { listSessions, parseSession, SessionNotFoundError } from "./src/parse";
 import { bundleClient, bundleLive } from "./src/bundle";
 import { LiveIndex, type LiveUpdate } from "./src/live";
-import { isAllowedHost } from "./src/host";
+import { isAllowedHost, lanNames } from "./src/host";
 import { isValidSessionId, readSessionTasks } from "./src/livetasks";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const HOST = "127.0.0.1";
 const envPort = Number(process.env.PORT);
 const PORT = Number.isInteger(envPort) && envPort > 0 && envPort < 65536 ? envPort : 4395;
+// Opt-in LAN mode (--lan or SESSION_PLOT_LAN=1). Off by default: bind loopback only.
+const LAN = process.argv.includes("--lan") || process.env.SESSION_PLOT_LAN === "1";
+const BIND = LAN ? "0.0.0.0" : HOST;
+// Computed once at startup; empty when LAN mode is off.
+const LAN_NAMES: string[] = LAN ? lanNames() : [];
 
 // One index for the process; it watches ~/.claude/projects and keeps itself current.
 const live = new LiveIndex();
@@ -63,7 +68,7 @@ function streamLive(req: IncomingMessage, res: ServerResponse): void {
 const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
   try {
     // DNS rebinding: refuse any Host that is not the loopback address on our port, before routing.
-    if (!isAllowedHost(req.headers.host, PORT)) {
+    if (!isAllowedHost(req.headers.host, PORT, LAN_NAMES)) {
       return send(res, 403, "forbidden: bad host\n", "text/plain; charset=utf-8");
     }
     if (req.method !== "GET" && req.method !== "HEAD") {
@@ -151,6 +156,16 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`session-plot listening on http://${HOST}:${PORT}`);
+server.listen(PORT, BIND, () => {
+  if (!LAN) {
+    console.log(`session-plot listening on http://${HOST}:${PORT}`);
+    return;
+  }
+  console.log(`session-plot listening on http://${BIND}:${PORT} (LAN mode)`);
+  for (const name of LAN_NAMES) {
+    console.log(`  reachable at http://${name}:${PORT}`);
+  }
+  console.log(
+    "WARNING: LAN mode is on. Session data (prompts, transcripts, tasks) is now exposed to your local network.",
+  );
 });
