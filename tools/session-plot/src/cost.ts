@@ -35,12 +35,13 @@ function hasKey(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
-// Exact key, then the id without a trailing -YYYYMMDD date, then the longest key that prefixes the id.
+// Match an exact id or a dated snapshot. Claude also uses suffixed ids for variants of a model.
 export function priceFor(model: string): ModelPrice | null {
   const models = PRICING.models;
   if (hasKey(models, model)) return models[model];
-  const stripped = model.replace(/-\d{8}$/, "");
+  const stripped = model.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, "");
   if (stripped !== model && hasKey(models, stripped)) return models[stripped];
+  if (model.startsWith("gpt-")) return null;
   let best: string | null = null;
   for (const key of Object.keys(models)) {
     if (model.startsWith(key) && (best === null || key.length > best.length)) best = key;

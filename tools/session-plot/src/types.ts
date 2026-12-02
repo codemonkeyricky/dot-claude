@@ -25,6 +25,7 @@ export interface Series {
 
 export interface SessionData {
   id: string;
+  source?: "codex"; // omitted for Claude Code
   title: string;
   main: Series;
   subagents: Series[]; // sorted by spawn
@@ -35,6 +36,7 @@ export interface SessionData {
 
 export interface SessionSummary {
   id: string;
+  source?: "codex";
   projectDir: string;
   title: string;
   mtime: number;
@@ -86,11 +88,13 @@ export interface LiveModelShare {
 
 export interface LiveSession {
   id: string;
+  source?: "codex";
   projectDir: string;
   title: string;
   lastActivity: number; // epoch ms
   mainModel?: string;
   mainCtx: number; // latest main turn context (0 when no main turns)
+  mainContextWindow?: number; // reported by Codex
   mainPeakCtx: number;
   mainTurns: number;
   costToday: number;
@@ -207,7 +211,7 @@ export interface LiveBashStats {
   totalMs: number; // sum of groups totalMs
 }
 
-// One Claude Code task (~/.claude/tasks/<sessionId>/<n>.json), as served by /api/live/tasks.
+// A Claude Code task or Codex checklist step served by /api/live/tasks.
 export interface LiveTask {
   id: string;
   subject: string;
@@ -215,5 +219,5 @@ export interface LiveTask {
   status: string;
   owner?: string;
   blockedBy: string[];
-  updatedMs: number; // file mtime, epoch ms
+  updatedMs: number; // epoch ms
 }

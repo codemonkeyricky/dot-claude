@@ -1,11 +1,15 @@
-// Node-only: reads Claude Code session transcripts from ~/.claude/projects.
+// Node-only: assemble session plots from Claude Code transcripts and Codex rollouts.
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { CODEX_DIR, CodexCatalog, CodexTranscript, codexFirstPrompt, type CodexSession } from "./codex";
 import { turnCost } from "./cost";
+import { num, parseLine, readHeadLines, type Obj } from "./jsonl";
 import type { Kind, Point, Series, SessionData, SessionSummary } from "./types";
 
+export { num, parseLine, type Obj } from "./jsonl";
 export const PROJECTS_DIR = join(homedir(), ".claude", "projects");
+const codexCatalog = new CodexCatalog(CODEX_DIR);
 
 const EXECUTORS = new Set([
   "qorvax-tel",
@@ -30,8 +34,6 @@ export class SessionNotFoundError extends Error {
   }
 }
 
-export type Obj = Record<string, any>;
-
 interface Turn {
   t: number;
   ctx: number;
@@ -41,6 +43,12 @@ interface Turn {
   model?: string;
 }
 
+interface UsageSample {
+  id: string;
+  model: string;
+  usage: Obj;
+}
+
 interface Transcript {
   turns: Turn[];
   firstTs?: number;
@@ -48,6 +56,7 @@ interface Transcript {
   compactTs: number[];
   toolUseTs: Map<string, number>;
   customTitle?: string; // last custom-title record in the whole transcript
+  sample?: UsageSample;
 }
 
 // One subagent transcript and its sidecar files, as read from disk (or built in tests).
@@ -69,47 +78,11 @@ export interface ParseStats {
 export interface ParseResult {
   data: SessionData;
   stats: ParseStats;
-}
-
-export function parseLine(line: string): Obj | null {
-  const s = line.trim();
-  if (!s) return null;
-  try {
-    const v: unknown = JSON.parse(s);
-    return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : null;
-  } catch {
-    return null;
-  }
-}
-
-export function num(v: unknown): number {
-  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+  sample?: UsageSample;
 }
 
 function readLines(file: string): string[] {
   return readFileSync(file, "utf8").split("\n");
-}
-
-// Reads only enough of the file to get the first n lines (for fast listing).
-function readHeadLines(file: string, n: number): string[] {
-  const fd = openSync(file, "r");
-  try {
-    const chunks: Buffer[] = [];
-    let pos = 0;
-    let newlines = 0;
-    for (;;) {
-      const buf = Buffer.alloc(256 * 1024);
-      const got = readSync(fd, buf, 0, buf.length, pos);
-      if (got === 0) break;
-      chunks.push(buf.subarray(0, got));
-      pos += got;
-      for (let i = 0; i < got; i++) if (buf[i] === 10) newlines++;
-      if (newlines >= n) break;
-    }
-    return Buffer.concat(chunks).toString("utf8").split("\n").slice(0, n);
-  } finally {
-    closeSync(fd);
-  }
 }
 
 // One byte at `pos`, or -1 when there is none.
@@ -210,7 +183,7 @@ export function titleOf(custom: string | undefined, summary: string | undefined,
 }
 
 function findSessionFile(id: string): { projectDir: string; file: string } | null {
-  if (!/^[A-Za-z0-9-]+$/.test(id) || !existsSync(PROJECTS_DIR)) return null;
+  if (!existsSync(PROJECTS_DIR)) return null;
   let best: { projectDir: string; file: string; mtime: number } | null = null;
   for (const dir of readdirSync(PROJECTS_DIR)) {
     const file = join(PROJECTS_DIR, dir, `${id}.jsonl`);
@@ -221,7 +194,7 @@ function findSessionFile(id: string): { projectDir: string; file: string } | nul
   return best ? { projectDir: best.projectDir, file: best.file } : null;
 }
 
-export function listSessions(): SessionSummary[] {
+function listClaudeSessions(): SessionSummary[] {
   const out: SessionSummary[] = [];
   if (!existsSync(PROJECTS_DIR)) return out;
   for (const dir of readdirSync(PROJECTS_DIR)) {
@@ -257,8 +230,39 @@ export function listSessions(): SessionSummary[] {
       });
     }
   }
-  out.sort((a, b) => b.mtime - a.mtime);
   return out;
+}
+
+export function listSessions(): SessionSummary[] {
+  const out = listClaudeSessions();
+  for (const { main, subs, title } of codexCatalog.scan().values()) {
+    try {
+      out.push({
+        id: main.id,
+        source: "codex",
+        projectDir: main.cwd,
+        title: title ?? titleOf(undefined, undefined, codexFirstPrompt(main.path)),
+        mtime: subs.reduce((latest, sub) => Math.max(latest, sub.stat.mtimeMs), main.stat.mtimeMs),
+        sizeBytes: main.stat.size,
+        subagentCount: subs.length,
+      });
+    } catch {
+      // The rollout may have moved while building the picker.
+    }
+  }
+  return out.sort((a, b) => b.mtime - a.mtime);
+}
+
+function turnOf(t: number, model: string | undefined, usage: Obj): Turn {
+  const cost = turnCost(model, usage);
+  return {
+    t,
+    ctx: num(usage.input_tokens) + num(usage.cache_creation_input_tokens) + num(usage.cache_read_input_tokens),
+    out: num(usage.output_tokens),
+    cost: cost.usd,
+    unpriced: cost.unpriced,
+    model,
+  };
 }
 
 function parseTranscript(lines: string[]): Transcript {
@@ -311,20 +315,14 @@ function parseTranscript(lines: string[]): Transcript {
   });
 
   const turns: Turn[] = [];
-  for (const v of byMsg.values()) {
-    const u = v.usage;
-    const cost = turnCost(v.model, u);
-    turns.push({
-      t: v.t,
-      ctx: num(u.input_tokens) + num(u.cache_creation_input_tokens) + num(u.cache_read_input_tokens),
-      out: num(u.output_tokens),
-      cost: cost.usd,
-      unpriced: cost.unpriced,
-      model: v.model,
-    });
+  let sample: UsageSample | undefined;
+  for (const [id, { t, model, usage }] of byMsg) {
+    const turn = turnOf(t, model, usage);
+    turns.push(turn);
+    if (model && !model.startsWith("<") && !turn.unpriced) sample = { id, model, usage };
   }
   turns.sort((a, b) => a.t - b.t);
-  return { turns, firstTs, lastTs, compactTs, toolUseTs, customTitle };
+  return { turns, firstTs, lastTs, compactTs, toolUseTs, customTitle, sample };
 }
 
 // Merge compaction markers within 120 s of each other into one event (earliest timestamp).
@@ -415,9 +413,14 @@ function classify(agentType: string | undefined, forkedSkill: boolean): Kind {
   return "other";
 }
 
-export function parseSessionDetailed(id: string): ParseResult {
+export function parseSessionDetailed(id: string, catalog = codexCatalog): ParseResult {
+  if (!/^[A-Za-z0-9-]+$/.test(id)) throw new SessionNotFoundError(id);
   const found = findSessionFile(id);
-  if (!found) throw new SessionNotFoundError(id);
+  if (!found) {
+    const session = catalog.scan().get(id);
+    if (!session) throw new SessionNotFoundError(id);
+    return assembleCodexSession(session);
+  }
 
   const mainLines = readLines(found.file);
   const subDir = join(PROJECTS_DIR, found.projectDir, id, "subagents");
@@ -440,6 +443,61 @@ export function parseSessionDetailed(id: string): ParseResult {
     }
   }
   return assembleSession(id, mainLines, subInputs);
+}
+
+function readCodexRollout(path: string) {
+  const decoder = new CodexTranscript();
+  const byId = new Map<string, Turn>();
+  const compactions: number[] = [];
+  let start = Infinity;
+  let end = 0;
+  let sample: UsageSample | undefined;
+  for (const line of readLines(path)) {
+    const o = parseLine(line);
+    if (!o) continue;
+    const usage = decoder.push(o);
+    const t = typeof o.timestamp === "string" ? Date.parse(o.timestamp) : NaN;
+    if (!Number.isFinite(t)) continue;
+    start = Math.min(start, t);
+    end = Math.max(end, t);
+    if (decoder.compacted) compactions.push(t);
+    if (usage) {
+      const turn = turnOf(byId.get(usage.id)?.t ?? t, usage.model, usage.usage);
+      byId.set(usage.id, turn);
+      if (usage.model && !turn.unpriced) sample = { ...usage, model: usage.model };
+    }
+  }
+  return {
+    decoder,
+    start: Number.isFinite(start) ? start : 0,
+    end,
+    compactions,
+    sample,
+    turns: [...byId.values()].sort((a, b) => a.t - b.t),
+  };
+}
+
+function assembleCodexSession(session: CodexSession): ParseResult {
+  const main = readCodexRollout(session.main.path);
+  const subs = session.subs.map((rollout) => ({ rollout, ...readCodexRollout(rollout.path) }));
+  const mainSeries = buildSeries({ id: "main", label: "main", kind: "main", ...main });
+  const subagents = subs.map(({ rollout, start, end, turns }) => buildSeries({
+    id: rollout.id,
+    label: rollout.label,
+    kind: "other",
+    agentType: rollout.agentType,
+    spawn: start || undefined,
+    start,
+    end,
+    turns,
+  }));
+  const title = titleOf(session.title ?? main.decoder.title, undefined, main.decoder.firstUser);
+  return finishSession(
+    { id: session.main.id, title, source: "codex", main: mainSeries, subagents, compactions: main.compactions },
+    [main.turns, ...subs.map((s) => s.turns)],
+    { spawnFromToolUse: 0, spawnFallback: subagents.length },
+    main.sample,
+  );
 }
 
 // Builds the session data from already-read transcript lines. Pure: no file access.
@@ -492,34 +550,46 @@ export function assembleSession(id: string, mainLines: string[], subInputs: Suba
     subTurns.push(sub.turns);
   }
 
-  subagents.sort((a, b) => (a.spawn ?? a.start) - (b.spawn ?? b.start));
+  return finishSession(
+    { id, title, main: mainSeries, subagents, compactions: main.compactTs },
+    [main.turns, ...subTurns],
+    { spawnFromToolUse, spawnFallback },
+    main.sample,
+  );
+}
 
+function finishSession(
+  data: Omit<SessionData, "totalCostUsd" | "unpricedModels">,
+  seriesTurns: Turn[][],
+  spawn: Pick<ParseStats, "spawnFromToolUse" | "spawnFallback">,
+  sample: UsageSample | undefined,
+): ParseResult {
+  const { main, subagents } = data;
+  subagents.sort((a, b) => (a.spawn ?? a.start) - (b.spawn ?? b.start));
   const kinds: Record<Kind, number> = { main: 0, executor: 0, reviewer: 0, "skill-fork": 0, other: 0 };
   kinds.main++;
   for (const s of subagents) kinds[s.kind]++;
 
   // Cost bookkeeping across main and all subagents (per-model totals need the turn model ids).
   const unpriced = new Set<string>();
-  const costByModel: Record<string, number> = {};
-  for (const turns of [main.turns, ...subTurns]) {
+  const costByModel = new Map<string, number>();
+  for (const turns of seriesTurns) {
     for (const t of turns) {
       if (t.unpriced && t.model) unpriced.add(t.model);
       const key = t.model ?? "(none)";
-      costByModel[key] = (costByModel[key] ?? 0) + t.cost;
+      costByModel.set(key, (costByModel.get(key) ?? 0) + t.cost);
     }
   }
 
   return {
     data: {
-      id,
-      title,
-      main: mainSeries,
-      subagents,
-      compactions: mergeMarkers(main.compactTs),
-      totalCostUsd: mainSeries.costUsd + subagents.reduce((acc, s) => acc + s.costUsd, 0),
+      ...data,
+      compactions: mergeMarkers(data.compactions),
+      totalCostUsd: main.costUsd + subagents.reduce((acc, s) => acc + s.costUsd, 0),
       unpricedModels: [...unpriced].sort(),
     },
-    stats: { spawnFromToolUse, spawnFallback, kinds, costByModel },
+    stats: { ...spawn, kinds, costByModel: Object.fromEntries(costByModel) },
+    sample,
   };
 }
 
