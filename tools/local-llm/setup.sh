@@ -54,6 +54,8 @@ ln -sfn "$DIR/claude-local" "$HOME/.local/bin/claude-local"
 echo "ok: $HOME/.local/bin/claude-local -> $DIR/claude-local"
 ln -sfn "$DIR/claude-anthropic" "$HOME/.local/bin/claude-anthropic"
 echo "ok: $HOME/.local/bin/claude-anthropic -> $DIR/claude-anthropic"
+ln -sfn "$DIR/claude-gpt" "$HOME/.local/bin/claude-gpt"
+echo "ok: $HOME/.local/bin/claude-gpt -> $DIR/claude-gpt"
 
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) echo "ok: ~/.local/bin is on PATH" ;;

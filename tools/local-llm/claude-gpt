@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Run Claude Code on OpenAI models through your ChatGPT subscription, via claude-code-proxy
+# (https://github.com/raine/claude-code-proxy). Normal `claude` and `claude-anthropic` are not affected.
+# Usage: claude-gpt [claude args...]
+# Env: CLAUDE_GPT_DIRECT=1   also export CLAUDE_LOCAL=1 (harness exempt: work directly, no executor/task rules)
+#      CLAUDE_LOCAL_KILL=yes|no|ask   stale background-daemon cleanup, same knob as claude-local
+#      GPT_MODEL_MAIN / GPT_MODEL_SONNET / GPT_MODEL_SMALL   override the model IDs (keep the [1m] suffix)
+# One-time login (separate from the Codex CLI login): claude-code-proxy codex auth login
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=config.sh
+source "$DIR/config.sh"
+
+GPT_PROXY_PORT="${GPT_PROXY_PORT:-18765}"
+GPT_PROXY_URL="http://127.0.0.1:$GPT_PROXY_PORT"
+GPT_PROXY_UNIT="claude-code-proxy.service"
+GPT_AUTH_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-code-proxy/codex/auth.json"
+# [1m] is a Claude Code compaction hint (the proxy strips it before sending upstream); without it Claude Code
+# assumes a 200k window for unknown model IDs.
+GPT_MODEL_MAIN="${GPT_MODEL_MAIN:-gpt-6.2-sol[1m]}"
+GPT_MODEL_SONNET="${GPT_MODEL_SONNET:-gpt-6.1-terra[1m]}"
+GPT_MODEL_SMALL="${GPT_MODEL_SMALL:-gpt-6-luna[1m]}"
+GPT_COMPACT_WINDOW="${GPT_COMPACT_WINDOW:-272000}"
+
+# The settings JSON is built by a heredoc, so quotes and backslashes would break it.
+if [[ ! "$GPT_COMPACT_WINDOW" =~ ^[1-9][0-9]*$ ]]; then
+  echo "GPT_COMPACT_WINDOW must be a positive integer, got: $GPT_COMPACT_WINDOW" >&2
+  exit 2
+fi
+for v in GPT_MODEL_MAIN GPT_MODEL_SONNET GPT_MODEL_SMALL GPT_PROXY_URL; do
+  case "${!v}" in
+    *\"*|*\\*) echo "$v must not contain a double quote or backslash, got: ${!v}" >&2; exit 2 ;;
+  esac
+done
+
+if [[ ! -s "$GPT_AUTH_FILE" ]]; then
+  echo "claude-code-proxy is not logged in (missing $GPT_AUTH_FILE). Run: claude-code-proxy codex auth login" >&2
+  exit 1
+fi
+
+# Start the proxy on demand. The listener does not check auth headers; the unit binds 127.0.0.1 only.
+healthy() { curl -fsS --max-time 2 "$GPT_PROXY_URL/healthz" >/dev/null 2>&1; }
+if ! healthy; then
+  if ! systemctl --user start "$GPT_PROXY_UNIT" 2>/dev/null; then
+    echo "could not start $GPT_PROXY_UNIT (systemctl --user status $GPT_PROXY_UNIT)" >&2
+    exit 1
+  fi
+  for _ in $(seq 1 20); do healthy && break; sleep 0.5; done
+  healthy || { echo "claude-code-proxy did not become healthy at $GPT_PROXY_URL/healthz" >&2; exit 1; }
+fi
+
+export ANTHROPIC_BASE_URL="$GPT_PROXY_URL"
+export ANTHROPIC_AUTH_TOKEN=unused
+export ANTHROPIC_API_KEY=""
+export ANTHROPIC_MODEL="$GPT_MODEL_MAIN"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="$GPT_MODEL_MAIN"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="$GPT_MODEL_SONNET"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$GPT_MODEL_SMALL"
+export ANTHROPIC_SMALL_FAST_MODEL="$GPT_MODEL_SMALL"
+export CLAUDE_CODE_SUBAGENT_MODEL="$GPT_MODEL_SMALL"
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$GPT_COMPACT_WINDOW"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1
+export DISABLE_TELEMETRY=1
+# Router variables from a claude-route or claude-hybrid shell must not leak into a GPT session.
+unset CLAUDE_ROUTER LOCAL_DISPATCH CLAUDE_ROUTE_ACTIVE
+strip_dispatch_header  # drops x-local-dispatch from ANTHROPIC_CUSTOM_HEADERS, keeps other header lines
+if [[ "${CLAUDE_GPT_DIRECT:-0}" == 1 ]]; then
+  export CLAUDE_LOCAL=1  # local-mode.py reads this to give the work-directly context
+else
+  unset CLAUDE_LOCAL
+fi
+
+# Flag settings outrank user settings, and settings-file env beats shell env, so ~/.claude/settings.json
+# (claude-haiku-5-5 subagent pin, autoCompactWindow 200000) is overridden here. Generated into the state dir.
+SETTINGS="$LOCAL_LLM_STATE_DIR/claude-gpt.settings.json"
+SETTINGS_TMP="$SETTINGS.tmp.$$"
+cat >"$SETTINGS_TMP" <<EOF
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "$GPT_PROXY_URL",
+    "ANTHROPIC_AUTH_TOKEN": "unused",
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_MODEL": "$GPT_MODEL_MAIN",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "$GPT_MODEL_MAIN",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "$GPT_MODEL_SONNET",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "$GPT_MODEL_SMALL",
+    "ANTHROPIC_SMALL_FAST_MODEL": "$GPT_MODEL_SMALL",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "$GPT_MODEL_SMALL",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "$GPT_COMPACT_WINDOW",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
+    "DISABLE_TELEMETRY": "1"
+  },
+  "autoCompactWindow": $GPT_COMPACT_WINDOW,
+  "model": "$GPT_MODEL_MAIN"
+}
+EOF
+if command -v jq >/dev/null 2>&1; then
+  jq empty "$SETTINGS_TMP" || { echo "generated settings are not valid JSON: $SETTINGS_TMP" >&2; rm -f "$SETTINGS_TMP"; exit 1; }
+fi
+mv -f "$SETTINGS_TMP" "$SETTINGS"
+
+# Background Claude processes keep their settings, so stop daemon-tree processes started in another mode.
+# CLAUDE_LOCAL_KILL=yes kills without asking, =no skips the cleanup, unset asks (refuses without a terminal).
+MODE_FILE="$LOCAL_LLM_STATE_DIR/.mode"
+KILL="$DIR/claude-kill-bg.sh"
+n="$("$KILL" --stale-for gpt --count)"
+if [[ "$n" -gt 0 ]]; then
+  echo "found $n stale daemon-tree Claude process(es) (daemon not in gpt mode)" >&2
+  case "${CLAUDE_LOCAL_KILL:-ask}" in
+    yes) "$KILL" --stale-for gpt --yes || true ;;
+    no) echo "skipping background-process cleanup (CLAUDE_LOCAL_KILL=no)" >&2 ;;
+    *) "$KILL" --stale-for gpt || echo "background Claude processes left running" >&2 ;;
+  esac
+fi
+echo gpt >"$MODE_FILE"  # informational only; the cleanup no longer depends on it
+
+exec claude --settings "$SETTINGS" "$@"

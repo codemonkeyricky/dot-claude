@@ -1,0 +1,13 @@
+[Unit]
+Description=claude-code-proxy (Claude Code -> ChatGPT Codex backend)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/claude-code-proxy serve --no-monitor
+# The listener accepts requests without checking Authorization / x-api-key: keep it on loopback.
+Environment=CCP_BIND_ADDRESS=127.0.0.1
+Restart=on-failure
+RestartSec=3
+
+# Not enabled on purpose: claude-gpt starts it on demand (systemctl --user start claude-code-proxy.service).
