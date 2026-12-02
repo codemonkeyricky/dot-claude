@@ -389,6 +389,57 @@ test("a model seen only today gets its own colour; existing colours stay; the le
   assert.equal(second.get("claude-haiku-today"), todayColour, "today-only colour kept");
 });
 
+test("Sol, Terra, and Luna keep distinct live colors across legend, marks, cards, and theme tokens", async () => {
+  await loaded;
+  const models = ["gpt-6.2-sol[1m]", "gpt-6.1-terra", "gpt-6-luna", "prefix-gpt-6.2-sol-suffix"];
+  const tokens = { cost: 1, out: 1, in: 1, cacheWrite: 0, cacheRead: 0 };
+  const byModel = Object.fromEntries(models.map((model) => [model, tokens]));
+  const parts = models.map((model) => ({ model, cost: 1, tokens: { in: 1, cacheWrite: 0, cacheRead: 0, out: 1 } }));
+  const liveSession = { ...session("codex-colors", 5_000), byModel: parts };
+  push({ ...snapshot([liveSession]), perMinute: [{ t: T0 - 60_000, byModel }] });
+
+  const expected = new Map([
+    ["gpt-6.2-sol[1m]", "--model-sol"],
+    ["gpt-6.1-terra", "--model-terra"],
+    ["gpt-6-luna", "--model-luna"],
+    ["prefix-gpt-6.2-sol-suffix", "--model-other"],
+  ]);
+  const legend = legendColours();
+  for (const [model, token] of expected) {
+    assert.equal(legend.get(model), `background:var(${token})`, `${model} legend swatch`);
+    const seg = [...w.document.querySelectorAll<SVGElement>(".chart .seg")]
+      .find((mark) => mark.querySelector("title")?.textContent?.includes(` ${model} `));
+    assert.equal(seg?.getAttribute("style"), `fill:var(${token})`, `${model} chart mark`);
+    const cardSeg = [...w.document.querySelectorAll<HTMLElement>(`.card[data-id="codex-colors"] .share-seg`)]
+      .find((mark) => mark.getAttribute("aria-label")?.startsWith(model));
+    assert.ok(cardSeg?.getAttribute("style")?.includes(`background:var(${token})`), `${model} card mark`);
+  }
+
+  const block = (selector: string): string => {
+    const start = html.indexOf(selector);
+    assert.notEqual(start, -1, `${selector} CSS selector exists`);
+    const open = html.indexOf("{", start);
+    return html.slice(open + 1, html.indexOf("}", open));
+  };
+  const token = (css: string, name: string): string => {
+    const value = css.split(`--${name}:`)[1]?.match(/#[0-9a-f]+/i)?.[0];
+    assert.ok(value, `--${name} is defined`);
+    return value;
+  };
+  const themes = [
+    [block(":root {"), { sol: "#a07300", terra: "#176b37", luna: "#d84a9f" }],
+    [block(':root:not([data-theme="light"])'), { sol: "#b08a27", terra: "#287a49", luna: "#c05b96" }],
+    [block(':root[data-theme="dark"]'), { sol: "#b08a27", terra: "#287a49", luna: "#c05b96" }],
+  ] as const;
+  for (const [css, values] of themes) {
+    assert.equal(token(css, "model-sol"), values.sol);
+    assert.equal(token(css, "model-terra"), values.terra);
+    assert.equal(token(css, "model-luna"), values.luna);
+  }
+  assert.equal(legend.get("claude-opus-lh"), "background:var(--model-opus)", "existing Claude family color stays");
+  assert.equal(legend.get("claude-haiku-today"), "background:var(--model-haiku)", "Haiku teal stays distinct");
+});
+
 test("a row with branches renders the branch graph, one path per branch, and the agentic share", async () => {
   await loaded;
   const branches: LiveSession["branches"] = {
@@ -475,6 +526,20 @@ test("the context column shows main context as a percentage, with the token coun
   const ctx = w.document.querySelector<HTMLElement>(`.card[data-id="t2"] .ctxrow .mono`)!;
   assert.equal(ctx.textContent, "65%");
   assert.equal(ctx.getAttribute("title"), "130k of 200k context used");
+});
+
+test("a Codex card uses its reported context window and offers tasks and Bash", async () => {
+  await loaded;
+  const codex: LiveSession = { ...session("codex-card", 1_000), source: "codex",
+    mainModel: "gpt-6.2-sol", mainCtx: 240000, mainContextWindow: 480000 };
+  push(snapshot([codex]));
+  const card = w.document.querySelector<HTMLElement>('.card[data-id="codex-card"]')!;
+  assert.match(card.querySelector(".card-meta")?.textContent ?? "", /Codex · .*2 requests/);
+  assert.equal(card.querySelector(".ctxrow .mono")?.textContent, "50%");
+  assert.equal(card.querySelector(".ctxrow .mono")?.getAttribute("title"), "240k of 480k context used");
+  assert.equal(card.querySelector(".card-link")?.getAttribute("href"), "/?session=codex-card&live=1");
+  assert.ok(card.querySelector(".tasks-toggle"));
+  assert.ok(card.querySelector(".bash-row-toggle"));
 });
 
 test("turn and subagent counts sit in the meta line, not the context column", async () => {

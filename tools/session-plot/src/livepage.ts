@@ -10,12 +10,16 @@ import { layoutTaskDag } from "./taskdag";
 
 const CTX_LIMIT = 200_000;
 const LIVE_SEC = 120;
-// Fixed model-family colours: the first family whose key is a substring of the model name wins.
-const FAMILIES: [string, string][] = [
-  ["fable", "--model-fable"],
-  ["opus", "--model-opus"],
-  ["sonnet", "--model-sonnet"],
-  ["haiku", "--model-haiku"],
+// Fixed model-family colours: the first matching family wins. Codex model IDs are exact
+// (optionally suffixed with [1m]); Claude keeps its existing substring-based family matching.
+const FAMILIES: { key: string; color: string; exact?: boolean }[] = [
+  { key: "fable", color: "--model-fable" },
+  { key: "opus", color: "--model-opus" },
+  { key: "sonnet", color: "--model-sonnet" },
+  { key: "haiku", color: "--model-haiku" },
+  { key: "gpt-6.2-sol", color: "--model-sol", exact: true },
+  { key: "gpt-6.1-terra", color: "--model-terra", exact: true },
+  { key: "gpt-6-luna", color: "--model-luna", exact: true },
 ];
 const USD_STEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
 const TOKEN_STEPS = [
@@ -134,15 +138,20 @@ function niceStep(span: number, maxTicks: number, steps: number[]): number {
   return steps[steps.length - 1];
 }
 
-function familyRank(model: string): number {
+function familyIndex(model: string): number {
   const lower = model.toLowerCase();
-  const i = FAMILIES.findIndex(([key]) => lower.includes(key));
+  const withoutTier = lower.endsWith("[1m]") ? lower.slice(0, -4) : lower;
+  return FAMILIES.findIndex(({ key, exact }) => (exact ? withoutTier === key : lower.includes(key)));
+}
+
+function familyRank(model: string): number {
+  const i = familyIndex(model);
   return i < 0 ? FAMILIES.length : i;
 }
 
 function colorOf(model: string): string {
-  const hit = FAMILIES.find(([key]) => model.toLowerCase().includes(key));
-  return `var(${hit ? hit[1] : "--model-other"})`;
+  const i = familyIndex(model);
+  return `var(${i < 0 ? "--model-other" : FAMILIES[i].color})`;
 }
 
 function loadTokenKind(): TokenKind {
@@ -660,7 +669,8 @@ function branchRatio(x: LiveSession): string {
   const agentic = branchModel(b);
   const agenticColor = agentic ? colorOf(agentic) : "var(--muted)";
   const talkColor = x.mainModel ? colorOf(x.mainModel) : "var(--grid)";
-  const title = `${b.agenticTurns} of ${b.mainTurns} main turns ran while subagents were working`;
+  const unit = x.source === "codex" ? "requests" : "turns";
+  const title = `${b.agenticTurns} of ${b.mainTurns} main ${unit} ran while subagents were working`;
   return (
     `<span class="br-ratio" title="${esc(title)}"><i style="width:${share.p}%;background:${agenticColor}"></i>` +
     `<i style="width:${share.q}%;background:${talkColor}"></i></span>`
@@ -904,9 +914,13 @@ function bashRowBlock(id: string, s: LiveSnapshot): string {
 }
 
 function cardHtml(x: LiveSession, now: number, s: LiveSnapshot): string {
+  const codex = x.source === "codex";
   const hasMain = x.mainTurns > 0;
-  const pct = Math.min(100, (x.mainCtx / CTX_LIMIT) * 100);
-  const level = x.mainCtx > 185_000 ? " red" : x.mainCtx > 150_000 ? " amber" : "";
+  const limit = codex ? x.mainContextWindow : CTX_LIMIT;
+  const pct = limit ? Math.min(100, (x.mainCtx / limit) * 100) : 0;
+  const level = pct > 92.5 ? " red" : pct > 75 ? " amber" : "";
+  const ctxText = hasMain ? limit ? `${Math.round(pct)}%` : kTok(x.mainCtx) : "—";
+  const ctxTip = hasMain && limit ? ` title="${kTok(x.mainCtx)} of ${kTok(limit)} context used"` : "";
   // The gauge is filled with the main model's colour; without a main model it keeps the CSS default.
   const gaugeStyle = `width:${pct.toFixed(1)}%` + (x.mainModel ? `;background:${colorOf(x.mainModel)}` : "");
   const subs = x.activeSubagents
@@ -917,7 +931,7 @@ function cardHtml(x: LiveSession, now: number, s: LiveSnapshot): string {
         `<span class="mono">${tokShort(tokensOf(a.tokens, tokenKind))} tok</span></li>`,
     )
     .join("");
-  const counts = `${x.mainTurns} turns · ${x.subagentCount} subagents`;
+  const counts = `${x.mainTurns} ${codex ? "requests" : "turns"} · ${x.subagentCount} subagents`;
   // Two stacked bars: cost and tokens (of the selected kind), each split by model with the
   // same colours as the per-minute charts. Their segment sums equal costToday and tokToday.
   const tokTotal = tokensOf(x.tokToday, tokenKind);
@@ -951,13 +965,11 @@ function cardHtml(x: LiveSession, now: number, s: LiveSnapshot): string {
       : `<button type="button" class="subs-toggle" aria-expanded="${String(subsOn)}">` +
         `${subsOn ? "▾" : "▸"} ${nSubs} active subagent${nSubs === 1 ? "" : "s"}</button>`;
   const subsBlock = subsOn ? `<div class="card-subs"><ul class="subs">${subs}</ul></div>` : "";
-  // The task toggle is always shown; the full task list is a full-width row under the card.
   const tasksOn = tasksOpen.has(x.id);
   const tasksToggle =
     `<button type="button" class="tasks-toggle" aria-expanded="${String(tasksOn)}">` +
     `${tasksOn ? "▾" : "▸"} tasks</button>`;
   const tasksPanel = tasksOn ? tasksBlock(x.id) : "";
-  // The bash toggle is always shown, right after the tasks toggle; its list is a full-width row below the tasks.
   const bashRowOn = bashRowOpen.has(x.id);
   const bashToggle =
     `<button type="button" class="bash-row-toggle" aria-expanded="${String(bashRowOn)}">` +
@@ -970,14 +982,14 @@ function cardHtml(x: LiveSession, now: number, s: LiveSnapshot): string {
     `<span class="dot" aria-hidden="true"></span>` +
     `<div class="card-main">` +
     `<a class="card-link" href="/?session=${encodeURIComponent(x.id)}&amp;live=1"><span class="ctitle" title="${esc(x.title)}">${esc(x.title)}</span></a>` +
-    `<div class="muted small card-meta">${esc(x.projectDir)} · <span class="ago"></span> · ${esc(counts)}</div>` +
+    `<div class="muted small card-meta">${codex ? "Codex · " : ""}${x.projectDir ? `${esc(x.projectDir)} · ` : ""}<span class="ago"></span> · ${esc(counts)}</div>` +
     `<div class="card-toggles">${tasksToggle}${bashToggle}${toggle}</div>` +
     `</div>` +
     branchesBlock(x, now) +
     `<div class="card-ctx">` +
     `<div class="ctxrow"><span title="${esc(modelFull)}">${esc(modelShort)}</span>` +
-    `<span class="mono${level}"${hasMain ? ` title="${kTok(x.mainCtx)} of 200k context used"` : ""}>${hasMain ? `${Math.round(pct)}%` : "—"}</span></div>` +
-    `<div class="gauge"><i style="${gaugeStyle}"></i></div>` +
+    `<span class="mono${level}"${ctxTip}>${ctxText}</span></div>` +
+    (limit ? `<div class="gauge"><i style="${gaugeStyle}"></i></div>` : "") +
     `</div>` +
     `<div class="card-figs">${figures}<div class="card-bars">${bars}</div></div>` +
     subsBlock +

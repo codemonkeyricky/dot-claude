@@ -435,6 +435,33 @@ export function normalizeKey(cmd: string): string {
   return analyze(String(cmd ?? "")).key;
 }
 
+export function loggedShellSpan(
+  meta: BashPairMeta,
+  call: { cmd: string; cwd: string | null; end: number; ms: number; isError: boolean; capped: boolean },
+): BashSpan {
+  const { cmd, cwd, end, ms, isError, capped } = call;
+  return {
+    sessionId: meta.sessionId,
+    agentId: meta.agentId,
+    sub: meta.agentId !== null,
+    transcript: meta.transcript ?? null,
+    start: end - ms,
+    end,
+    ms,
+    cmd: cmd.slice(0, CMD_MAX),
+    cmdFull: cmd.slice(0, EXAMPLE_CMD_MAX),
+    cmdTruncated: cmd.length > EXAMPLE_CMD_MAX,
+    cwd,
+    key: normalizeKey(cmd),
+    isError,
+    capped,
+    bg: false,
+    gap: false,
+    kind: "run",
+    waitsOn: null,
+  };
+}
+
 // Wrapper `timeout N` limits (ms) found anywhere in the command.
 function wrapperTimeoutsMs(cmd: string): number[] {
   try {

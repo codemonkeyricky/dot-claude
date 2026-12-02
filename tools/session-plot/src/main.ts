@@ -383,7 +383,7 @@ function renderTable(d: SessionData): void {
   const rows = [d.main, ...d.subagents];
   const head =
     `<tr><th>Label</th><th>Kind</th><th>Model</th><th>Spawn</th><th>Duration</th>` +
-    `<th class="n">Turns</th><th class="n">Peak ctx (k)</th><th class="n">Output (k)</th><th class="n">Cost $</th><th class="n">Out/$</th></tr>`;
+    `<th class="n">${d.source === "codex" ? "Requests" : "Turns"}</th><th class="n">Peak ctx (k)</th><th class="n">Output (k)</th><th class="n">Cost $</th><th class="n">Out/$</th></tr>`;
   const body = rows
     .map(
       (s) =>
@@ -411,7 +411,7 @@ function tipHtml(s: Series): string {
   if (s.spawn !== undefined) lines.push(`spawn: ${hhmmss(s.spawn)}`);
   lines.push(`${hhmmss(s.start)} – ${hhmmss(s.end)}`);
   lines.push(`duration: ${dur(s.end - s.start)}`);
-  lines.push(`turns: ${s.turns} · peak ctx: ${kTok(s.peakCtx)}k · output: ${kTok(s.outputTokens)}k`);
+  lines.push(`${current?.source === "codex" ? "requests" : "turns"}: ${s.turns} · peak ctx: ${kTok(s.peakCtx)}k · output: ${kTok(s.outputTokens)}k`);
   lines.push(`cost: ${usd(s.costUsd)} (API list price)`);
   lines.push(`out/$: ${fmtOutPerUsd(outPerUsd(s.outputTokens, s.costUsd))}`);
   return lines.join("<br>");
@@ -483,14 +483,15 @@ function renderSession(d: SessionData): void {
   current = d;
   seriesById.clear();
   for (const s of [d.main, ...d.subagents]) seriesById.set(s.id, s);
-  $<HTMLElement>("subtitle").textContent = `${d.title} · ${d.id}`;
+  $<HTMLElement>("subtitle").textContent = `${d.title} · ${d.source === "codex" ? "Codex · " : ""}${d.id}`;
   renderLegend();
   renderChart(d);
   renderTable(d);
   const totalOut = d.main.outputTokens + d.subagents.reduce((a, s) => a + s.outputTokens, 0);
-  const unpriced =d.unpricedModels.length > 0 ? ` · unpriced: ${d.unpricedModels.join(", ")}` : "";
+  const unpriced = d.unpricedModels.length > 0 ? ` · unpriced: ${d.unpricedModels.join(", ")}` : "";
+  const unit = d.source === "codex" ? "requests" : "turns";
   setStatus(
-    `${d.subagents.length} subagents · ${d.compactions.length} compactions · ${d.main.turns} main turns · ` +
+    `${d.subagents.length} subagents · ${d.compactions.length} compactions · ${d.main.turns} main ${unit} · ` +
       `${usd(d.totalCostUsd)} total (API list price) · ${fmtOutPerUsd(outPerUsd(totalOut, d.totalCostUsd))} out/$${unpriced}`,
   );
   restoreHover();
@@ -569,7 +570,8 @@ function startLive(): void {
 
 function sessionOptionLabel(s: SessionSummary): string {
   const date = new Date(s.mtime).toLocaleDateString();
-  return `${shorten(s.title, 70)} · ${s.id.slice(0, 8)} · ${s.subagentCount} sub · ${date}`;
+  const source = s.source === "codex" ? "Codex" : "Claude Code";
+  return `${shorten(s.title, 70)} · ${source} · ${s.id.slice(0, 8)} · ${s.subagentCount} sub · ${date}`;
 }
 
 async function start(): Promise<void> {
@@ -587,7 +589,7 @@ async function start(): Promise<void> {
 
   const list = await getJson<SessionSummary[]>("/api/sessions");
   if (list.length === 0) {
-    setStatus("No sessions found under ~/.claude/projects.");
+    setStatus("No Claude Code or Codex sessions found.");
     return;
   }
   const sel = $<HTMLSelectElement>("session");

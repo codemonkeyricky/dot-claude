@@ -2,7 +2,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { listSessions, parseSession, SessionNotFoundError } from "./src/parse";
+import { CODEX_DIR } from "./src/codex";
+import { listSessions, parseSession, PROJECTS_DIR, SessionNotFoundError } from "./src/parse";
 import { bundleClient, bundleLive } from "./src/bundle";
 import { LiveIndex, type LiveUpdate } from "./src/live";
 import { isAllowedHost, lanNames } from "./src/host";
@@ -18,8 +19,7 @@ const BIND = LAN ? "0.0.0.0" : HOST;
 // Computed once at startup; empty when LAN mode is off.
 const LAN_NAMES: string[] = LAN ? lanNames() : [];
 
-// One index for the process; it watches ~/.claude/projects and keeps itself current.
-const live = new LiveIndex();
+const live = new LiveIndex(PROJECTS_DIR, CODEX_DIR);
 console.log(
   `live index: first snapshot in ${live.firstSnapshotMs.toFixed(0)} ms ` +
     `(${live.sessionCount()} sessions, ${live.fileCount()} transcript files, last 7 d)`,
@@ -106,7 +106,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       if (session === null || !isValidSessionId(session)) {
         return sendJson(res, 400, { error: "bad or missing session id" });
       }
-      const tasks = readSessionTasks(session);
+      const tasks = live.codexTasks(session) ?? readSessionTasks(session);
       if (tasks === null) return sendJson(res, 400, { error: "bad or missing session id" });
       return sendJson(res, 200, { tasks });
     }

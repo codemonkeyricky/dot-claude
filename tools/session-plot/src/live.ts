@@ -1,6 +1,6 @@
-// Node-only: live index over Claude Code transcripts.
+// Node-only: live index over Claude Code transcripts and Codex rollouts.
 // Each file is read once at start, then only the bytes appended since the last read.
-// fs.watch (recursive) drives the updates; a 2 s poll is the fallback when it is unavailable.
+// Claude Code changes come from fs.watch (or polling). Codex rollouts are polled every 2 s.
 import { EventEmitter } from "node:events";
 import {
   closeSync,
@@ -14,6 +14,8 @@ import {
   type Stats,
 } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
+import { CodexCatalog, CodexTranscript } from "./codex";
+import { CodexActivity } from "./codexactivity";
 import { turnCost } from "./cost";
 import {
   buildLiveBashStats,
@@ -33,9 +35,10 @@ import {
   subagentLabel,
   titleOf,
   userText,
+  type Obj,
 } from "./parse";
 import { buildLiveBranches, type BranchSource } from "./livebranches";
-import type { LiveMinute, LiveModelShare, LiveSession, LiveSnapshot, LiveSubagent, LiveTokens, TokenSplit } from "./types";
+import type { LiveMinute, LiveModelShare, LiveSession, LiveSnapshot, LiveSubagent, LiveTask, LiveTokens, TokenSplit } from "./types";
 
 const MINUTE = 60_000;
 const HOUR = 3_600_000;
@@ -90,11 +93,10 @@ interface Last {
   ctx: number;
 }
 
-interface FileState {
+interface FileState extends Locator {
   path: string;
-  projectDir: string;
-  sessionId: string;
-  agentId: string | null; // null for the main transcript
+  codex?: CodexTranscript;
+  codexActivity?: CodexActivity;
   dev: number; // device and inode at the last read: a different pair means the file was replaced
   ino: number;
   mtime: number; // epoch ms at the last read
@@ -116,13 +118,14 @@ interface FileState {
   summary?: string;
   firstUser?: string;
   label: string;
-  agentType?: string;
   metaLoaded: boolean;
 }
 
 interface SessionRec {
   id: string;
   projectDir: string;
+  source?: "codex";
+  title?: string; // from Codex's session index
   main: FileState | null;
   subs: Map<string, FileState>;
 }
@@ -135,7 +138,14 @@ export interface LiveUpdate {
 interface Locator {
   projectDir: string;
   sessionId: string;
-  agentId: string | null;
+  agentId: string | null; // null for the main transcript
+  source?: "codex";
+  label?: string;
+  agentType?: string;
+}
+
+function sessionKey(loc: Locator): string {
+  return loc.source === "codex" ? `codex:${loc.sessionId}` : `${loc.projectDir}/${loc.sessionId}`;
 }
 
 // True when the error means the file or its directory is no longer there.
@@ -187,16 +197,23 @@ export class LiveIndex extends EventEmitter {
   private lastEmit = 0;
   private watcher: FSWatcher | null = null;
   private poller: NodeJS.Timeout | null = null;
+  private readonly codexCatalog?: CodexCatalog;
+  private readonly codexPoller?: NodeJS.Timeout;
   private idleTimer: NodeJS.Timeout | null = null;
   private latest: LiveSnapshot;
   // Per session, the longest Bash calls, from the same compute() pass as latest (never in the snapshot).
   private bashTopBySession = new Map<string, BashCall[]>();
 
-  constructor(root: string = PROJECTS_DIR) {
+  constructor(root: string = PROJECTS_DIR, codexHome?: string) {
     super();
     // One SSE subscriber per open tab; the default limit of 10 would warn with more tabs.
     this.setMaxListeners(0);
     this.root = root;
+    if (codexHome) {
+      this.codexCatalog = new CodexCatalog(codexHome);
+      this.codexPoller = setInterval(() => this.noteChanged(this.walkCodex(Date.now() - RETAIN)), POLL_MS);
+      this.codexPoller.unref();
+    }
     const t0 = performance.now();
     // Start watching before the scan so nothing written during the scan is missed.
     this.startWatching();
@@ -215,6 +232,11 @@ export class LiveIndex extends EventEmitter {
   // The longest Bash calls of one session (at most 10) as of the latest recomputed snapshot; [] when none.
   bashTop(sessionId: string): BashCall[] {
     return [...(this.bashTopBySession.get(sessionId) ?? [])];
+  }
+
+  codexTasks(sessionId: string): LiveTask[] | undefined {
+    const session = this.sessions.get(`codex:${sessionId}`);
+    return session ? session.main?.codexActivity?.tasks ?? [] : undefined;
   }
 
   fileCount(): number {
@@ -248,6 +270,7 @@ export class LiveIndex extends EventEmitter {
     this.watcher?.close();
     this.watcher = null;
     if (this.poller) clearInterval(this.poller);
+    if (this.codexPoller) clearInterval(this.codexPoller);
     this.poller = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
@@ -270,7 +293,7 @@ export class LiveIndex extends EventEmitter {
     if (this.poller) return;
     this.watcher?.close();
     this.watcher = null;
-    this.poller = setInterval(() => this.noteChanged(this.walk(Date.now() - RETAIN)), POLL_MS);
+    this.poller = setInterval(() => this.noteChanged(this.walkClaude(Date.now() - RETAIN)), POLL_MS);
   }
 
   private onWatch(filename: string | Buffer | null): void {
@@ -344,7 +367,7 @@ export class LiveIndex extends EventEmitter {
   // Drops the state of one file that was deleted or replaced under us, and its session once empty.
   private forget(st: FileState): void {
     this.files.delete(st.path);
-    const key = `${st.projectDir}/${st.sessionId}`;
+    const key = sessionKey(st);
     const sess = this.sessions.get(key);
     if (!sess) return;
     if (st.agentId === null) {
@@ -359,14 +382,18 @@ export class LiveIndex extends EventEmitter {
   // unless the session has a recently changed subagent (then its main transcript is read too).
   // Returns the session ids whose state changed.
   private walk(cutoff: number): string[] {
+    return [...this.walkClaude(cutoff), ...this.walkCodex(cutoff)];
+  }
+
+  private walkClaude(cutoff: number): string[] {
     const changed = new Set<string>();
     // Every transcript the scan lists. A tracked file that is not listed any more was deleted.
     const listed = new Set<string>();
-    let dirs: string[];
+    let dirs: string[] = [];
     try {
       dirs = readdirSync(this.root);
     } catch {
-      return [];
+      // The Claude Code directory may not exist yet.
     }
     for (const projectDir of dirs) {
       const pdir = join(this.root, projectDir);
@@ -408,7 +435,53 @@ export class LiveIndex extends EventEmitter {
     }
     // Forget tracked files the scan no longer lists (deleted, or their project directory went away).
     for (const [path, st] of [...this.files]) {
-      if (listed.has(path)) continue;
+      if (st.codex || listed.has(path)) continue;
+      this.forget(st);
+      changed.add(st.sessionId);
+    }
+    return [...changed];
+  }
+
+  private walkCodex(cutoff: number): string[] {
+    if (!this.codexCatalog) return [];
+    const changed = new Set<string>();
+    const listed = new Set<string>();
+    for (const { main, subs, title } of this.codexCatalog.scan().values()) {
+      const rollouts = [main, ...subs];
+      if (!rollouts.some((r) => r.stat.mtimeMs >= cutoff || this.files.has(r.path))) continue;
+      for (const rollout of rollouts) {
+        listed.add(rollout.path);
+        const loc: Locator = {
+          source: "codex",
+          projectDir: main.cwd,
+          sessionId: main.id,
+          agentId: rollout === main ? null : rollout.id,
+          label: rollout === main ? undefined : rollout.label,
+          agentType: rollout.agentType,
+        };
+        const previous = this.files.get(rollout.path);
+        if (previous && (previous.sessionId !== loc.sessionId || previous.agentId !== loc.agentId)) {
+          this.forget(previous);
+          changed.add(previous.sessionId);
+        }
+        const id = this.ingestPath(rollout.path, loc, rollout.stat);
+        if (id) changed.add(id);
+        const file = this.files.get(rollout.path);
+        if (file && loc.agentId && (file.label !== loc.label || file.agentType !== loc.agentType)) {
+          file.label = rollout.label;
+          file.agentType = rollout.agentType;
+          changed.add(file.sessionId);
+        }
+      }
+      const session = this.sessions.get(`codex:${main.id}`);
+      if (session && (session.title !== title || session.projectDir !== main.cwd)) {
+        session.title = title;
+        session.projectDir = main.cwd;
+        changed.add(main.id);
+      }
+    }
+    for (const [path, st] of this.files) {
+      if (!st.codex || listed.has(path)) continue;
       this.forget(st);
       changed.add(st.sessionId);
     }
@@ -425,12 +498,11 @@ export class LiveIndex extends EventEmitter {
 
   // Reads new bytes of one transcript. Returns its session id when state changed, else null.
   // A file that is gone (or changes shape under the read) has its state dropped, not an error.
-  private ingestPath(path: string): string | null {
-    const loc = locate(this.root, path);
+  private ingestPath(path: string, loc = locate(this.root, path), knownStat?: Stats): string | null {
     if (!loc) return null;
     let stat: Stats;
     try {
-      stat = statSync(path);
+      stat = knownStat ?? statSync(path);
     } catch (err) {
       if (!isGoneError(err)) return this.warnOnce(path, err);
       const gone = this.files.get(path);
@@ -466,11 +538,12 @@ export class LiveIndex extends EventEmitter {
   }
 
   private newFile(path: string, loc: Locator, stat: Stats): FileState {
+    const meta = { sessionId: loc.sessionId, agentId: loc.agentId, transcript: path };
     const st: FileState = {
       path,
-      projectDir: loc.projectDir,
-      sessionId: loc.sessionId,
-      agentId: loc.agentId,
+      ...loc,
+      codex: loc.source === "codex" ? new CodexTranscript() : undefined,
+      codexActivity: loc.source === "codex" ? new CodexActivity(meta) : undefined,
       dev: stat.dev,
       ino: stat.ino,
       mtime: stat.mtimeMs,
@@ -485,17 +558,17 @@ export class LiveIndex extends EventEmitter {
       lastActivity: 0,
       firstActivity: 0,
       transcript: path,
-      bash: createBashPairer({ sessionId: loc.sessionId, agentId: loc.agentId, transcript: path }),
+      bash: createBashPairer(meta),
       bashSpans: [],
       anon: 0,
-      label: loc.agentId ?? "main",
-      metaLoaded: loc.agentId === null,
+      label: loc.label ?? loc.agentId ?? "main",
+      metaLoaded: loc.source === "codex" || loc.agentId === null,
     };
     this.files.set(path, st);
-    const key = `${loc.projectDir}/${loc.sessionId}`;
+    const key = sessionKey(loc);
     let sess = this.sessions.get(key);
     if (!sess) {
-      sess = { id: loc.sessionId, projectDir: loc.projectDir, main: null, subs: new Map() };
+      sess = { id: loc.sessionId, projectDir: loc.projectDir, source: loc.source, main: null, subs: new Map() };
       this.sessions.set(key, sess);
     }
     if (loc.agentId === null) sess.main = st;
@@ -523,12 +596,14 @@ export class LiveIndex extends EventEmitter {
       st.last = null;
       st.lastActivity = 0;
       st.firstActivity = 0;
-      st.bash = createBashPairer({ sessionId: st.sessionId, agentId: st.agentId, transcript: st.transcript });
+      st.bash = createBashPairer(st);
       st.bashSpans = [];
       st.anon = 0;
       st.custom = undefined;
       st.summary = undefined;
       st.firstUser = undefined;
+      if (st.codex) st.codex = new CodexTranscript();
+      if (st.codexActivity) st.codexActivity = new CodexActivity(st);
       changed = true;
     }
     if (size === st.offset) return changed;
@@ -563,6 +638,17 @@ export class LiveIndex extends EventEmitter {
 
   private absorb(st: FileState, line: string): void {
     if (line.length === 0) return;
+    if (st.codex) {
+      const o = parseLine(line);
+      if (!o) return;
+      const ts = typeof o.timestamp === "string" ? Date.parse(o.timestamp) : NaN;
+      this.noteActivity(st, ts);
+      const command = st.codexActivity?.push(o, ts);
+      if (command) st.bashSpans.push(command);
+      const sample = st.codex.push(o);
+      if (sample && Number.isFinite(ts)) this.recordUsage(st, sample.id, ts, sample.model, sample.usage);
+      return;
+    }
     const assistant = line.includes('"type":"assistant"');
     const wantsTitle =
       (st.firstUser === undefined && line.includes('"type":"user"')) ||
@@ -582,8 +668,7 @@ export class LiveIndex extends EventEmitter {
       const tsm = /"timestamp":"([^"]+)"/.exec(line);
       ts = tsm ? Date.parse(tsm[1]) : NaN;
     }
-    if (Number.isFinite(ts) && ts > st.lastActivity) st.lastActivity = ts;
-    if (Number.isFinite(ts) && (st.firstActivity === 0 || ts < st.firstActivity)) st.firstActivity = ts;
+    this.noteActivity(st, ts);
     // The parsed object is reused; the pairer parses a string only when the line was not parsed above.
     if (wantsBash) for (const s of st.bash.push(o ?? line)) st.bashSpans.push(s);
 
@@ -609,8 +694,18 @@ export class LiveIndex extends EventEmitter {
 
     // Same message id repeats on several lines: keep the last usage, the first timestamp.
     const key = typeof msg.id === "string" ? msg.id : typeof o.uuid === "string" ? o.uuid : `anon-${st.anon++}`;
+    this.recordUsage(st, key, ts, msg.model, usage);
+  }
+
+  private noteActivity(st: FileState, ts: number): void {
+    if (!Number.isFinite(ts)) return;
+    if (ts > st.lastActivity) st.lastActivity = ts;
+    if (st.firstActivity === 0 || ts < st.firstActivity) st.firstActivity = ts;
+  }
+
+  private recordUsage(st: FileState, key: string, ts: number, modelId: unknown, usage: Obj): void {
     const prev = st.seen.get(key);
-    const model = typeof msg.model === "string" && msg.model ? msg.model : (prev?.model ?? "");
+    const model = typeof modelId === "string" && modelId ? modelId : (prev?.model ?? "");
     const t = prev?.t ?? ts;
     const input = num(usage.input_tokens);
     const cw = num(usage.cache_creation_input_tokens);
@@ -738,13 +833,16 @@ export class LiveIndex extends EventEmitter {
           const idx = Math.floor((m.t - winStart) / MINUTE);
           if (idx >= 0 && idx < WINDOW_MIN) {
             const bucket = perMinute[idx].byModel;
-            const cur: LiveTokens = bucket[m.model] ?? { cost: 0, out: 0, in: 0, cacheWrite: 0, cacheRead: 0 };
+            if (!Object.hasOwn(bucket, m.model)) {
+              const value: LiveTokens = { cost: 0, out: 0, in: 0, cacheWrite: 0, cacheRead: 0 };
+              Object.defineProperty(bucket, m.model, { value, enumerable: true });
+            }
+            const cur = bucket[m.model];
             cur.cost += m.usd;
             cur.out += m.out;
             cur.in += m.in;
             cur.cacheWrite += m.cw;
             cur.cacheRead += m.cr;
-            bucket[m.model] = cur;
           }
         }
       }
@@ -800,8 +898,10 @@ export class LiveIndex extends EventEmitter {
       const titleSrc = sess.main;
       sessions.push({
         id: sess.id,
+        ...(sess.source && { source: sess.source, mainContextWindow: titleSrc?.codex?.contextWindow }),
         projectDir: sess.projectDir,
-        title: titleOf(titleSrc?.custom, titleSrc?.summary, titleSrc?.firstUser),
+        title: titleOf(sess.title ?? titleSrc?.codex?.title ?? titleSrc?.custom,
+          titleSrc?.summary, titleSrc?.codex?.firstUser ?? titleSrc?.firstUser),
         lastActivity,
         mainModel,
         mainCtx,
