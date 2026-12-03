@@ -1,5 +1,13 @@
 # gpt-backend
 
+Use `claude-gpt` to run Claude Code on GPT through your ChatGPT Plus/Pro subscription. To opt into native Claude Haiku for executor calls while keeping the main session on GPT, launch a fresh session from the repository checkout with:
+
+```sh
+CLAUDE_LOCAL_KILL=no tools/gpt-backend/claude-gpt --hybrid
+```
+
+See the [detailed setup and usage guide](GPT-BACKEND.md) for prerequisites, routing details, and safety notes.
+
 `claude-gpt` runs the Claude Code frontend on GPT models through a ChatGPT Plus/Pro subscription, via the [claude-code-proxy](https://github.com/raine/claude-code-proxy) (no API key). The model is remote; nothing runs locally.
 
 Files here:
