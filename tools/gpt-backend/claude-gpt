@@ -18,8 +18,24 @@ LOCAL_LLM_DIR="$(cd "$DIR/../local-llm" && pwd)"
 # shellcheck source=../local-llm/config.sh
 source "$LOCAL_LLM_DIR/config.sh"
 
+HYBRID=0
+if [[ "${1:-}" == --hybrid ]]; then
+  HYBRID=1
+  shift
+fi
+
 GPT_PROXY_PORT="${GPT_PROXY_PORT:-18765}"
+GPT_ROUTER_PORT="${GPT_ROUTER_PORT:-18766}"
 GPT_PROXY_URL="http://127.0.0.1:$GPT_PROXY_PORT"
+GPT_ROUTER_URL="http://127.0.0.1:$GPT_ROUTER_PORT"
+if [[ $HYBRID -eq 1 ]]; then
+  for spec in "GPT_ROUTER_PORT:$GPT_ROUTER_PORT" "GPT_PROXY_PORT:$GPT_PROXY_PORT"; do
+    name="${spec%%:*}"; value="${spec#*:}"
+    [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] && (( value <= 65535 )) || { echo "$name must be an integer from 1 to 65535, got: $value" >&2; exit 2; }
+  done
+  (( GPT_ROUTER_PORT != GPT_PROXY_PORT )) || { echo "GPT_ROUTER_PORT and GPT_PROXY_PORT must differ" >&2; exit 2; }
+  (( GPT_ROUTER_PORT != HYBRID_PORT && GPT_PROXY_PORT != HYBRID_PORT )) || { echo "GPT ports must not collide with HYBRID_PORT ($HYBRID_PORT)" >&2; exit 2; }
+fi
 GPT_PROXY_UNIT="claude-code-proxy.service"
 GPT_AUTH_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-code-proxy/codex/auth.json"
 # [1m] is a Claude Code compaction hint (the proxy strips it before sending upstream); without it Claude Code
@@ -56,14 +72,37 @@ if ! healthy; then
   healthy || { echo "claude-code-proxy did not become healthy at $GPT_PROXY_URL/healthz" >&2; exit 1; }
 fi
 
-export ANTHROPIC_BASE_URL="$GPT_PROXY_URL"
-export ANTHROPIC_AUTH_TOKEN=unused
-export ANTHROPIC_API_KEY=""
-export ANTHROPIC_MODEL="$GPT_MODEL_MAIN"
-export ANTHROPIC_DEFAULT_OPUS_MODEL="$GPT_MODEL_MAIN"
-export ANTHROPIC_DEFAULT_SONNET_MODEL="$GPT_MODEL_SONNET"
-export ANTHROPIC_DEFAULT_HAIKU_MODEL="$GPT_MODEL_SMALL"
-export ANTHROPIC_SMALL_FAST_MODEL="$GPT_MODEL_SMALL"
+if [[ $HYBRID -eq 1 ]]; then
+  GPT_MODEL_HAIKU="claude-haiku-5-5"
+  # Preserve the Claude subscription's OAuth token, but never let gateway credentials
+  # inherited from a prior launcher shadow it.
+  unset ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY
+  export ANTHROPIC_BASE_URL="$GPT_ROUTER_URL"
+  export ANTHROPIC_MODEL="$GPT_MODEL_MAIN"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$GPT_MODEL_MAIN"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$GPT_MODEL_SONNET"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL="$GPT_MODEL_HAIKU"
+  export ANTHROPIC_SMALL_FAST_MODEL="$GPT_MODEL_SMALL"
+  GPT_DIRECT=0
+  GPT_MODE=gpt-hybrid
+  GPT_STALE_FOR=gpt-hybrid
+  GPT_SETTINGS_NAME=claude-gpt-hybrid.settings.json
+  GPT_ROUTER_PORT="$GPT_ROUTER_PORT" GPT_PROXY_PORT="$GPT_PROXY_PORT" "$LOCAL_LLM_DIR/hybrid-proxy.sh" up --quiet --profile gpt
+else
+  GPT_SETTINGS_BASE_URL="$GPT_PROXY_URL"
+  export ANTHROPIC_BASE_URL="$GPT_PROXY_URL"
+  export ANTHROPIC_AUTH_TOKEN=unused
+  export ANTHROPIC_API_KEY=""
+  export ANTHROPIC_MODEL="$GPT_MODEL_MAIN"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$GPT_MODEL_MAIN"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$GPT_MODEL_SONNET"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL="$GPT_MODEL_SMALL"
+  export ANTHROPIC_SMALL_FAST_MODEL="$GPT_MODEL_SMALL"
+  GPT_DIRECT="${CLAUDE_GPT_DIRECT:-0}"
+  GPT_MODE=gpt
+  GPT_STALE_FOR=gpt
+  GPT_SETTINGS_NAME=claude-gpt.settings.json
+fi
 # The harness supplies its own fallback Haiku pin; empty values prevent that from
 # overriding Claude Code's role-alias routing to the configured GPT model IDs.
 export CLAUDE_CODE_SUBAGENT_MODEL=""
@@ -75,17 +114,40 @@ export DISABLE_TELEMETRY=1
 # Router variables from a claude-route or claude-hybrid shell must not leak into a GPT session.
 unset CLAUDE_ROUTER LOCAL_DISPATCH CLAUDE_ROUTE_ACTIVE
 strip_dispatch_header  # drops x-local-dispatch from ANTHROPIC_CUSTOM_HEADERS, keeps other header lines
-if [[ "${CLAUDE_GPT_DIRECT:-0}" == 1 ]]; then
+if [[ $HYBRID -eq 0 && "$GPT_DIRECT" == 1 ]]; then
   export CLAUDE_LOCAL=1  # local-mode.py reads this to give the work-directly context
 else
   unset CLAUDE_LOCAL
 fi
 
-# Flag settings outrank user settings, and settings-file env beats shell env, so ~/.claude/settings.json
-# (claude-haiku-5-5 subagent pin, autoCompactWindow 200000) is overridden here. Generated into the state dir.
-SETTINGS="$LOCAL_LLM_STATE_DIR/claude-gpt.settings.json"
+# Flag settings outrank user settings. Use a separate hybrid file so it never writes
+# gateway credentials into Claude Code's subscription-backed router configuration.
+SETTINGS="$LOCAL_LLM_STATE_DIR/$GPT_SETTINGS_NAME"
 SETTINGS_TMP="$SETTINGS.tmp.$$"
-cat >"$SETTINGS_TMP" <<EOF
+if [[ $HYBRID -eq 1 ]]; then
+  cat >"$SETTINGS_TMP" <<EOF
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "$GPT_ROUTER_URL",
+    "ANTHROPIC_MODEL": "$GPT_MODEL_MAIN",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "$GPT_MODEL_MAIN",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "$GPT_MODEL_SONNET",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "$GPT_MODEL_HAIKU",
+    "ANTHROPIC_SMALL_FAST_MODEL": "$GPT_MODEL_SMALL",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "$GPT_COMPACT_WINDOW",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
+    "DISABLE_TELEMETRY": "1"
+  },
+  "autoCompactWindow": $GPT_COMPACT_WINDOW,
+  "effortLevel": "high",
+  "model": "$GPT_MODEL_MAIN"
+}
+EOF
+else
+  cat >"$SETTINGS_TMP" <<EOF
 {
   "env": {
     "ANTHROPIC_BASE_URL": "$GPT_PROXY_URL",
@@ -108,6 +170,7 @@ cat >"$SETTINGS_TMP" <<EOF
   "model": "$GPT_MODEL_MAIN"
 }
 EOF
+fi
 if command -v jq >/dev/null 2>&1; then
   jq empty "$SETTINGS_TMP" || { echo "generated settings are not valid JSON: $SETTINGS_TMP" >&2; rm -f "$SETTINGS_TMP"; exit 1; }
 fi
@@ -117,15 +180,15 @@ mv -f "$SETTINGS_TMP" "$SETTINGS"
 # CLAUDE_LOCAL_KILL=yes kills without asking, =no skips the cleanup, unset asks (refuses without a terminal).
 MODE_FILE="$LOCAL_LLM_STATE_DIR/.mode"
 KILL="$LOCAL_LLM_DIR/claude-kill-bg.sh"
-n="$("$KILL" --stale-for gpt --count)"
+n="$("$KILL" --stale-for "$GPT_STALE_FOR" --count)"
 if [[ "$n" -gt 0 ]]; then
-  echo "found $n stale daemon-tree Claude process(es) (daemon not in gpt mode)" >&2
+  echo "found $n stale daemon-tree Claude process(es) (daemon not in $GPT_MODE mode)" >&2
   case "${CLAUDE_LOCAL_KILL:-ask}" in
-    yes) "$KILL" --stale-for gpt --yes || true ;;
+    yes) "$KILL" --stale-for "$GPT_STALE_FOR" --yes || true ;;
     no) echo "skipping background-process cleanup (CLAUDE_LOCAL_KILL=no)" >&2 ;;
-    *) "$KILL" --stale-for gpt || echo "background Claude processes left running" >&2 ;;
+    *) "$KILL" --stale-for "$GPT_STALE_FOR" || echo "background Claude processes left running" >&2 ;;
   esac
 fi
-echo gpt >"$MODE_FILE"  # informational only; the cleanup no longer depends on it
+echo "$GPT_MODE" >"$MODE_FILE"  # informational only; the cleanup no longer depends on it
 
 exec claude --settings "$SETTINGS" "$@"

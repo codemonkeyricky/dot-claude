@@ -16,6 +16,26 @@ claude (frontend)  ->  http://127.0.0.1:18765  ->  ChatGPT Codex backend
 
 `claude-gpt` is a wrapper that starts the proxy on demand, points Claude Code at it and maps the model aliases to GPT models. Plain `claude` and `claude-anthropic` are not affected and stay on the Anthropic subscription.
 
+## GPT with native Claude Haiku (opt-in hybrid)
+
+Use `claude-gpt --hybrid` from this checkout to route the main session and Opus-role agents to GPT while sending Haiku-role executor calls directly to Anthropic's Claude Haiku subscription endpoint. It is opt-in: plain `claude-gpt` retains its existing all-GPT routing, and the existing Ollama-backed `claude-hybrid` mode is unchanged. The launcher writes a separate `claude-gpt-hybrid.settings.json`; it does not change global Claude settings. The dedicated router listens on `127.0.0.1:18766`, while the Codex proxy remains on `127.0.0.1:18765`; each has separate process identity and log files. Do not stop or kill either service or existing Claude sessions to start hybrid mode.
+
+Authentication is two separate existing sign-ins, not API keys: Claude Code's saved subscription OAuth session authenticates native Haiku requests, and the Codex proxy's own saved login authenticates GPT requests. If Claude Code needs its subscription sign-in, run `claude-anthropic` and use `/login` there. Do not set Claude API keys or gateway credentials for hybrid mode. The router sends native Haiku requests to official Anthropic, forwarding the Claude bearer OAuth credential and OAuth beta header; it transforms GPT requests to the proxy's Messages API input and strips authorization credentials before forwarding. GPT gateway auth is sourced from the proxy's own Codex login, not Claude Code.
+
+Role map: main session and Opus-role diagnoser/reviewer aliases use `gpt-6.2-sol[1m]` at high effort; Sonnet remains `gpt-6.1-terra[1m]`; Haiku executor alias is real `claude-haiku-5-5` with Claude Code's native Haiku effort setting; unrelated small-fast remains `gpt-6-luna[1m]`. The tracked systemd Codex proxy unit sets `CCP_CODEX_EFFORT=high`, selecting upstream Codex effort independently of Claude Code's generated `effortLevel`. A user-installed unit or environment may override that. Model compaction hints (`[1m]`) and the configured compaction threshold are separate settings; changing either does not change the upstream effort.
+
+### Try hybrid mode
+
+From the repository checkout, start a fresh session:
+
+```
+CLAUDE_LOCAL_KILL=no tools/gpt-backend/claude-gpt --hybrid
+```
+
+The flag is first so it is consumed by the launcher. `CLAUDE_LOCAL_KILL=no` avoids stale-daemon cleanup; do not kill existing sessions. For a smoke check, use a harmless request in a fresh main session, then, if desired, ask the harness to perform an ordinary small task with its Haiku executor role. Verify router status/logs with `tools/local-llm/hybrid-proxy.sh status --profile gpt` and `~/.local/state/claude-local/hybrid-proxy-gpt.log`; verify GPT requests separately with `claude-code-proxy monitor` or `~/.local/state/claude-code-proxy/proxy.log`. The router log identifies the selected backend/model; the proxy monitor's displayed effort is not guaranteed to represent the final effective upstream effort. This is a user-run live smoke test; it may consume subscription quota. No real credential or inference is needed to document or configure the mode.
+
+Hybrid settings use `GPT_ROUTER_PORT` (default 18766) and `GPT_PROXY_PORT` (default 18765), which must differ and not collide with the existing Ollama hybrid port. Router profile controls: `tools/local-llm/hybrid-proxy.sh up|down|status --profile gpt`. The GPT profile has separate PID/log state from the Ollama profile. Do not run `down` against an active router if any session depends on it.
+
 The proxy is the third-party project [raine/claude-code-proxy](https://github.com/raine/claude-code-proxy) (MIT, Rust). Its LLM-oriented docs are at <https://claude-code-proxy.raine.dev/llms.txt>. Tested here with v0.1.50.
 
 ## Facts

@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROXY = os.path.join(HERE, "hybrid-proxy.py")
 LOCAL_MODEL = "qwen3.8:27b"
+JOB_TMP = os.path.join(os.environ.get("CLAUDE_JOB_DIR", tempfile.gettempdir()), "tmp")
+os.makedirs(JOB_TMP, exist_ok=True)
 HAIKU = "claude-haiku-5-5"
 OPUS = "claude-opus-5-5"
 AUTH = "sk-ant-oat01-TEST-OAUTH-TOKEN"
@@ -60,6 +63,7 @@ class Backend:
         self.events = None  # list of byte chunks streamed with a gap; set for the streaming test
         self.release = threading.Event()
         self.gap_ok = None
+        self.redirect_to = None
         backend = self
 
         class H(BaseHTTPRequestHandler):
@@ -75,6 +79,12 @@ class Backend:
                     "method": self.command, "path": self.path, "body": body,
                     "headers": {k.lower(): v for k, v in self.headers.items()},
                 })
+                if backend.redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", backend.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if backend.events is not None:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -107,7 +117,7 @@ class Backend:
 class Proxy:
     def __init__(self, ollama_port, anthropic_port):
         self.port = free_port()
-        self.log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
+        self.log = tempfile.NamedTemporaryFile("w+", suffix=".log", dir=JOB_TMP, delete=False)
         env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
         env.update({
             "HYBRID_PORT": str(self.port),
@@ -424,6 +434,172 @@ class RouterTests(unittest.TestCase):
             self.assertEqual(out["system"][0]["cache_control"], {"type": "ephemeral"})
         finally:
             mod.STRIP_BODY_FIELDS, mod.STRIP_TOOL_TYPES = saved_fields, saved_types
+
+
+class GptProfileTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("hybrid_gpt_profile", PROXY)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+        cls.gpt = Backend("gpt")
+        cls.anthropic = Backend("anthropic-gpt-profile")
+        cls.server = cls.mod.make_server(0, "gpt", gpt_port=cls.gpt.port,
+            gpt_url=f"http://127.0.0.1:{cls.gpt.port}",
+            anthropic_url=f"http://127.0.0.1:{cls.anthropic.port}",
+            gpt_remote_opener=cls.mod._opener(), gpt_local_opener=cls.mod._opener(no_proxy=True))
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.proxy = type("ProxyClient", (), {"port": cls.port,
+            "request": lambda self, method, path, body=None, headers=None: _request(self.port, method, path, body, headers)})()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.gpt.close()
+        cls.anthropic.close()
+
+    def setUp(self):
+        self.gpt.requests.clear()
+        self.anthropic.requests.clear()
+        self.gpt.status = self.anthropic.status = 200
+        self.gpt.reply = self.anthropic.reply = b'{"ok":true}'
+        self.gpt.events = self.anthropic.events = None
+        self.gpt.redirect_to = self.anthropic.redirect_to = None
+
+    def request(self, model, path="/v1/messages", extra_headers=None, body_extra=None):
+        data = {"model": model, "max_tokens": 8, "messages": [], "metadata": {"user_id": "private-user"}}
+        data.update(body_extra or {})
+        headers = {"content-type": "application/json", "anthropic-version": "2023-06-01",
+                   "anthropic-beta": "oauth-2025-04-20,compact-2026-01-12"}
+        headers.update(extra_headers or {})
+        return self.proxy.request("POST", path, json.dumps(data).encode(), headers)
+
+    def test_split_routing_and_credential_isolation(self):
+        status, _, _ = self.request("gpt-6.2-sol[1m]", extra_headers={"authorization": "Bearer local-secret",
+            "cookie": "session=private", "x-extra-secret": "private"}, body_extra={"output_config": {"effort": "medium"}})
+        self.assertEqual(status, 200)
+        sent = self.gpt.requests[-1]
+        body = json.loads(sent["body"])
+        self.assertEqual(body["model"], "gpt-6.2-sol[1m]")
+        self.assertNotIn("metadata", body)
+        self.assertEqual(body["output_config"]["effort"], "high")
+        self.assertNotIn("authorization", sent["headers"])
+        self.assertNotIn("cookie", sent["headers"])
+        self.assertNotIn("x-extra-secret", sent["headers"])
+        self.assertEqual(self.anthropic.requests, [])
+        status, _, _ = self.request("claude-haiku-5-5", extra_headers={"authorization": "Bearer oauth-real-token"},
+                                    body_extra={"output_config": {"effort": "medium"}})
+        self.assertEqual(status, 200)
+        native = self.anthropic.requests[-1]
+        self.assertEqual(native["headers"]["authorization"], "Bearer oauth-real-token")
+        self.assertEqual(json.loads(native["body"])["output_config"]["effort"], "medium")
+        self.assertIn("oauth-2025-04-20", native["headers"]["anthropic-beta"])
+        self.assertEqual(self.gpt.requests.__len__(), 1)
+        count_body = json.dumps({"model": "claude-haiku-5-5", "messages": []}).encode()
+        status, _, _ = self.proxy.request("POST", "/v1/messages/count_tokens?trace=1", count_body,
+            {"content-type": "application/json", "authorization": "Bearer oauth-count-token",
+             "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.anthropic.requests[-1]["path"], "/v1/messages/count_tokens?trace=1")
+        self.assertEqual(self.anthropic.requests[-1]["body"], count_body)
+
+    def test_gpt_plain_and_count_tokens_do_not_gain_effort(self):
+        self.request("gpt-6.1", body_extra={"context_management": {"edits": [{"type": "compact_20260112"}]}})
+        self.assertNotIn("output_config", json.loads(self.gpt.requests[-1]["body"]))
+        self.request("gpt-6.1", "/v1/messages/count_tokens", body_extra={"output_config": {"effort": "low"}})
+        count = self.gpt.requests[-1]
+        self.assertEqual(count["path"], "/v1/messages/count_tokens")
+        self.assertEqual(json.loads(count["body"])["output_config"]["effort"], "low")
+
+    def test_native_auth_rejects_missing_placeholder_unused_and_api_key(self):
+        for headers in ({}, {"authorization": "Bearer placeholder"}, {"authorization": "Bearer unused"},
+                        {"authorization": "Bearer real", "x-api-key": "sk-ant-api-test"}):
+            status, _, _ = self.request("claude-haiku-5-5", extra_headers=headers)
+            self.assertIn(status, (400, 401))
+        self.assertEqual(self.anthropic.requests, [])
+
+    def test_gpt_failure_never_falls_back_and_error_status_relays(self):
+        self.gpt.status = 429
+        status, data, _ = self.request("gpt-5.4")
+        self.assertEqual(status, 429)
+        self.assertIn(b"ok", data)
+        self.assertEqual(self.anthropic.requests, [])
+
+    def test_sse_streams_and_redirects_are_refused_without_following(self):
+        self.gpt.events = [b"event: message_start\ndata: {}\n\n", b"event: message_stop\ndata: {}\n\n"]
+        status, data, response = self.request("gpt-5.4")
+        self.assertEqual(status, 200)
+        self.assertIn(b"message_stop", data)
+        self.assertEqual(response.getheader("Content-Type"), "text/event-stream")
+        sink = Backend("redirect-target")
+        try:
+            self.gpt.events = None
+            self.gpt.redirect_to = f"http://127.0.0.1:{sink.port}/stolen"
+            status, data, _ = self.request("gpt-5.4")
+            self.assertEqual(status, 502)
+            self.assertIn(b"redirect refused", data)
+            self.assertEqual(sink.requests, [])
+            self.assertEqual(self.anthropic.requests, [])
+            self.gpt.redirect_to = None
+            self.anthropic.redirect_to = f"http://127.0.0.1:{sink.port}/stolen"
+            status, _, _ = self.request("claude-haiku-5-5", extra_headers={"authorization": "Bearer valid-oauth"})
+            self.assertEqual(status, 502)
+            self.assertEqual(sink.requests, [])
+        finally:
+            sink.close()
+
+    def test_profile_health_reports_upstream_port(self):
+        status, data, _ = self.proxy.request("GET", "/_hybrid/health")
+        self.assertEqual(status, 200)
+        health = json.loads(data)
+        self.assertEqual(health["profile"], "gpt")
+        self.assertEqual(health["gpt_proxy_port"], self.gpt.port)
+        self.assertIs(health["fallback"], False)
+
+
+def _request(port, method, path, body=None, headers=None):
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request(method, path, body=body, headers=headers or {})
+    response = conn.getresponse()
+    data = response.read()
+    result = (response.status, data, response)
+    conn.close()
+    return result
+
+
+class GptLauncherTests(unittest.TestCase):
+    def test_gpt_launcher_up_status_down_and_port_validation(self):
+        script = os.path.join(HERE, "hybrid-proxy.sh")
+        state = tempfile.mkdtemp(prefix="gpt-proxy-state-", dir=JOB_TMP)
+        router_port, upstream_port = free_port(), free_port()
+        env = {**os.environ, "LOCAL_LLM_STATE_DIR": state, "HOME": state, "HYBRID_UNIT": "",
+               "GPT_ROUTER_PORT": str(router_port), "GPT_PROXY_PORT": str(upstream_port)}
+        try:
+            missing = subprocess.run([script, "status", "--profile", "gpt"], env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("not running", missing.stdout)
+            legacy = {**env, "HYBRID_PORT": str(free_port())}
+            missing_legacy = subprocess.run([script, "status"], env=legacy, capture_output=True, text=True, timeout=5)
+            self.assertEqual(missing_legacy.returncode, 1)
+            self.assertIn("not running", missing_legacy.stdout)
+            subprocess.run([script, "up", "--quiet", "--profile", "gpt"], env=env, check=True, timeout=15)
+            subprocess.run([script, "status", "--profile", "gpt"], env=env, check=True, timeout=5,
+                           stdout=subprocess.DEVNULL)
+            bad = {**env, "GPT_PROXY_PORT": str(router_port)}
+            result = subprocess.run([script, "up", "--profile", "gpt"], env=bad, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            malformed = {**env, "GPT_ROUTER_PORT": "018766"}
+            invalid = subprocess.run([script, "status", "--profile", "gpt"], env=malformed, capture_output=True, text=True, timeout=5)
+            self.assertEqual(invalid.returncode, 2)
+            subprocess.run([script, "down", "--quiet", "--profile", "gpt"], env=env, check=True, timeout=10)
+        finally:
+            # Ensure the profile process is not left behind when an assertion fails.
+            subprocess.run([script, "down", "--quiet", "--profile", "gpt"], env=env, check=False, timeout=10)
+            shutil.rmtree(state, ignore_errors=True)
 
 
 if __name__ == "__main__":

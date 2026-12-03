@@ -8,17 +8,18 @@
 # Always excluded: this script, every ancestor of this script (up to PID 1), and any process
 # (or daemon subtree) whose args or environment contain CLAUDE_LOCAL_KEEP.
 #
-# Usage: claude-kill-bg.sh [--dry-run] [--yes] [--count] [--all] [--stale-for local|anthropic|hybrid|gpt]
+# Usage: claude-kill-bg.sh [--dry-run] [--yes] [--count] [--all] [--stale-for local|anthropic|hybrid|gpt|gpt-hybrid]
 #   (default)          list the daemon-tree targets and ask "kill these N processes? [y/N]"
 #   --yes              skip the prompt and kill
 #   --dry-run          only list (nothing is killed)
 #   --count            print only the number of targets
 #   --all              scope = every claude process (old behaviour), still excluding self/ancestors
-#   --stale-for MODE   only daemons whose mode is not MODE, plus their subtrees. MODE is local, hybrid, gpt or
-#                      anthropic. A daemon's mode (from ANTHROPIC_BASE_URL in /proc/<pid>/environ) is hybrid
-#                      when it names 127.0.0.1:$HYBRID_PORT, gpt when it names 127.0.0.1:$GPT_PROXY_PORT
-#                      (claude-code-proxy, default 18765), local when it names the Ollama host, else anthropic.
-#                      Unreadable environ counts as stale. Cannot be combined with --all.
+#   --stale-for MODE   only daemons whose mode is not MODE, plus their subtrees. MODE is local, hybrid, gpt,
+#                      gpt-hybrid or anthropic. A daemon's mode (from ANTHROPIC_BASE_URL in /proc/<pid>/environ)
+#                      is hybrid when it names 127.0.0.1:$HYBRID_PORT, gpt-hybrid for GPT_ROUTER_PORT,
+#                      gpt when it names 127.0.0.1:$GPT_PROXY_PORT (claude-code-proxy, default 18765),
+#                      local when it names the Ollama host, else anthropic. Unreadable environ counts as stale.
+#                      Cannot be combined with --all.
 # Warning: killing the Claude daemon ends any running background Claude jobs.
 set -euo pipefail
 
@@ -39,7 +40,7 @@ while [[ $# -gt 0 ]]; do
     --count) COUNT_ONLY=1 ;;
     --all) ALL=1 ;;
     --stale-for)
-      [[ $# -ge 2 ]] || { echo "--stale-for needs local, anthropic, hybrid or gpt" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "--stale-for needs local, anthropic, hybrid, gpt or gpt-hybrid" >&2; exit 2; }
       STALE_SET=1; STALE="$2"; shift ;;
     --stale-for=*) STALE_SET=1; STALE="${1#--stale-for=}" ;;
     -h|--help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;;
@@ -49,8 +50,8 @@ while [[ $# -gt 0 ]]; do
 done
 if [[ $STALE_SET -eq 1 ]]; then
   case "$STALE" in
-    local|anthropic|hybrid|gpt) ;;
-    *) echo "--stale-for must be local, anthropic, hybrid or gpt" >&2; exit 2 ;;
+    local|anthropic|hybrid|gpt|gpt-hybrid) ;;
+    *) echo "--stale-for must be local, anthropic, hybrid, gpt or gpt-hybrid" >&2; exit 2 ;;
   esac
   if [[ $ALL -eq 1 ]]; then echo "--stale-for and --all cannot be combined" >&2; exit 2; fi
 fi
@@ -114,7 +115,8 @@ is_keep() { # CLAUDE_LOCAL_KEEP in args or environment
 }
 
 GPT_PROXY_PORT="${GPT_PROXY_PORT:-18765}"
-mode_of() { # prints hybrid, gpt, local, anthropic, or unreadable
+GPT_ROUTER_PORT="${GPT_ROUTER_PORT:-18766}"
+mode_of() { # prints hybrid, gpt-hybrid, gpt, local, anthropic, or unreadable
   local env base host
   if ! env="$(tr '\0' '\n' 2>/dev/null <"/proc/$1/environ")" || [[ -z "$env" ]]; then
     echo unreadable; return
@@ -123,6 +125,7 @@ mode_of() { # prints hybrid, gpt, local, anthropic, or unreadable
   host="${OLLAMA_HOST:-}"
   case "$base" in
     "http://127.0.0.1:$HYBRID_PORT"|"http://127.0.0.1:$HYBRID_PORT"/*|"http://localhost:$HYBRID_PORT"|"http://localhost:$HYBRID_PORT"/*) echo hybrid; return ;;
+    "http://127.0.0.1:$GPT_ROUTER_PORT"|"http://127.0.0.1:$GPT_ROUTER_PORT"/*|"http://localhost:$GPT_ROUTER_PORT"|"http://localhost:$GPT_ROUTER_PORT"/*) echo gpt-hybrid; return ;;
     "http://127.0.0.1:$GPT_PROXY_PORT"|"http://127.0.0.1:$GPT_PROXY_PORT"/*|"http://localhost:$GPT_PROXY_PORT"|"http://localhost:$GPT_PROXY_PORT"/*) echo gpt; return ;;
     *127.0.0.1:11434*|*localhost:11434*) echo local; return ;;
   esac
