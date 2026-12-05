@@ -11,4 +11,4 @@ Environment=CCP_CODEX_EFFORT=high
 Restart=on-failure
 RestartSec=3
 
-# Not enabled on purpose: claude-gpt starts it on demand (systemctl --user start claude-code-proxy.service).
+# Not enabled on purpose: claude-hybrid starts it on demand (systemctl --user start claude-code-proxy.service).

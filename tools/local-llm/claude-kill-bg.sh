@@ -9,6 +9,7 @@
 # (or daemon subtree) whose args or environment contain CLAUDE_LOCAL_KEEP.
 #
 # Usage: claude-kill-bg.sh [--dry-run] [--yes] [--count] [--all] [--stale-for local|anthropic|hybrid|gpt|gpt-hybrid]
+#                          [--match-config]
 #   (default)          list the daemon-tree targets and ask "kill these N processes? [y/N]"
 #   --yes              skip the prompt and kill
 #   --dry-run          only list (nothing is killed)
@@ -20,6 +21,12 @@
 #                      gpt when it names 127.0.0.1:$GPT_PROXY_PORT (claude-code-proxy, default 18765),
 #                      local when it names the Ollama host, else anthropic. Unreadable environ counts as stale.
 #                      Cannot be combined with --all.
+#   --match-config     only with --stale-for: a daemon is current only if its mode is MODE AND its configuration
+#                      equals this script's own. The configuration is CLAUDE_HYBRID (compared literally; unset or
+#                      empty means the stock map "main=claude-sonnet-5-5 plan=claude-opus-5-5 exec=claude-haiku-5-5")
+#                      and whether CLAUDE_LOCAL is "1". The daemon's values come from /proc/<pid>/environ, this
+#                      script's from its own environment. A daemon that differs only in configuration is listed as
+#                      "configuration differs". Unreadable environ stays stale.
 # Warning: killing the Claude daemon ends any running background Claude jobs.
 set -euo pipefail
 
@@ -33,12 +40,14 @@ COUNT_ONLY=0
 ALL=0
 STALE_SET=0
 STALE=""
+MATCH_CONFIG=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --yes) YES=1 ;;
     --count) COUNT_ONLY=1 ;;
     --all) ALL=1 ;;
+    --match-config) MATCH_CONFIG=1 ;;
     --stale-for)
       [[ $# -ge 2 ]] || { echo "--stale-for needs local, anthropic, hybrid, gpt or gpt-hybrid" >&2; exit 2; }
       STALE_SET=1; STALE="$2"; shift ;;
@@ -55,6 +64,7 @@ if [[ $STALE_SET -eq 1 ]]; then
   esac
   if [[ $ALL -eq 1 ]]; then echo "--stale-for and --all cannot be combined" >&2; exit 2; fi
 fi
+if [[ $MATCH_CONFIG -eq 1 && $STALE_SET -eq 0 ]]; then echo "--match-config needs --stale-for" >&2; exit 2; fi
 
 CLAUDE_PATH="$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")"
 CLAUDE_REAL="$(readlink -f "$CLAUDE_PATH" 2>/dev/null || echo "$CLAUDE_PATH")"
@@ -132,6 +142,27 @@ mode_of() { # prints hybrid, gpt-hybrid, gpt, local, anthropic, or unreadable
   if [[ -n "$host" && "$base" == *"$host"* ]]; then echo local; else echo anthropic; fi
 }
 
+# Configuration of the launcher that runs this script (used by --match-config).
+STOCK_HYBRID="main=claude-sonnet-5-5 plan=claude-opus-5-5 exec=claude-haiku-5-5"
+norm_hybrid() { if [[ -z "$1" ]]; then printf '%s' "$STOCK_HYBRID"; else printf '%s' "$1"; fi; }
+norm_local() { if [[ "$1" == 1 ]]; then printf 1; else printf 0; fi; }
+# Value of environment variable $2 in process $1 (first occurrence); empty when absent or unreadable.
+env_value() {
+  local line
+  line="$(tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | grep -m1 "^$2=" || true)"
+  printf '%s' "${line#"$2="}"
+}
+OWN_HYBRID="$(norm_hybrid "${CLAUDE_HYBRID:-}")"
+OWN_LOCAL="$(norm_local "${CLAUDE_LOCAL:-}")"
+# Succeeds when daemon $1 has the same normalised CLAUDE_HYBRID and CLAUDE_LOCAL flag as this script.
+# The comparisons are quoted, so ids such as gpt-6.2-sol[1m] are compared literally, never as globs.
+config_matches() {
+  local h l
+  h="$(norm_hybrid "$(env_value "$1" CLAUDE_HYBRID)")"
+  l="$(norm_local "$(env_value "$1" CLAUDE_LOCAL)")"
+  [[ "$h" == "$OWN_HYBRID" && "$l" == "$OWN_LOCAL" ]]
+}
+
 # Daemons (roots of the scope). Their mode is reported; with --stale-for only stale ones are roots.
 roots=()
 daemon_lines=()
@@ -139,13 +170,18 @@ for pid in ${ALL_PIDS[@]+"${ALL_PIDS[@]}"}; do
   [[ "${IS_CLAUDE[$pid]}" == 1 && "${IS_DAEMON[$pid]:-0}" == 1 ]] || continue
   m="$(mode_of "$pid")"
   stale=no
+  note=""
   if [[ "$m" != "anthropic" && "$m" != "local" ]]; then stale=yes; fi
   if [[ $STALE_SET -eq 1 ]]; then
     [[ "$m" == "$STALE" ]] && stale=no || stale=yes
+    if [[ $MATCH_CONFIG -eq 1 && "$stale" == no ]] && ! config_matches "$pid"; then
+      stale=yes
+      note=", configuration differs from this launcher"
+    fi
     [[ "$stale" == yes ]] || continue
   fi
   roots+=("$pid")
-  daemon_lines+=("daemon pid $pid: mode $m")
+  daemon_lines+=("daemon pid $pid: mode $m$note")
 done
 
 raw=()
@@ -200,6 +236,9 @@ if [[ $ALL -eq 1 ]]; then
   scope="all claude processes"
 elif [[ $STALE_SET -eq 1 ]]; then
   scope="daemon tree, daemons not in $STALE mode"
+  if [[ $MATCH_CONFIG -eq 1 ]]; then
+    scope="daemon tree, daemons not in $STALE mode or with another configuration"
+  fi
 else
   scope="daemon tree"
 fi
