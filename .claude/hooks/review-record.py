@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Review record: remember the PR review verdict a reviewer subagent prints.
 
-SubagentStop hook. Only a subagent whose agent_type is "reviewer" is acted on, and only its
-review runs: a diagnose run (is_diagnose_run: the first brief line is MODE: diagnose, or the
-task-gate state holds a diagnose task for its agent_id, or the final text has a
-DIAGNOSIS-VERDICT line and no REVIEW-VERDICT line) belongs to diagnose-record.py and is
-ignored here. Every other payload is ignored.
+SubagentStop hook. Only a subagent whose agent_type is exactly "reviewer" is acted on, and every
+reviewer run is handled as a review, whatever its brief says (a MODE: diagnose line or a
+DIAGNOSIS-VERDICT line does not make it a diagnosis). A reviewer run with no REVIEW-VERDICT
+line is blocked like any other review. Designer runs (diagnoses are recorded by
+diagnose-record.py) and every other payload are ignored.
 
 The reviewer's final text is payload["last_assistant_message"] when that is a non-empty
 string. Otherwise it is read from the JSONL at payload["agent_transcript_path"]: the last
@@ -37,8 +37,7 @@ kind appears last:
 
 Diagnostics: every run appends one JSON line to the hook log: ts, hook_event_name,
 agent_type, keys (sorted top-level key names of the payload, never values) and outcome:
-  ignored    not a reviewer
-  diagnose   a diagnose run: nothing recorded here, diagnose-record.py enforces it
+  ignored    not a reviewer (a designer run included)
   recorded   APPROVE or CHANGES written to the PR reviews log
   blocked    block decision printed
   abstain    ABSTAIN verdict, nothing recorded
@@ -51,7 +50,7 @@ Env overrides (tests): REVIEW_RECORD_LOG (hook log, default
 ~/.claude/hooks/review-record.log) and PR_REVIEWS_LOG (PR reviews log, default
 ~/.claude/hooks/state/pr-reviews.jsonl).
 
-Shared helpers (payload, transcript, diagnose check, locking, JSON files, diagnostics log)
+Shared helpers (payload, transcript, locking, JSON files, diagnostics log)
 live in _hooklib.py next to this file.
 """
 import json, os, re, sys, uuid
@@ -70,8 +69,6 @@ REVIEWER_TYPE = "reviewer"
 LOG = _hooklib.env_value("REVIEW_RECORD_LOG", os.path.join(HOME, ".claude", "hooks", "review-record.log"))
 PR_REVIEWS = _hooklib.env_value("PR_REVIEWS_LOG",
                                 os.path.join(HOME, ".claude", "hooks", "state", "pr-reviews.jsonl"))
-TASK_GATE_STATE = _hooklib.env_value("TASK_GATE_STATE_DIR",
-                                     os.path.join(HOME, ".claude", "hooks", "state", "task-gate"))
 VERDICT_RE = re.compile(
     r"^REVIEW-VERDICT:\s+(APPROVE|CHANGES)\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)@([0-9a-fA-F]{40})\s*$",
     re.MULTILINE)
@@ -180,8 +177,6 @@ def handle(p):
     if not is_reviewer(agent_type):
         return "ignored", None
     text = _hooklib.final_text(p)
-    if _hooklib.is_diagnose_run(p, text, TASK_GATE_STATE):
-        return "diagnose", None
     found = find_verdict(text)
     if found is None:
         if p.get("stop_hook_active") is True:

@@ -159,30 +159,59 @@ class T(unittest.TestCase):
         self.assertEqual(len(self.records()), 1)
         self.assertEqual(self.log_lines()[-1]["outcome"], "recorded")
 
-    # a diagnose run is ignored here (diagnose-record.py enforces it), by each detection route
-    def test_05c_diagnose_run_by_brief_ignored(self):
+    # a reviewer run is always a review, whatever its brief says: a diagnose brief does not skip it
+    def test_05c_reviewer_diagnose_brief_handled_as_review(self):
         path = self.transcript([{"type": "user", "message": {"role": "user", "content": "MODE: diagnose\n\nWhy?"}}])
         out = self.hook(agent_transcript_path=path, last_assistant_message=DIAG_SPEC)
-        self.assertEqual(out, "")
+        self.assertIn("REVIEW-VERDICT", json.loads(out)["reason"])
         self.assertEqual(self.records(), [])
-        self.assertEqual(self.log_lines()[-1]["outcome"], "diagnose")
+        self.assertEqual(self.log_lines()[-1]["outcome"], "blocked")
 
-    def test_05d_diagnose_run_by_naming_intro_ignored(self):
+    def test_05d_reviewer_diagnose_brief_after_naming_intro_handled_as_review(self):
         intro = ('You are Priya Sharma, the engineer assigned to this task. Start your final report with '
                  '"Priya Sharma here:".\n\n')
         path = self.transcript([{"type": "user", "message": {"role": "user", "content": intro + "MODE: diagnose\n\nWhy?"}}])
-        self.assertEqual(self.hook(agent_transcript_path=path, last_assistant_message="No verdict here."), "")
-        self.assertEqual(self.log_lines()[-1]["outcome"], "diagnose")
+        out = self.hook(agent_transcript_path=path, last_assistant_message="No verdict here.")
+        self.assertIn("REVIEW-VERDICT", json.loads(out)["reason"])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "blocked")
 
-    def test_05e_diagnose_run_by_task_gate_ignored_with_no_block(self):
+    def test_05e_reviewer_with_task_gate_diagnose_entry_handled_as_review(self):
         self.task_gate_state("agent-1", {"diagnoses": "2"})
-        self.assertEqual(self.hook(last_assistant_message="No verdict here."), "")
-        self.assertEqual(self.log_lines()[-1]["outcome"], "diagnose")
+        out = self.hook(last_assistant_message="No verdict here.")
+        self.assertIn("REVIEW-VERDICT", json.loads(out)["reason"])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "blocked")
 
-    def test_05f_diagnose_run_by_verdict_line_ignored(self):
-        self.assertEqual(self.hook(last_assistant_message=DIAG_SPEC), "")
+    def test_05f_reviewer_with_only_diagnosis_verdict_is_not_a_diagnosis(self):
+        out = self.hook(last_assistant_message=DIAG_SPEC)
+        self.assertIn("REVIEW-VERDICT", json.loads(out)["reason"])
         self.assertEqual(self.records(), [])
-        self.assertEqual(self.log_lines()[-1]["outcome"], "diagnose")
+        self.assertEqual(self.log_lines()[-1]["outcome"], "blocked")
+
+    # a reviewer run with a REVIEW-VERDICT is recorded as a review even when its prompt says MODE: diagnose
+    def test_05i_reviewer_review_verdict_with_diagnose_brief_recorded_as_review(self):
+        path = self.transcript([{"type": "user", "message": {"role": "user", "content": "MODE: diagnose\n\nWhy?"}}])
+        self.assertEqual(self.hook(agent_transcript_path=path, last_assistant_message=verdict_text("APPROVE")), "")
+        recs = self.records()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["verdict"], "APPROVE")
+        self.assertEqual(recs[0]["agent_type"], "reviewer")
+        self.assertEqual(self.log_lines()[-1]["outcome"], "recorded")
+
+    # a designer run is ignored by the review recorder: a design run and a diagnose run alike
+    def test_05j_designer_design_run_ignored(self):
+        path = self.transcript([{"type": "user", "message": {"role": "user", "content": "MODE: design\n\nDesign it."}}])
+        out = self.hook(agent_type="designer", agent_transcript_path=path,
+                        last_assistant_message=verdict_text("APPROVE"))
+        self.assertEqual(out, "")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
+
+    def test_05k_designer_diagnose_run_ignored(self):
+        path = self.transcript([{"type": "user", "message": {"role": "user", "content": "MODE: diagnose\n\nWhy?"}}])
+        out = self.hook(agent_type="designer", agent_transcript_path=path, last_assistant_message=DIAG_SPEC)
+        self.assertEqual(out, "")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
 
     def test_05g_review_run_without_verdict_still_blocked(self):
         path = self.transcript([{"type": "user", "message": {"role": "user", "content": "MODE: review\n\nGo."}}])
