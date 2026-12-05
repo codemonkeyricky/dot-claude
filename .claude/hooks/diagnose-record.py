@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Diagnose record: enforce the output format of a diagnoser subagent and log its spec.
 
-SubagentStop hook. Only a subagent whose agent_type starts with "diagnoser-" is acted on;
-every other payload is ignored (exit 0, no output).
+SubagentStop hook. Only a subagent whose agent_type is "reviewer" and whose run is a diagnose
+run is acted on; every other payload is ignored (exit 0, no output). A diagnose run is one
+where the first brief line is MODE: diagnose, or the task-gate state holds a diagnose task
+(metadata.diagnoses) for the run's agent_id, or the final text has a DIAGNOSIS-VERDICT line
+and no REVIEW-VERDICT line (the same test as review-record.py, which ignores these runs).
 
 The diagnoser's final text is payload["last_assistant_message"] when that is a non-empty
 string. Otherwise it is read from the JSONL at payload["agent_transcript_path"]: the last
@@ -29,8 +32,8 @@ The text must satisfy every rule:
 
 Diagnostics: every run appends one JSON line to the hook log: ts, hook_event_name,
 agent_type, keys (sorted top-level key names of the payload, never values) and outcome:
-  ignored    not a diagnoser
-  recorded   every rule passed; the spec line was written to the diagnoses log
+  ignored    not a diagnose run (another agent type, or a reviewer's review run)
+  recorded  every rule passed; the spec line was written to the diagnoses log
   blocked    block decision printed
   allowed    a rule failed but stop_hook_active is True, so the stop is let through
              (the failed rule names are logged under "failed")
@@ -43,14 +46,21 @@ Env overrides (tests): DIAGNOSE_RECORD_LOG (hook log, default
 ~/.claude/hooks/diagnose-record.log) and DIAGNOSES_LOG (diagnoses log, default
 ~/.claude/hooks/state/diagnoses.jsonl).
 """
-import json, os, sys, time
+import json, os, re, sys, time
 
 HOME = os.path.expanduser("~")
-DIAGNOSER_PREFIX = "diagnoser-"
+REVIEWER_TYPE = "reviewer"
 LOG = (os.environ.get("DIAGNOSE_RECORD_LOG")
        or os.path.join(HOME, ".claude", "hooks", "diagnose-record.log"))
 DIAGNOSES = (os.environ.get("DIAGNOSES_LOG")
              or os.path.join(HOME, ".claude", "hooks", "state", "diagnoses.jsonl"))
+TASK_GATE_STATE = (os.environ.get("TASK_GATE_STATE_DIR")
+                   or os.path.join(HOME, ".claude", "hooks", "state", "task-gate"))
+# The naming intro agent-names.py puts before a brief; skipped when reading the brief's first line.
+NAMING_INTRO_RE = re.compile(r"\AYou are [^\n]*the engineer assigned to this task[^\n]*\n\n")
+MODE_DIAGNOSE_RE = re.compile(r"MODE:\s*diagnose\b")
+DIAGNOSE_VERDICT_RE = re.compile(r"^\s*DIAGNOSIS-VERDICT:", re.MULTILINE)
+ANY_REVIEW_VERDICT_RE = re.compile(r"^\s*REVIEW-VERDICT:", re.MULTILINE)
 HEADINGS = ("## Root cause", "## Fix spec", "## Checks")
 VERDICTS = ("DIAGNOSIS-VERDICT: SPEC", "DIAGNOSIS-VERDICT: NEEDS-USER")
 MAX_CHARS = 8000
@@ -69,8 +79,72 @@ def short(v):
     return None if v is None else str(v)[:100]
 
 
-def is_diagnoser(agent_type):
-    return agent_type.startswith(DIAGNOSER_PREFIX)
+def user_text(entry):
+    """The text of a user transcript entry ('' when it has none)."""
+    msg = entry.get("message") if isinstance(entry, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b["text"] for b in content
+                         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    return ""
+
+
+def first_prompt(p):
+    """Text of the first user entry in the agent transcript, or ''."""
+    path = p.get("agent_transcript_path")
+    if not isinstance(path, str) or not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("type") == "user":
+                    return user_text(entry)
+    except OSError:
+        return ""
+    return ""
+
+
+def is_diagnose_prompt(text):
+    """True when the brief's first line is MODE: diagnose (the naming intro is skipped)."""
+    body = NAMING_INTRO_RE.sub("", text, count=1).lstrip()
+    return MODE_DIAGNOSE_RE.match(body.split("\n", 1)[0].strip()) is not None
+
+
+def task_gate_diagnose(p):
+    """True when the task-gate state has a task whose agent_id is this run's and whose metadata.diagnoses is set."""
+    agent_id = p.get("agent_id")
+    if not isinstance(agent_id, str) or not agent_id:
+        return False
+    sid = p.get("session_id")
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid if isinstance(sid, str) else "") or "unknown"
+    try:
+        with open(os.path.join(TASK_GATE_STATE, safe + ".json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    for k, e in data.items():
+        if k.startswith("_") or not isinstance(e, dict):
+            continue
+        md = e.get("metadata")
+        if e.get("agent_id") == agent_id and isinstance(md, dict) and md.get("diagnoses"):
+            return True
+    return False
+
+
+def is_diagnose_run(p, text):
+    """True for a diagnosis run of a reviewer: by the task-gate diagnose task, by the first brief
+    line MODE: diagnose, or by a DIAGNOSIS-VERDICT line in the final text with no REVIEW-VERDICT line."""
+    if task_gate_diagnose(p) or is_diagnose_prompt(first_prompt(p)):
+        return True
+    return bool(DIAGNOSE_VERDICT_RE.search(text)) and not ANY_REVIEW_VERDICT_RE.search(text)
 
 
 def text_of_entry(entry):
@@ -175,9 +249,11 @@ def handle(p):
     """(outcome, extra, stdout object or None) for one payload."""
     agent_type = p.get("agent_type")
     agent_type = agent_type if isinstance(agent_type, str) else ""
-    if not is_diagnoser(agent_type):
+    if agent_type != REVIEWER_TYPE:
         return "ignored", None, None
     text = final_text(p)
+    if not is_diagnose_run(p, text):
+        return "ignored", None, None
     failed = check_rules(text)
     if failed:
         if p.get("stop_hook_active") is True:

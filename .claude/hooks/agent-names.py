@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """PreToolUse hook on Agent: give each dispatched subagent a team-member name.
 
-Executors (subagent_type in EXECUTORS, defined in ~/.claude/agents/<slug>.md)
-always get their fixed roster name; their dispatch does not advance the
-round-robin counter. Every other dispatch gets a name from POOL (NAMES[10:],
-i.e. never a roster name), handed out round-robin per session (start offset
-derived from the session id, counter kept under a file lock so parallel
-dispatches get distinct names).
+Every dispatch gets a name from POOL, handed out round-robin per session (start offset
+derived from the session id, counter kept under a file lock so parallel dispatches get
+distinct names). The generic types are "executor" and "reviewer" (a reviewer's diagnose
+runs too); any other subagent_type is named the same way.
 
 Rewrites the Agent input via updatedInput:
   description -> "<Name> · <description>"   (what the UI shows)
-  prompt      -> one-line intro + original prompt (subagent signs its report)
+  prompt      -> one-line intro + original prompt (subagent signs its report: a reviewer
+                 with its full name, anything else with its first name)
   effort      -> "high" for a reviewer / "medium" for an executor, when the dispatch gives no
                  effort (absent, null or empty), and only while that pool actually runs on the
                  local model (local_active). An explicit effort is left as-is; so is the input
@@ -47,22 +46,9 @@ NAMES = [
     "Gaurav Saxena", "Anjali Bhatt", "Nikhil Shetty", "Shreya Ghosh",
     "Farhan Qureshi", "Joseph Mathew", "Tanvi Deshpande", "Varun Malhotra",
 ]
-# Fixed names for the executor pool (~/.claude/agents/<slug>.md), keyed by subagent_type.
-EXECUTORS = {
-    "qorvax-tel": "Qorvax Tel", "zyrene-vosk": "Zyrene Vosk", "thal-ummir": "Thal Ummir",
-    "kreeva-osh": "Kreeva Osh", "vexlor-ain": "Vexlor Ain", "nyxa-prell": "Nyxa Prell",
-    "oomrak-zhee": "Oomrak Zhee", "xilth-varo": "Xilth Varo", "juun-ketrax": "Juun Ketrax",
-    "plimm-oraxi": "Plimm Oraxi",
-}
-# Fixed names for the PR reviewer pool (~/.claude/agents/pr-reviewer-<n>.md), keyed by subagent_type.
-REVIEWERS = {
-    "pr-reviewer-1": "PR Reviewer 1", "pr-reviewer-2": "PR Reviewer 2", "pr-reviewer-3": "PR Reviewer 3",
-}
-# Fixed names for the diagnoser pool (diagnoser-*), keyed by subagent_type.
-DIAGNOSERS = {"diagnoser-1": "Diagnoser 1"}
-# General dispatches draw only from names not reserved for executors, reviewers or diagnosers.
-POOL = [n for n in NAMES if n not in EXECUTORS.values() and n not in REVIEWERS.values()
-        and n not in DIAGNOSERS.values()]
+POOL = list(NAMES)
+EXECUTOR_TYPE = "executor"
+REVIEWER_TYPE = "reviewer"
 SEP = " · "
 
 
@@ -147,28 +133,21 @@ def main():
         return  # already named
     sub = ti.get("subagent_type")
     try:
-        if isinstance(sub, str) and sub in EXECUTORS:
-            name = EXECUTORS[sub]  # executor: fixed name, counter untouched
-        elif isinstance(sub, str) and sub in REVIEWERS:
-            name = REVIEWERS[sub]  # reviewer: fixed name, counter untouched
-        elif isinstance(sub, str) and sub in DIAGNOSERS:
-            name = DIAGNOSERS[sub]  # diagnoser: fixed name, counter untouched
-        else:
-            name = next_name(p.get("session_id"))
+        name = next_name(p.get("session_id"))
     except Exception:
         return
-    # Executors sign with their first name ("Qorvax here:"); reviewers and diagnosers with the
-    # full label ("PR Reviewer 1 here:", "Diagnoser 1 here:"), since "PR" or "Diagnoser" alone is not a name.
-    sign = name if isinstance(sub, str) and (sub in REVIEWERS or sub in DIAGNOSERS) else name.split()[0]
+    # A reviewer signs with its full name ("Priya Sharma here:"); anything else with its first
+    # name ("Priya here:").
+    sign = name if sub == REVIEWER_TYPE else name.split()[0]
     new = dict(ti)
     new["description"] = name + SEP + desc if desc else name
     new["prompt"] = ("You are %s, the engineer assigned to this task. Start your final report with \"%s here:\".\n\n"
                      % (name, sign)) + str(ti.get("prompt") or "")
-    if os.environ.get("CLAUDE_LOCAL_EFFORT") != "0" and isinstance(sub, str) and not ti.get("effort"):
+    if os.environ.get("CLAUDE_LOCAL_EFFORT") != "0" and sub is not None and not ti.get("effort"):
         reviewer_local, executor_local = local_active()
-        if sub in REVIEWERS and reviewer_local:
+        if sub == REVIEWER_TYPE and reviewer_local:
             new["effort"] = "high"
-        elif sub in EXECUTORS and executor_local:
+        elif sub == EXECUTOR_TYPE and executor_local:
             new["effort"] = "medium"
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",

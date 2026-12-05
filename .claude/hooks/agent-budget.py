@@ -9,7 +9,7 @@ session (no agent_id) is ignored. Each subagent call increments its count in
 Each call reads this file back, so keep its shape stable.
 
 Limits per agent_type (soft and hard), resolved in this order, later layers winning:
-  1. built-in: 150/200; pr-reviewer-* and opus-reviewer 80/110; diagnoser-* 40/60
+  1. built-in: 150/200; reviewer (review and diagnose runs) 80/110
   2. harness config key agent_budget (CLAUDE_HARNESS_CONFIG, default
      ~/.claude/hooks/harness.local.json): {"default": {"soft": N, "hard": M},
      "types": {"<glob>": {"soft": N, "hard": M}}}. The first matching glob in "types" wins,
@@ -42,9 +42,7 @@ LOCK_STALE = 10.0
 LOCK_RETRY = 0.05
 BUILTIN_DEFAULT = (150, 200)
 BUILTIN_REVIEWER = (80, 110)
-REVIEWER_GLOBS = ("pr-reviewer-*", "opus-reviewer")
-BUILTIN_DIAGNOSER = (40, 60)
-DIAGNOSER_GLOBS = ("diagnoser-*",)
+REVIEWER_TYPE = "reviewer"
 STATE_DIR = (os.environ.get("AGENT_BUDGET_STATE_DIR")
              or os.path.join(HOME, ".claude", "hooks", "state", "agent-budget"))
 LOG = (os.environ.get("AGENT_BUDGET_LOG")
@@ -88,14 +86,7 @@ def pick(block, base):
 
 def limits(agent_type):
     """(soft, hard) for an agent type, through the three layers described in the docstring."""
-    diagnoser = any(fnmatch.fnmatchcase(agent_type, g) for g in DIAGNOSER_GLOBS)
-    reviewer = any(fnmatch.fnmatchcase(agent_type, g) for g in REVIEWER_GLOBS)
-    if diagnoser:
-        base = BUILTIN_DIAGNOSER
-    elif reviewer:
-        base = BUILTIN_REVIEWER
-    else:
-        base = BUILTIN_DEFAULT
+    base = BUILTIN_REVIEWER if agent_type == REVIEWER_TYPE else BUILTIN_DEFAULT
     cfg = load_budget_cfg()
     types = cfg.get("types") if isinstance(cfg.get("types"), dict) else {}
     block = None
