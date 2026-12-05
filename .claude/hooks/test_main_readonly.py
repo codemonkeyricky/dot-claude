@@ -714,7 +714,7 @@ class CodePathWrites(unittest.TestCase):
     def test_deny_log_reason_for_reviewer(self):
         self.assertEqual(run(self.write(self.cwd + "/notes.md", self.cwd, agent="reviewer"), self.env()), "deny")
         self.assertIn("|| reason=Write to ", self.log_lines()[-1])
-        self.assertIn("reviewer agents may write only temp roots", self.log_lines()[-1])
+        self.assertIn("reviewer and designer agents may write only temp roots", self.log_lines()[-1])
 
 
 class ShellRules(unittest.TestCase):
@@ -865,7 +865,7 @@ class TestReviewerReadOnly(unittest.TestCase):
             self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_reviewer_denial_message(self):
         msg = reason(self.p("Write", "reviewer", file_path=self.d + "/f.txt"))
-        self.assertIn("The reviewer agent is read-only: report findings, never edit/commit/push.", msg)
+        self.assertIn("Reviewer and designer agents are read-only: report findings, never edit/commit/push.", msg)
         self.assertNotIn("subagent_type", msg)
     def test_executor_still_unrestricted(self):
         self.assertEqual(run(self.p("Write", "executor", file_path="/etc/zz-not-allowed")), "allow")
@@ -922,8 +922,8 @@ class TestReviewerReadOnly(unittest.TestCase):
             self.assertEqual(run(self.p("Bash", "designer", command=c)), "deny", c)
     def test_designer_denial_message(self):
         msg = reason(self.p("Write", "designer", file_path=self.d + "/f.txt"))
-        self.assertIn("The reviewer agent is read-only: report findings, never edit/commit/push.", msg)
-        self.assertIn("The designer agent is held to the same read-only rules", msg)
+        self.assertIn("Reviewer and designer agents are read-only: report findings, never edit/commit/push.", msg)
+        self.assertIn("Reviewer and designer agents are read-only", msg)
         self.assertNotIn("subagent_type", msg)
     def test_designer_shell_denial_message_names_both_agents(self):
         msg = reason(self.p("Bash", "designer", command="git push"))

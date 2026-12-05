@@ -6,9 +6,10 @@ Denies Bash/Monitor/PowerShell and file-mutating tools for the main agent, excep
 writes to paths that are not code. Code is anything inside a git work tree (a .git
 directory or a linked worktree's .git file). Fails open on unparseable input.
 Disable for the main session with CLAUDE_MAIN_WRITE=1 (this does not lift reviewer rules).
-Reviewer subagents (payload `agent_id` set and `agent_type` exactly `reviewer`, which also does failure
-diagnosis) and designer subagents (`agent_type` exactly `designer`) get the read-only rules of the reviewer kind (is_reviewer), and may start a shell command with `cd <path> &&`
-(or a plain `cd <path>`). Reviewers never get main's git/gh allowances (rules 6, 7 and 9 below).
+Reviewer subagents (payload `agent_id` set and `agent_type` exactly `reviewer`) and designer subagents
+(`agent_type` exactly `designer`) get the read-only rules of the reviewer kind (is_reviewer), and may start
+a shell command with `cd <path> &&` (or a plain `cd <path>`). Reviewers never get main's git/gh allowances
+(rules 6, 7 and 9 below).
 Reviewer writes are limited to temp roots (the job tmp dir and /tmp/claude-UID): no plans dirs, no memory dir.
 Other subagents, including `executor`, are unrestricted.
 Machine-local settings come from one config file (not committed): the path in
@@ -205,8 +206,7 @@ def write_denial(path, cwd, tmp_only=False):
     if _in_allowed_root(typed, real, cwd, tmp_only):
         return None
     if tmp_only:
-        return ("reviewer agents may write only temp roots (job tmp dir, /tmp/claude-UID); "
-                "the rule covers reviewer and designer agents alike")
+        return "reviewer and designer agents may write only temp roots (job tmp dir, /tmp/claude-UID)"
     repo = code_root(path, cwd)
     if repo:
         return "main may not edit code in a git repo/worktree (%s); delegate to an executor" % repo
@@ -1098,12 +1098,11 @@ def _extra_allowed(cmd):
     return _pattern_allowed(tokens) or is_job_script_command(cmd)
 
 
-# The subagent type `reviewer` (PR review and failure diagnosis) and the subagent type `designer` get the
+# The subagent type `reviewer` (PR review) and `designer` (design and failure diagnosis) get the
 # read-only reviewer rules (plus `cd <path> &&`). Every other agent_type, including `executor`, is not a reviewer.
 REVIEWER_TYPE = "reviewer"
 DESIGNER_TYPE = "designer"
-REVIEWER_READ_ONLY = ("The reviewer agent is read-only: report findings, never edit/commit/push. "
-                       "The designer agent is held to the same read-only rules as the reviewer agent.")
+REVIEWER_READ_ONLY = "Reviewer and designer agents are read-only: report findings, never edit/commit/push."
 # A leading `cd <path>` (plain, or followed by `&&`). The path is one bare word or one quoted
 # word; quotes, $, backticks, braces and shell operators are excluded so the match stays simple.
 # Reviewers only: plain `gh pr view|diff|checks` with bare words and options (no quotes, pipes or redirects).
@@ -1112,8 +1111,8 @@ _CD_PREFIX = re.compile(r"""\s*cd\s+('[^']*'|"[^"$`]*"|[^\s;&|<>$`{}'"\\]+)\s*(?
 
 
 def is_reviewer(agent_type):
-    """True only when a subagent's agent_type is exactly 'reviewer' (the reviewer also diagnoses failures) or
-    exactly 'designer'. Exact equality only: no prefix or pattern match."""
+    """True only when a subagent's agent_type is exactly 'reviewer' or exactly 'designer'.
+    Exact equality only: no prefix or pattern match."""
     return agent_type in (REVIEWER_TYPE, DESIGNER_TYPE)
 
 
