@@ -69,10 +69,10 @@ Gates (main session only; a payload with agent_id is a subagent and is never gat
                            and emits additionalContext: TaskCreate each task with metadata {"plan_key", "plan_id",
                            "writes"} (plus "dispatch": false where applicable), TaskUpdate addBlockedBy per edge
                            (plan ids, "D <- A, B"), then dispatch the level-0 tasks in ONE message, one Agent call
-                           each, description ending '· #<id>'. Dependency levels and the critical path length are
+                           each, subagent_type "executor", description ending '· #<id>'. Dependency levels and the critical path length are
                            listed too, then a "Files changed:" tree generated from the writes.
   PreToolUse Agent|Task    when plan.json exists, the plan is active (see Retire) and the subagent type is gated
-                           (not web-fetch, claude-code-guide, Explore, Plan, opus-reviewer, pr-reviewer-*, diagnoser-*): denied
+                           (not Explore, Plan, claude-code-guide, web-fetch): denied
                            when a plan task has no live task entry (metadata.plan_key and plan_id), when a plan
                            edge B <- A is missing from the entry's blockedBy, or when a plan task's blockedBy
                            names another plan task that is not a plan edge. Plan tasks with no entry are tolerated
@@ -128,7 +128,7 @@ HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
                   or os.path.join(HOME, ".claude", "hooks", "harness.local.json"))
 DISPATCH_TOOLS = {"Agent", "Task"}
 DEFAULT_SUBAGENT = "general-purpose"
-EXEMPT_TYPES = {"web-fetch", "claude-code-guide", "Explore", "Plan", "opus-reviewer"}
+EXEMPT_TYPES = {"Explore", "Plan", "claude-code-guide", "web-fetch", "reviewer"}
 DEFAULT_MAX_WRITES = 8
 DEFAULT_PLAN_TTL = 86400
 PLAN_WRITE_TOOLS = {"Write", "Edit", "MultiEdit"}
@@ -225,7 +225,7 @@ def plan_require_files():
 
 
 def gated_type(sub):
-    return sub not in EXEMPT_TYPES and not sub.startswith(("pr-reviewer-", "diagnoser-"))
+    return sub not in EXEMPT_TYPES
 
 
 # ---- plan text and parsing -------------------------------------------------
@@ -620,7 +620,7 @@ def context_text(doc, blockers, key):
             'Steps, in order: (1) TaskCreate each task with metadata {"plan_key": "%s", "plan_id": "<id>", '
             '"writes": [...]} (dispatch:false tasks also get "dispatch": false); (2) TaskUpdate addBlockedBy for '
             "each edge, listed as plan ids: %s; (3) dispatch every task with no blockers in ONE message, one Agent "
-            "call each, description ending '· #<task id>': now %s."
+            "call each, subagent_type \"executor\", description ending '· #<task id>': now %s."
             % (key, len(tasks), dispatchable, max(depth.values(), default=0), lvl, key, edges, now_txt))
     return dag + "\n\nFiles changed:\n" + (render_files_tree(tasks) or "(none)")
 
