@@ -1,20 +1,22 @@
 """Harness config reading and exempt_env matching, shared through _hooklib.py.
 
-main-readonly.py and subagent-worktree.py read harness.local.json and apply exempt_env through the
-shared helpers (read_json_object, harness_config_path, load_exempt_env, env_exempt). main-dirty-check.py
-uses the lenient variant env_exempt_lenient. task-gate.py, plan-gate.py and dispatch-stop.py still carry
-their own copies (they are outside this change), so they are checked here against the same expectations.
+Six hooks read harness.local.json and apply exempt_env through the shared helpers in _hooklib.py
+(read_json_object, harness_config_path, load_exempt_env, env_exempt, env_exempt_lenient). main-readonly.py,
+subagent-worktree.py and main-dirty-check.py use them directly (main-dirty-check uses the lenient variant).
+task-gate.py, plan-gate.py and dispatch-stop.py reach the same library through their own load_exempt_env and
+env_exempt names, which only delegate to it (a gate may keep those names, but not a re-implementation).
 
 This file checks:
   1. the library loader and matcher give the expected result for every case in CASES;
-  2. the three migrated hooks read the same config file and call the library (no local copy is left);
-  3. task-gate.py, plan-gate.py and dispatch-stop.py still agree with CASES;
-  4. main-readonly.py and subagent-worktree.py exit 2 when _hooklib.py is missing or broken, and
+  2. every migrated hook reads the same config file and uses the library: the three direct hooks keep no local
+     copy at all, and the three gate hooks only delegate, so each of them must agree with every case in CASES;
+  3. main-readonly.py and subagent-worktree.py exit 2 when _hooklib.py is missing or broken, and
      main-dirty-check.py exits 0 in that case (its fail-open rule).
 
 Each case writes its own config file and loads the hooks fresh, since each hook reads
 CLAUDE_HARNESS_CONFIG once, at import time.
 """
+import ast
 import importlib.util
 import json
 import os
@@ -28,13 +30,18 @@ HOOKS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HOOKS)
 import _hooklib  # noqa: E402
 
+# Hooks that call the library directly; they must keep no local copy of the loader or the config reader.
 MIGRATED = {"main-readonly": "main-readonly.py", "subagent-worktree": "subagent-worktree.py",
             "main-dirty-check": "main-dirty-check.py"}
-LOCAL_COPIES = {"task-gate": "task-gate.py", "plan-gate": "plan-gate.py", "dispatch-stop": "dispatch-stop.py"}
-# Call sites that must stay in the migrated hooks (source-level check that they use the library).
+# Gate hooks: their load_exempt_env / env_exempt names may only delegate to the library.
+GATES = {"task-gate": "task-gate.py", "plan-gate": "plan-gate.py", "dispatch-stop": "dispatch-stop.py"}
+# Call sites that must stay in the hooks (source-level check that they use the library).
 LIBRARY_CALLS = {"main-readonly": "_hooklib.env_exempt(_hooklib.read_json_object(HARNESS_CONFIG))",
                  "subagent-worktree": "_hooklib.env_exempt(_hooklib.read_json_object(HARNESS_CONFIG))",
                  "main-dirty-check": "_hooklib.env_exempt_lenient(cfg)"}
+GATE_CALLS = {"task-gate": "_hooklib.env_exempt(load_config())",
+              "plan-gate": "_hooklib.env_exempt(_hooklib.read_json_object(HARNESS_CONFIG))",
+              "dispatch-stop": "env_exempt = _hooklib.env_exempt"}
 VAR = "HARNESS_PARITY_ROLE"
 VALID = json.dumps({"exempt_env": {VAR: ["bot", "bot-*"]}})
 MISSING = None  # no file is written for this case
@@ -129,7 +136,7 @@ class HarnessConfigParityTest(unittest.TestCase):
             with self.subTest(case=name):
                 os.environ[VAR] = value
                 path = self._write_config(config_text)
-                mods = self._load_hooks(case_no, MIGRATED)
+                mods = self._load_hooks(case_no, {**MIGRATED, **GATES})
                 for stem, mod in mods.items():
                     self.assertEqual(mod.HARNESS_CONFIG, path, "%s reads another config file" % stem)
                     self.assertIs(mod._hooklib, _hooklib, "%s does not import _hooklib" % stem)
@@ -151,13 +158,27 @@ class HarnessConfigParityTest(unittest.TestCase):
                     self.assertNotIn(local, src, "%s still has a local %s" % (stem, local))
                 self.assertIn(LIBRARY_CALLS[stem], src, "%s does not call the library exemption" % stem)
 
-    def test_local_copies_still_agree_with_every_case(self):
-        # task-gate.py, plan-gate.py and dispatch-stop.py keep their own copies; they must match the library.
+    def test_gate_hooks_delegate_to_the_library(self):
+        for stem, filename in GATES.items():
+            with self.subTest(hook=stem):
+                with open(os.path.join(HOOKS, filename), encoding="utf-8") as f:
+                    src = f.read()
+                self.assertIn("import _hooklib", src)
+                self.assertNotIn("def _read_config(", src, "%s still has a local _read_config" % stem)
+                self.assertIn(GATE_CALLS[stem], src, "%s does not call the library exemption" % stem)
+                for node in ast.walk(ast.parse(src)):
+                    if isinstance(node, ast.FunctionDef) and node.name in ("load_exempt_env", "env_exempt"):
+                        calls = {ast.unparse(c.func) for c in ast.walk(node) if isinstance(c, ast.Call)}
+                        self.assertIn("_hooklib." + node.name, calls,
+                                      "%s: local %s does not delegate to the library" % (stem, node.name))
+
+    def test_gate_loaders_agree_with_every_case(self):
+        # The gate hooks' load_exempt_env / env_exempt must return what the library returns for every case.
         for case_no, (name, config_text, value, expected_load, expected_exempt) in enumerate(CASES):
             with self.subTest(case=name):
                 os.environ[VAR] = value
                 self._write_config(config_text)
-                mods = self._load_hooks(case_no, LOCAL_COPIES)
+                mods = self._load_hooks(case_no, GATES)
                 for stem, mod in mods.items():
                     self.assertEqual(call_load(stem, mod), expected_load,
                                      "load_exempt_env in %s differs from the library" % stem)
