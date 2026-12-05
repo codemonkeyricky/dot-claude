@@ -128,7 +128,7 @@ HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
                   or os.path.join(HOME, ".claude", "hooks", "harness.local.json"))
 DISPATCH_TOOLS = {"Agent", "Task"}
 DEFAULT_SUBAGENT = "general-purpose"
-EXEMPT_TYPES = {"Explore", "Plan", "claude-code-guide", "web-fetch"}
+EXEMPT_TYPES = {"Explore", "Plan", "claude-code-guide", "web-fetch", "reviewer"}
 DEFAULT_MAX_WRITES = 8
 DEFAULT_PLAN_TTL = 86400
 PLAN_WRITE_TOOLS = {"Write", "Edit", "MultiEdit"}

@@ -401,13 +401,12 @@ def test_31_dispatch_allowed_when_task_list_matches_plan(hook):
 
 
 def test_32_gated_types_only(hook):
-    # replaces the pr-reviewer-*/diagnoser-* exemptions: only the four exempt types pass; executor and
-    # reviewer are gated like any other agent type
+    # replaces the pr-reviewer-*/diagnoser-* exemptions: the four exempt types and reviewer pass; executor and
+    # general-purpose are gated
     hook.make_plan_json(wide_plan())
-    for sub in ("Explore", "Plan", "claude-code-guide", "web-fetch"):
+    for sub in ("Explore", "Plan", "claude-code-guide", "web-fetch", "reviewer"):
         assert dispatch(hook, sub=sub) == ""
     assert decision(dispatch(hook, sub="executor")) == "deny"
-    assert decision(dispatch(hook, sub="reviewer")) == "deny"
     assert decision(dispatch(hook, sub="general-purpose")) == "deny"
 
 
@@ -416,10 +415,10 @@ def test_32b_exempt_types_exact_set():
     spec = importlib.util.spec_from_file_location("plan_gate_module", HOOK)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.EXEMPT_TYPES == {"Explore", "Plan", "claude-code-guide", "web-fetch"}
+    assert mod.EXEMPT_TYPES == {"Explore", "Plan", "claude-code-guide", "web-fetch", "reviewer"}
     assert not mod.gated_type("Plan")
     assert mod.gated_type("executor")
-    assert mod.gated_type("reviewer")
+    assert not mod.gated_type("reviewer")
 
 
 # ---- TaskUpdate edge checks ------------------------------------------------

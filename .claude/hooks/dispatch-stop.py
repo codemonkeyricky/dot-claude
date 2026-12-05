@@ -7,11 +7,18 @@ blocks the stop with a reason naming the ready tasks when the executor pool has 
 State: <STATE_DIR>/<safe session id>.json, where STATE_DIR is TASK_GATE_STATE_DIR or
 ~/.claude/hooks/state/task-gate. Keys starting with "_" are bookkeeping; every other key is a task
 id mapping to {status, owner, subject, blockedBy, metadata, dispatch_pending_at?, dispatched_at?,
-finished_at?}. A missing or unreadable state file means nothing to do.
+finished_at?, created_at?, ready_at?}. A missing or unreadable state file means nothing to do.
+
+Block counter: <STATE_DIR>/<safe session id>.stop.json, written only by this hook (never the state
+file): {"ready": [ids], "last": <latest task start or null>, "repeats": n}. It counts the blocks in a
+row for the same ready set with no dispatch in between; a changed ready set or a newer dispatch
+start resets it.
 
 Definitions:
   open blocker  an id in blockedBy whose entry exists in state and status != completed
-  ready         status pending, owner falsy, no open blocker, metadata.dispatch is not False
+  held          metadata.hold is a non-empty string (the task is parked on purpose)
+  ready         status pending, owner falsy, no open blocker, metadata.dispatch is not False,
+                not adhoc, not held
   start(e)      the later of dispatched_at and dispatch_pending_at among those set; None if neither
   finished(e)   finished_at set and finished_at >= start(e)
   running(e)    status in_progress, owner "executor", start(e) set, not finished(e), and
@@ -28,15 +35,22 @@ defaults). Parsed exactly as task-gate.py parses it:
                      else this key, else 8
   running_stale_sec  finite number above zero (bool not accepted); env TASK_GATE_RUNNING_STALE_SEC,
                      else this key, else 3600
+  stop_max_repeats   integer above zero (bool and float not accepted); else 3. The number of blocks
+                     allowed in a row for the same ready set.
 A value that does not convert or is not usable is skipped and the next source applies.
 
-Behaviour (Stop event): prints {"decision": "block", "reason": ...} and exits 0 only when K > 0.
-Silent (no output, exit 0) when: stdin is unparseable; any exception; the payload has an agent_id
-(subagent); stop_hook_active is true (block at most once per stop, never loop); CLAUDE_DISPATCH_STOP=0,
-CLAUDE_REQUIRE_TASK=0 or CLAUDE_MAIN_WRITE=1; env CLAUDE_LOCAL or LOCAL_DISPATCH is non-empty (local and
-hybrid modes dispatch one executor at a time, so there is no pool to fill); an exempt_env match in the
-harness config; K == 0.
-Each block appends one line to DISPATCH_STOP_LOG (default ~/.claude/hooks/dispatch-stop.log).
+Behaviour (Stop event): prints {"decision": "block", "reason": ...} and exits 0 only when K > 0 and
+the block counter allows another block. Silent (no output, exit 0) when: stdin is unparseable; any
+exception; the payload has an agent_id (subagent); CLAUDE_DISPATCH_STOP=0, CLAUDE_REQUIRE_TASK=0 or
+CLAUDE_MAIN_WRITE=1; env CLAUDE_LOCAL or LOCAL_DISPATCH is non-empty (local and hybrid modes dispatch
+one executor at a time, so there is no pool to fill); an exempt_env match in the harness config;
+K == 0.
+stop_hook_active does not silence the hook. The same ready set is blocked at most stop_max_repeats
+times in a row; the next stop passes and logs an "ignored" line. The count resets when the ready set
+changes or a task is dispatched after the last block. If the counter file cannot be read or written,
+a stop with stop_hook_active true passes (the old once-only rule) and a stop without it blocks.
+Each block appends one line to DISPATCH_STOP_LOG (default ~/.claude/hooks/dispatch-stop.log), and so
+does each ignored stop.
 
 Hooks run with python -I, so the helpers here are copies of task-gate.py's, not imports.
 """
@@ -47,6 +61,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 
 HOME = os.path.expanduser("~")
@@ -59,6 +74,7 @@ HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
 EXECUTOR_OWNER = "executor"
 DEFAULT_POOL = 8
 DEFAULT_STALE = 3600.0
+DEFAULT_STOP_MAX = 3
 PENDING_WINDOW = 120.0
 SUBJECT_MAX = 80
 
@@ -94,9 +110,16 @@ def env_exempt(config):
     return False
 
 
+def safe_id(sid):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", sid or "") or "unknown"
+
+
 def session_path(sid):
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid or "") or "unknown"
-    return os.path.join(STATE_DIR, safe + ".json")
+    return os.path.join(STATE_DIR, safe_id(sid) + ".json")
+
+
+def stop_path(sid):
+    return os.path.join(STATE_DIR, safe_id(sid) + ".stop.json")
 
 
 def str_list(v):
@@ -137,12 +160,19 @@ def open_among(state, ids):
             if isinstance(state.get(b), dict) and state[b].get("status") != "completed"]
 
 
+def is_held(e):
+    """metadata.hold is a non-empty string: the task is parked, not ready."""
+    h = (e.get("metadata") or {}).get("hold")
+    return isinstance(h, str) and h.strip() != ""
+
+
 def is_ready(state, tid):
     e = state[tid]
     return (e.get("status") == "pending" and not e.get("owner")
             and not open_among(state, e.get("blockedBy") or [])
             and e["metadata"].get("dispatch") is not False
-            and e["metadata"].get("adhoc") is not True)
+            and e["metadata"].get("adhoc") is not True
+            and not is_held(e))
 
 
 def is_num(v):
@@ -207,6 +237,14 @@ def stale_sec(config):
     return setting("TASK_GATE_RUNNING_STALE_SEC", "running_stale_sec", DEFAULT_STALE, _as_float, config)
 
 
+def stop_max(config):
+    """stop_max_repeats: a positive integer (bool and float not accepted); else DEFAULT_STOP_MAX."""
+    v = config.get("stop_max_repeats")
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        return DEFAULT_STOP_MAX
+    return v
+
+
 def compute(state, pool, stale, now):
     """(K, R, ready ids sorted)."""
     ready = sorted((k for k in state if is_ready(state, k)), key=tkey)
@@ -215,19 +253,77 @@ def compute(state, pool, stale, now):
     return max(0, k), running, ready
 
 
-def reason_text(state, k, running, pool, ready):
+def last_start(state):
+    """Latest start(e) over the tasks, or None: a dispatch after the last block moves it."""
+    starts = [s for s in (start_of(e) for e in state.values()) if s is not None]
+    return max(starts) if starts else None
+
+
+def read_counter(sid):
+    """(counter dict or None when missing, broken flag). A file that is not a JSON object with a list ready and
+    a non-negative integer repeats is broken; an unreadable one too."""
+    try:
+        with open(stop_path(sid), encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None, False
+    except Exception:
+        return None, True
+    reps = data.get("repeats") if isinstance(data, dict) else None
+    ok = (isinstance(data, dict) and isinstance(data.get("ready"), list)
+          and isinstance(reps, int) and not isinstance(reps, bool) and reps >= 0)
+    return (data, False) if ok else (None, True)
+
+
+def write_counter(sid, ready, last, repeats):
+    """Atomic write of the block counter. False when it cannot be written; never raises."""
+    tmp = None
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".stop-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"ready": ready, "last": last, "repeats": repeats}, f)
+        os.replace(tmp, stop_path(sid))
+        return True
+    except Exception:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
+def reason_text(state, k, running, pool, ready, repeats, limit):
     items = "; ".join("#%s %s" % (tid, (state[tid].get("subject") or "")[:SUBJECT_MAX])
                       for tid in ready[:k])
     return ("Executor pool has %d free slot(s) (%d/%d running) and ready tasks are waiting: %s. "
             "Dispatch them now in ONE message, one Agent call per ready task, "
-            "subagent_type \"executor\", description naming · #<id>. If a task is not executor work, "
-            "TaskUpdate it with metadata {\"dispatch\": false}."
-            % (k, running, pool, items))
+            "subagent_type \"executor\" (\"reviewer\" for review tasks), description naming · #<id>. "
+            "To park a ready task, set metadata.hold: \"<reason>\" (TaskUpdate metadata {\"hold\": \"<reason>\"}); "
+            "that is the only way to park one. If a task is not agent work, TaskUpdate it with metadata "
+            "{\"dispatch\": false}. (block %d of %d for this ready set)"
+            % (k, running, pool, items, repeats, limit))
 
 
-def log_block(sid, k, running, pool, ready):
+def ready_wait_map(state, ready, now):
+    """{task id: seconds since ready_at} for the ready tasks whose ready_at is known; {} when none."""
+    out = {}
+    for tid in ready:
+        ra = state[tid].get("ready_at")
+        if is_num(ra) and now >= ra:
+            out[tid] = round(now - ra, 3)
+    return out
+
+
+def log_stop(sid, k, running, pool, ready, repeats, ignored=None, waits=None):
+    """One line to DISPATCH_STOP_LOG: a block, or an ignored stop when ignored holds the reason. Never raises."""
     rec = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(), "session_id": sid,
-           "k": k, "running": running, "pool": pool, "ready": ready[:k]}
+           "k": k, "running": running, "pool": pool, "ready": ready[:k], "repeats": repeats}
+    if ignored:
+        rec["ignored"] = ignored
+    if waits:
+        rec["ready_wait_sec"] = waits
     try:
         os.makedirs(os.path.dirname(LOG) or ".", exist_ok=True)
         with open(LOG, "a", encoding="utf-8") as f:
@@ -244,8 +340,6 @@ def main():
     if not isinstance(payload, dict):
         return
     if payload.get("agent_id"):
-        return
-    if payload.get("stop_hook_active") is True:
         return
     if (os.environ.get("CLAUDE_DISPATCH_STOP") == "0" or os.environ.get("CLAUDE_REQUIRE_TASK") == "0"
             or os.environ.get("CLAUDE_MAIN_WRITE") == "1"):
@@ -266,9 +360,27 @@ def main():
     k, running, ready = compute(state, pool, stale, now)
     if k <= 0:
         return
-    log_block(sid, k, running, pool, ready)
+    active = payload.get("stop_hook_active") is True
+    limit = stop_max(config)
+    last = last_start(state)
+    cnt, broken = read_counter(sid)
+    if broken:
+        if active:  # old rule when the counter is unusable: a continued stop passes
+            log_stop(sid, k, running, pool, ready, 0, ignored="counter unreadable")
+            return
+        reps = 0
+    else:
+        same = cnt is not None and cnt["ready"] == ready and cnt.get("last") == last
+        reps = cnt["repeats"] if same else 0
+    if reps >= limit:
+        log_stop(sid, k, running, pool, ready, reps, ignored="repeat limit %d reached" % limit)
+        return
+    if not write_counter(sid, ready, last, reps + 1) and active:
+        log_stop(sid, k, running, pool, ready, reps, ignored="counter unwritable")
+        return
+    log_stop(sid, k, running, pool, ready, reps + 1, waits=ready_wait_map(state, ready[:k], now))
     print(json.dumps({"decision": "block",
-                      "reason": reason_text(state, k, running, pool, ready)}))
+                      "reason": reason_text(state, k, running, pool, ready, reps + 1, limit)}))
 
 
 if __name__ == "__main__":

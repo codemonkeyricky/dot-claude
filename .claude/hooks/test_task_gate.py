@@ -2139,5 +2139,100 @@ class ReportGate(unittest.TestCase):
         self.assertNotIn("last_report", self.sA_state()["1"])
 
 
+class ParallelGate(unittest.TestCase):
+    """Parallel dispatch: completion text, the passing-report preview, ready_at and ready_wait_sec, and hold.
+    Borrows T's and ReportGate's harness helpers without inheriting their tests."""
+    setUp = T.setUp
+    tearDown = T.tearDown
+    _run = T._run
+    post = T.post
+    create = T.create
+    update = T.update
+    clog_lines = T.clog_lines
+    pre = ReportGate.pre
+    dispatch = ReportGate.dispatch
+    stop = ReportGate.stop
+    sA_state = ReportGate.sA_state
+    ctx = ReportGate.ctx
+
+    def test_completion_text_dispatches_in_one_message_without_taskupdate(self):
+        for i in (1, 2, 3):
+            self.create(i)
+        self.update(2, addBlockedBy=["1"])
+        self.update(3, addBlockedBy=["1"])
+        text = self.ctx(self.update(1, status="completed"))
+        self.assertIn("ONE message", text)
+        self.assertIn('subagent_type "executor"', text)
+        self.assertIn("· #<id>", text)
+        self.assertNotIn("TaskUpdate", text)
+        self.assertNotIn('owner="executor"', text)
+
+    def test_passing_report_names_the_dependents_it_unblocks(self):
+        self.dispatch(1)
+        self.create(2)
+        self.create(3)
+        self.update(2, addBlockedBy=["1"])
+        self.update(3, addBlockedBy=["1"])
+        self.assertEqual(self.stop(report_block([("unit", "PASS")], scope="done")).stdout, "")
+        self.assertEqual(self.ctx(self.create(9)),
+                         "#1 passed; once it is marked completed #2, #3 become ready — verify, mark it, "
+                         "then dispatch them in one message.")
+        self.assertEqual(self.create(10).stdout, "")  # once only
+
+    def test_failing_report_names_no_dependents(self):
+        self.dispatch(1)
+        self.create(2)
+        self.update(2, addBlockedBy=["1"])
+        self.stop(report_block([("unit", "FAIL")], scope="partial", fo="E1"))
+        self.assertNotIn("passed; once", self.ctx(self.create(9)))
+
+    def test_passing_report_without_dependents_emits_nothing(self):
+        self.dispatch(1)
+        self.stop(report_block([("unit", "PASS")], scope="done"))
+        self.assertEqual(self.create(9).stdout, "")
+
+    def test_ready_at_set_on_create_and_when_last_blocker_completes(self):
+        self.create(1)
+        self.create(2)
+        self.update(2, addBlockedBy=["1"])
+        self.assertIsInstance(self.sA_state()["1"]["ready_at"], float)
+        self.assertIsInstance(self.sA_state()["1"]["created_at"], float)
+        self.assertNotIn("ready_at", self.sA_state()["2"])
+        self.update(1, status="completed")
+        self.assertIsInstance(self.sA_state()["2"]["ready_at"], float)
+
+    def test_completion_log_carries_ready_wait_sec(self):
+        self.dispatch(1)
+        self.update(1, status="completed")
+        recs = [r for r in self.clog_lines() if r.get("kind") == "task" and r.get("task_id") == "1"]
+        self.assertEqual(len(recs), 1)
+        self.assertGreaterEqual(recs[0]["ready_wait_sec"], 0)
+
+    def test_held_task_is_skipped_by_completion_text(self):
+        for i in (1, 2, 3):
+            self.create(i)
+        self.update(2, addBlockedBy=["1"])
+        self.update(3, addBlockedBy=["1"])
+        self.update(2, metadata={"hold": "waits for review"})
+        text = self.ctx(self.update(1, status="completed"))
+        self.assertIn('#3 "probe"', text)
+        self.assertNotIn('#2 "probe"', text)
+
+    def test_hold_removed_makes_task_ready_again(self):
+        self.create(4)
+        self.create(6)
+        self.update(6, addBlockedBy=["4"])
+        self.update(6, metadata={"hold": "later"})
+        self.update(6, metadata={"hold": None})
+        text = self.ctx(self.update(4, status="completed"))
+        self.assertIn('#6 "probe"', text)
+        self.assertIsInstance(self.sA_state()["6"]["ready_at"], float)
+
+    def test_held_task_can_still_be_dispatched_explicitly(self):
+        self.create(7)
+        self.update(7, metadata={"hold": "parked"})
+        self.assertEqual(self.pre("executor", ti_extra={"description": "task #7"}).stdout, "")
+
+
 if __name__ == "__main__":
     unittest.main()

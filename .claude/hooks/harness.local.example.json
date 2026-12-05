@@ -5,6 +5,7 @@
   "plan_max_writes": 8,
   "plan_ttl_sec": 86400,
   "require_background": true,
+  "stop_max_repeats": 3,
   "agent_budget": {
     "default": {"soft": 150, "hard": 200},
     "types": {

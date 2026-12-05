@@ -227,7 +227,7 @@ DEFAULT_POOL = 8
 DEFAULT_REVIEWER_MAX = 3
 DEFAULT_STALE = 3600.0
 PENDING_WINDOW = 120.0
-TIME_FIELDS = ("dispatch_pending_at", "dispatched_at", "finished_at")
+TIME_FIELDS = ("dispatch_pending_at", "dispatched_at", "finished_at", "created_at", "ready_at")
 
 
 def owner_of(subagent):
@@ -722,12 +722,34 @@ def open_among(state, ids):
     return out
 
 
+def is_held(e):
+    """True when metadata.hold is a non-empty string: the task is parked, so it is not ready. An explicit dispatch
+    of a held task still works (claim_problem does not look at hold)."""
+    h = (e.get("metadata") or {}).get("hold")
+    return isinstance(h, str) and h.strip() != ""
+
+
 def is_ready(state, tid):
     e = state[tid]
     meta = e.get("metadata") or {}
     return (e.get("status") == "pending" and not e.get("owner")
             and not open_among(state, e.get("blockedBy") or [])
-            and meta.get("dispatch") is not False and not is_adhoc(e))
+            and meta.get("dispatch") is not False and not is_adhoc(e) and not is_held(e))
+
+
+def stamp_ready(state, now):
+    """ready_at: the first time a ready task is seen ready (set only when absent). Never raises."""
+    for k, e in entries(state):
+        if not is_num(e.get("ready_at")) and is_ready(state, k):
+            e["ready_at"] = now
+
+
+def ready_wait(e):
+    """Seconds from ready_at to the dispatch time (start_of), rounded; None when either is unknown or negative."""
+    s = start_of(e)
+    if s is None or not is_num(e.get("ready_at")) or s < e["ready_at"]:
+        return None
+    return round(s - e["ready_at"], 3)
 
 
 def ready_ids(state):
@@ -1446,6 +1468,39 @@ def match_run_task(state, agent_type, p):
         len(cands), owner, ", ".join("#" + c for c in cands), len(hits))
 
 
+def report_passed(text):
+    """True when the last REPORT block has at least one CHECK, every CHECK is PASS and SCOPE is done."""
+    rep = parse_report(text)
+    return bool(rep and rep["checks"] and all(v == "PASS" for _, v in rep["checks"]) and rep["scope"] == "done")
+
+
+def preview_line(state, tid):
+    """Passing-report preview for #tid: the pending, unheld, dispatchable tasks whose ONLY open blocker is #tid, in
+    one line. None when there are none."""
+    deps = sorted((k for k, e in entries(state)
+                   if k != tid and e.get("status") == "pending" and not e.get("owner")
+                   and (e.get("metadata") or {}).get("dispatch") is not False
+                   and not is_adhoc(e) and not is_held(e)
+                   and open_among(state, e.get("blockedBy") or []) == [tid]), key=tkey)
+    if not deps:
+        return None
+    return ("#%s passed; once it is marked completed %s %s ready — verify, mark it, then dispatch them in one message."
+            % (tid, ", ".join("#" + d for d in deps), "becomes" if len(deps) == 1 else "become"))
+
+
+def report_preview(sid):
+    """Main session, after a PostToolUse of a HINT_TOOLS tool: the queued passing-report previews (state key
+    _previews, written by finish_agent), delivered once, the same channel as report_hint."""
+    with Lock(sid):
+        state = load(sid)
+        lines = state.get("_previews")
+        if not isinstance(lines, list) or not lines:
+            return None
+        state.pop("_previews", None)
+        save(sid, state)
+    return " ".join(str(x) for x in lines) or None
+
+
 def finish_agent(sid, agent_type, now, p=None):
     """SubagentStop: the run's task (match_run_task) gets finished_at = now when it has a start and no finish. An
     executor's task also gets last_report from its final REPORT block. An ad-hoc task ends with its run (completed,
@@ -1463,8 +1518,15 @@ def finish_agent(sid, agent_type, now, p=None):
         e = state[tid]
         changed = False
         if e.get("owner") == EXECUTOR and e.get("status") == "in_progress":
-            e["last_report"] = last_report_of(executor_final_text(p), len(rounds_of(e)))
+            final = executor_final_text(p)
+            e["last_report"] = last_report_of(final, len(rounds_of(e)))
             changed = True
+            line = preview_line(state, tid) if report_passed(final) else None
+            if line:
+                pv = state.get("_previews")
+                if not isinstance(pv, list):
+                    pv = state["_previews"] = []
+                pv.append(line)
         if e.get("status") == "in_progress" and start_of(e) is not None and not is_finished(e):
             e["finished_at"] = now
             changed = True
@@ -1489,11 +1551,14 @@ def post_create(sid, ti, resp):
     with Lock(sid):
         state = load(sid)
         prev = state.get(tid)
+        now = time.time()
         e = new_entry(subject)
         e["metadata"] = clean_meta(ti.get("metadata"))
+        e["created_at"] = now
         if isinstance(prev, dict):
             e["blockedBy"] = str_list(prev.get("blockedBy"))
         state[tid] = e
+        stamp_ready(state, now)
         save(sid, state)
 
 
@@ -1503,10 +1568,9 @@ def completion_text(state, done):
         return None
     newly = [t for t in ready if done in state[t].get("blockedBy", [])]
     order = newly + [t for t in ready if t not in newly]
-    return ('Task #%s completed. Ready to dispatch now (no open blockers): %s. Dispatch ALL of them in '
-            'parallel: next message = one TaskUpdate per task (status=in_progress, owner="executor" for Haiku '
-            'executor work, owner="reviewer" for review or diagnosis), then the following message = one Agent call per '
-            'task, all in that single message, each description naming its task as "· #<id>". '
+    return ('Task #%s completed. Ready to dispatch now (no open blockers): %s. Dispatch ALL of them in ONE message: '
+            'one Agent call per task, subagent_type "executor" (subagent_type "reviewer" for review tasks), each '
+            'description naming its task as "· #<id>". '
             'Mark a task metadata {"dispatch": false} if it is yours or the user\'s, not an agent\'s.'
             % (done, ", ".join(fmt(state, t) for t in order))) + " " + pool_line(state)
 
@@ -1514,7 +1578,7 @@ def completion_text(state, done):
 def completion_record(sid, tid, e, p):
     """One line of the completion log, built from the entry after the update."""
     p = p if isinstance(p, dict) else {}
-    return {"kind": "task",
+    rec = {"kind": "task",
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "session_id": sid,
             "cwd": p.get("cwd") or None,
@@ -1526,6 +1590,10 @@ def completion_record(sid, tid, e, p):
             "agent_type": p.get("agent_type") or None,
             "rounds": [{"model": r.get("model"), "effort": r.get("effort")} for r in rounds_of(e)
                        if isinstance(r, dict)]}
+    w = ready_wait(e)
+    if w is not None:
+        rec["ready_wait_sec"] = w  # dispatch time minus ready_at; absent when either is unknown
+    return rec
 
 
 def rounds_of(e):
@@ -1563,6 +1631,7 @@ def post_update(sid, ti, main_agent, p=None):
             if not was_known:
                 e = new_entry()
             old_status, old_owner = e.get("status"), e.get("owner")
+            was_held = is_held(e)
             if status:
                 e["status"] = str(status)
             if "owner" in ti:
@@ -1581,6 +1650,10 @@ def post_update(sid, ti, main_agent, p=None):
                     else:
                         cur[k] = v
                 e["metadata"] = cur
+            if was_held and not is_held(e):
+                e.pop("ready_at", None)  # hold removed: ready again from now (stamp_ready below)
+            if str_list(ti.get("addBlockedBy")):
+                e.pop("ready_at", None)  # a new blocker: not ready until it clears (ready_at starts over)
             e["blockedBy"] = str_list((e.get("blockedBy") or []) + str_list(ti.get("addBlockedBy")))
             state[tid] = e
             if status == "completed" and (not was_known or old_status != "completed"):
@@ -1590,6 +1663,7 @@ def post_update(sid, ti, main_agent, p=None):
                 if not isinstance(other, dict):
                     other = new_entry()
                     state[x] = other
+                other.pop("ready_at", None)  # a new blocker on it: ready_at starts over
                 other["blockedBy"] = str_list((other.get("blockedBy") or []) + [tid])
         if main_agent and status == "completed":
             lr = state[tid].get("last_report")
@@ -1599,6 +1673,7 @@ def post_update(sid, ti, main_agent, p=None):
                 warn = ("Task #%s was marked completed but its last executor REPORT failed (%s); next ladder "
                         "step: %s. Reopen it if the failure was real." % (tid, report_what(lr), lr.get("step")))
             text = " ".join(x for x in (warn, completion_text(state, tid)) if x) or None
+        stamp_ready(state, time.time())
         save(sid, state)
         if record:
             log_completion(record)
@@ -1844,7 +1919,7 @@ def main():
         if event == "PostToolUse":
             text = post(sid, tool, ti, p.get("tool_response"), main_agent, p)
             if main_agent and tool in HINT_TOOLS:
-                text = " ".join(x for x in (text, report_hint(sid)) if x) or None
+                text = " ".join(x for x in (text, report_hint(sid), report_preview(sid)) if x) or None
             sweep()
             if text:
                 print(json.dumps({"hookSpecificOutput": {

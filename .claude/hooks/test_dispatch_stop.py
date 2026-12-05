@@ -193,9 +193,10 @@ def test_dispatch_false_ignored(env):
     assert env.run() == ""
 
 
-def test_stop_hook_active_silent(env):
+def test_stop_hook_active_still_blocks(env):
+    # was: stop_hook_active silenced the hook; now the repeat counter bounds it (see the repeat-limit tests)
     env.write_state({"1": task(subject="ready")})
-    assert env.run({"stop_hook_active": True}) == ""
+    assert blocked(env.run({"stop_hook_active": True}))["decision"] == "block"
 
 
 def test_subagent_payload_silent(env):
@@ -366,3 +367,88 @@ def test_pending_older_than_dispatch_uses_stale_window(env):
     env.write_state({"1": task("in_progress", "executor", dispatched_at=fresh(300), dispatch_pending_at=fresh(400)),
                      "2": task(subject="waiting")})
     assert env.run() == ""
+
+
+def counter_path(env):
+    return env.state_dir / (SID + ".stop.json")
+
+
+def test_repeat_limit_passes_fourth_stop_and_logs_ignored(env):
+    env.write_state({"1": task(subject="ready")})
+    for n in (1, 2, 3):
+        assert "(block %d of 3" % n in blocked(env.run({"stop_hook_active": True}))["reason"]
+    assert env.run({"stop_hook_active": True}) == ""
+    assert "ignored" in env.log.read_text(encoding="utf-8")
+    assert env.run() == ""  # the limit holds for later stops until the ready set or a dispatch changes
+
+
+def test_stop_max_repeats_from_config(env):
+    env.write_config({"stop_max_repeats": 1})
+    env.write_state({"1": task(subject="ready")})
+    assert blocked(env.run())["decision"] == "block"
+    assert env.run() == ""
+
+
+def test_changed_ready_set_resets_counter(env):
+    env.write_state({"1": task(subject="ready")})
+    for _ in range(3):
+        blocked(env.run())
+    assert env.run() == ""
+    env.write_state({"1": task(subject="ready"), "2": task(subject="also ready")})
+    assert "(block 1 of 3" in blocked(env.run())["reason"]
+
+
+def test_dispatch_between_stops_resets_counter(env):
+    env.write_config({"pool_size": 3})
+    env.write_state({"1": task(subject="ready"),
+                     "2": task("in_progress", "executor", subject="running", dispatched_at=fresh(300))})
+    for _ in range(3):
+        blocked(env.run())
+    assert env.run() == ""
+    env.write_state({"1": task(subject="ready"),
+                     "2": task("in_progress", "executor", subject="running", dispatched_at=fresh(5))})
+    assert "(block 1 of 3" in blocked(env.run())["reason"]
+
+
+def test_held_task_is_not_ready_until_hold_removed(env):
+    env.write_state({"1": task(subject="parked", metadata={"hold": "waits for design"})})
+    assert env.run() == ""
+    env.write_state({"1": task(subject="parked", metadata={})})
+    assert blocked(env.run())["decision"] == "block"
+
+
+def test_block_text_names_hold_and_executor_dispatch(env):
+    env.write_state({"1": task(subject="ready")})
+    reason = blocked(env.run())["reason"]
+    assert "metadata.hold" in reason
+    assert 'subagent_type \"executor\"' in reason
+    assert "status=in_progress" not in reason
+
+
+def test_broken_counter_falls_back_to_once_rule(env):
+    env.write_state({"1": task(subject="ready")})
+    counter_path(env).write_text("{not json", encoding="utf-8")
+    assert env.run({"stop_hook_active": True}) == ""  # fallback: a continued stop passes
+    assert blocked(env.run())["decision"] == "block"  # not continued: blocks and rewrites the counter
+    assert json.loads(counter_path(env).read_text(encoding="utf-8"))["repeats"] == 1
+
+
+def test_unwritable_counter_falls_back_to_once_rule(env):
+    env.write_state({"1": task(subject="ready")})
+    counter_path(env).mkdir()  # cannot be read as a counter or replaced by one
+    assert env.run({"stop_hook_active": True}) == ""
+    assert blocked(env.run())["decision"] == "block"
+
+
+def test_never_writes_the_task_state_file(env):
+    env.write_state({"1": task(subject="ready")})
+    before = (env.state_dir / (SID + ".json")).read_text(encoding="utf-8")
+    blocked(env.run())
+    assert (env.state_dir / (SID + ".json")).read_text(encoding="utf-8") == before
+
+
+def test_block_log_carries_ready_wait_sec(env):
+    env.write_state({"1": task(subject="ready", ready_at=fresh(60))})
+    blocked(env.run())
+    rec = json.loads(env.log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["ready_wait_sec"]["1"] >= 59
