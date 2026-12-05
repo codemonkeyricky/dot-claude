@@ -3,14 +3,14 @@
 
 Every dispatch gets a name from POOL, handed out round-robin per session (start offset
 derived from the session id, counter kept under a file lock so parallel dispatches get
-distinct names). The generic types are "executor" and "reviewer" (a reviewer's diagnose
-runs too); any other subagent_type is named the same way.
+distinct names). The generic types are "executor", "reviewer" (review runs) and "designer"
+(design and diagnose runs); any other subagent_type is named the same way.
 
 Rewrites the Agent input via updatedInput:
   description -> "<Name> · <description>"   (what the UI shows)
-  prompt      -> one-line intro + original prompt (subagent signs its report: a reviewer
-                 with its full name, anything else with its first name)
-  effort      -> "high" for a reviewer / "medium" for an executor, when the dispatch gives no
+  prompt      -> one-line intro + original prompt (subagent signs its report: a reviewer or
+                 designer with its full name, anything else with its first name)
+  effort      -> "high" for a reviewer or designer / "medium" for an executor, when the dispatch gives no
                  effort (absent, null or empty), and only while that pool actually runs on the
                  local model (local_active). An explicit effort is left as-is; so is the input
                  off-local or on a pool not routed local.
@@ -49,6 +49,7 @@ NAMES = [
 POOL = list(NAMES)
 EXECUTOR_TYPE = "executor"
 REVIEWER_TYPE = "reviewer"
+DESIGNER_TYPE = "designer"
 SEP = " · "
 
 
@@ -101,6 +102,7 @@ def next_name(session_id):
 
 def local_active():
     """(reviewer_local, executor_local): whether each pool runs on the local model.
+    The reviewer flag also covers the designer pool (both are Opus).
 
     Mirrors local-mode.py: CLAUDE_LOCAL=1 (claude-local) and LOCAL_DISPATCH=all (claude-local-all)
     route every request, main and subagents, to the local model, so both pools are local.
@@ -136,16 +138,16 @@ def main():
         name = next_name(p.get("session_id"))
     except Exception:
         return
-    # A reviewer signs with its full name ("Priya Sharma here:"); anything else with its first
-    # name ("Priya here:").
-    sign = name if sub == REVIEWER_TYPE else name.split()[0]
+    # A reviewer or designer signs with its full name ("Priya Sharma here:"); anything else with
+    # its first name ("Priya here:").
+    sign = name if sub in (REVIEWER_TYPE, DESIGNER_TYPE) else name.split()[0]
     new = dict(ti)
     new["description"] = name + SEP + desc if desc else name
     new["prompt"] = ("You are %s, the engineer assigned to this task. Start your final report with \"%s here:\".\n\n"
                      % (name, sign)) + str(ti.get("prompt") or "")
     if os.environ.get("CLAUDE_LOCAL_EFFORT") != "0" and sub is not None and not ti.get("effort"):
         reviewer_local, executor_local = local_active()
-        if sub == REVIEWER_TYPE and reviewer_local:
+        if sub in (REVIEWER_TYPE, DESIGNER_TYPE) and reviewer_local:
             new["effort"] = "high"
         elif sub == EXECUTOR_TYPE and executor_local:
             new["effort"] = "medium"
