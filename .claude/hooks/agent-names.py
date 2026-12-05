@@ -102,7 +102,7 @@ def next_name(session_id):
 def local_active():
     """(reviewer_local, executor_local): whether each pool runs on the local model.
 
-    Mirrors local-mode.py: CLAUDE_LOCAL=1 (claude-local) and LOCAL_DISPATCH=all (claude-local-all)
+    Mirrors local-mode.py: CLAUDE_LOCAL=1 (claude-hybrid --direct) and LOCAL_DISPATCH=all
     route every request, main and subagents, to the local model, so both pools are local.
     LOCAL_DISPATCH=1 or subagents routes only the Haiku executors local; the Opus reviewer still
     goes to Anthropic, so only the executor flag is set. Off-local is (False, False).
