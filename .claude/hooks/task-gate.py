@@ -213,7 +213,7 @@ EXEMPT_TYPES = set(_hooklib.READ_ONLY_HELPER_TYPES)  # plan-gate.py adds "review
 REVIEW_EFFORTS = ("", "high", "xhigh", "max")  # reviewer and designer effort: omitted (None or empty), or high and above
 ESCALATE_DEFAULT = ["sonnet"]
 OPUS_DENY_TEXT = ("opus is never allowed for executors (Haiku first, Sonnet is the only escalation; "
-                  "Opus is for the main session and reviewers)")
+                  "Opus is for the main session, reviewers and designers)")
 SUBAGENT_DENY = ("Subagents may not dispatch agents (prevents unreviewed Opus/Sonnet spend); "
                  "report back to the main session instead.")
 ESCALATE_CLASSES = ("scale", "verify", "debug", "coupled")
