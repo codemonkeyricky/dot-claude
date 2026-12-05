@@ -194,8 +194,12 @@ class T(unittest.TestCase):
         self.assertEqual(self.decide(self.sub("Monitor", self.main, command=None)), "allow")
 
     def test_exempt_agent_types(self):
-        for at in ["Explore", "opus-reviewer", "pr-reviewer-2", "diagnoser-1"]:
+        for at in ["Explore", "reviewer"]:
             self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type=at)), "allow", at)
+
+    def test_executor_not_exempt(self):
+        self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type="reviewer")), "allow")
+        self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type="executor")), "deny")
 
     def test_exempt_env_switches(self):
         self.assertEqual(self.decide(self.sh("rm a", self.main), {"CLAUDE_SUBAGENT_ANYWHERE": "1"}), "allow")

@@ -130,17 +130,15 @@ class T(unittest.TestCase):
         self.assertEqual(run("not json"), "allow")
         self.assertEqual(run(""), "allow")
         self.assertEqual(run(self.p("Bash", command="rm x"), {"CLAUDE_MAIN_WRITE": "1"}), "allow")
-    def test_deny_reason_names_new_pool(self):
-        pool = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexlor-ain",
-                "nyxa-prell", "oomrak-zhee", "xilth-varo", "juun-ketrax", "plimm-oraxi"]
+    def test_deny_reason_names_executor(self):
+        old_names = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexlor-ain",
+                     "nyxa-prell", "oomrak-zhee", "xilth-varo", "juun-ketrax", "plimm-oraxi"]
         repo = _git_repo(self.d + "/repo")
         for pl in [dict(self.p("Bash", command="rm x"), cwd=repo), self.p("Write", file_path=repo + "/src/a.ts")]:
             msg = reason(pl)
-            named = [s for s in pool if 'subagent_type="%s"' % s in msg]
-            self.assertEqual(len(named), 1, msg)
-            self.assertIn("qorvax-tel", msg)
-            self.assertIn("plimm-oraxi", msg)
-            self.assertNotIn("old-executor-name", msg)  # retired executor name
+            self.assertIn('subagent_type="executor"', msg)
+            for old in old_names:
+                self.assertNotIn(old, msg)  # retired executor names
 
 
 # Import the hook in-process with the test config active; the module reads it at import time.
@@ -688,9 +686,9 @@ class CodePathWrites(unittest.TestCase):
         self.assertEqual(run(self.write(job + "/tmp/a.txt", repo), self.env(CLAUDE_JOB_DIR=job)), "allow")
     def test_reviewer_non_temp_non_repo_path_denied(self):
         for f in [self.cwd + "/notes.md", self.home + "/.claude/notes/x.md"]:
-            self.assertEqual(run(self.write(f, self.cwd, agent="pr-reviewer-2"), self.env()), "deny", f)
+            self.assertEqual(run(self.write(f, self.cwd, agent="reviewer"), self.env()), "deny", f)
         job = os.path.join(self.root, "job")
-        self.assertEqual(run(self.write(job + "/tmp/a.txt", self.cwd, agent="pr-reviewer-2"),
+        self.assertEqual(run(self.write(job + "/tmp/a.txt", self.cwd, agent="reviewer"),
                              self.env(CLAUDE_JOB_DIR=job)), "allow")
     def test_deny_log_has_reason_and_long_detail(self):
         repo = _git_repo(os.path.join(self.root, "logrepo"))
@@ -714,7 +712,7 @@ class CodePathWrites(unittest.TestCase):
         self.assertIn("e" * 1000, last)
         self.assertNotIn(".py || reason=", last)  # detail is cut at 2000 characters
     def test_deny_log_reason_for_reviewer(self):
-        self.assertEqual(run(self.write(self.cwd + "/notes.md", self.cwd, agent="pr-reviewer-2"), self.env()), "deny")
+        self.assertEqual(run(self.write(self.cwd + "/notes.md", self.cwd, agent="reviewer"), self.env()), "deny")
         self.assertIn("|| reason=Write to ", self.log_lines()[-1])
         self.assertIn("reviewer agents may write only temp roots", self.log_lines()[-1])
 
@@ -837,63 +835,72 @@ class TestReviewerReadOnly(unittest.TestCase):
             pl["agent_id"] = "a1"
             pl["agent_type"] = agent_type
         return pl
+    def test_reviewer_type_denied_writes_and_git_push(self):
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=self.d + "/f.txt")), "deny")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="git push origin HEAD")), "deny")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="git push")), "deny")
+    def test_executor_not_treated_as_reviewer(self):
+        self.assertTrue(mr.is_reviewer("reviewer"))
+        self.assertFalse(mr.is_reviewer("executor"))
+        self.assertEqual(run(self.p("Write", "executor", file_path=self.d + "/f.txt")), "allow")
+        self.assertEqual(run(self.p("Bash", "executor", command="git push origin HEAD")), "allow")
     def test_reviewer_denied_writes_and_mutating_shell(self):
-        for t in ["pr-reviewer-2", "opus-reviewer"]:
+        for t in ["reviewer"]:
             self.assertEqual(run(self.p("Write", t, file_path=self.d + "/f.txt")), "deny", t)
             self.assertEqual(run(self.p("Edit", t, file_path=self.d + "/f.txt")), "deny", t)
             for c in ["echo x > f", "git commit -m x", "git push"]:
                 self.assertEqual(run(self.p("Bash", t, command=c)), "deny", (t, c))
     def test_reviewer_kill_switch_does_not_lift_rules(self):
-        self.assertEqual(run(self.p("Bash", "pr-reviewer-1", command="git push"), {"CLAUDE_MAIN_WRITE": "1"}), "deny")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="git push"), {"CLAUDE_MAIN_WRITE": "1"}), "deny")
     def test_reviewer_allowed_readonly_and_cd_prefix(self):
         for c in ["git diff", "gh pr view 1", "cd /tmp && git log -1", "cd /tmp", "cd '/tmp/x y' && git diff"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "allow", c)
-    def test_diagnoser_read_only_rules(self):
-        self.assertEqual(run(self.p("Write", "diagnoser-1", file_path=self.d + "/f.txt")), "deny")
-        self.assertEqual(run(self.p("Bash", "diagnoser-1", command="grep -n foo file.txt")), "allow")
-        self.assertEqual(run(self.p("Bash", "diagnoser-1", command="python3 -c 'print(1)'")), "deny")
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "allow", c)
+    def test_reviewer_diagnosis_rules_read_only(self):
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=self.d + "/f.txt")), "deny")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="grep -n foo file.txt")), "allow")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="python3 -c 'print(1)'")), "deny")
     def test_reviewer_cd_does_not_allow_mutation(self):
         for c in ["cd /tmp && rm x", "cd /tmp; git log -1", "cd /tmp && echo x > f", "cd /tmp &&", "cd $HOME && git log",
                   "gh pr merge 1", "gh pr ready 1", "gh pr view 1 > f"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "deny", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_reviewer_denial_message(self):
-        msg = reason(self.p("Write", "pr-reviewer-2", file_path=self.d + "/f.txt"))
-        self.assertIn("Reviewer and diagnoser agents are read-only: report findings, never edit/commit/push.", msg)
+        msg = reason(self.p("Write", "reviewer", file_path=self.d + "/f.txt"))
+        self.assertIn("The reviewer agent is read-only: report findings, never edit/commit/push.", msg)
         self.assertNotIn("subagent_type", msg)
     def test_executor_still_unrestricted(self):
-        self.assertEqual(run(self.p("Write", "qorvax-tel", file_path="/etc/zz-not-allowed")), "allow")
-        self.assertEqual(run(self.p("Bash", "qorvax-tel", command="rm -rf /tmp/zz-nothing")), "allow")
+        self.assertEqual(run(self.p("Write", "executor", file_path="/etc/zz-not-allowed")), "allow")
+        self.assertEqual(run(self.p("Bash", "executor", command="rm -rf /tmp/zz-nothing")), "allow")
     def test_reviewer_cd_gh_views_allowed(self):
         for c in ["cd /x && gh pr view 3 --json url,headRefOid", "cd /x && gh pr diff 3"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "allow", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "allow", c)
     def test_reviewer_cd_gh_redirect_and_merge_denied(self):
         for c in ["cd /x && gh pr diff 3 > f", "cd /x && gh pr merge 3"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "deny", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_reviewer_pytest_and_unittest_denied(self):
         for c in ["cd /x && python3 -m pytest -q .claude/hooks", "cd /x && python3 -m unittest discover -s /tmp/claude-1000",
                   "cd /x && python3 -m pytest --junitxml=/home/u/.bashrc", "cd /x && python3 -m pytest -p evilmod"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "deny", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_monitor_without_command_key_does_not_crash(self):
         for pl in [{"tool_name": "Monitor", "tool_input": {"timeout_ms": 1000}, "cwd": self.d},
                    {"tool_name": "Monitor", "tool_input": {}, "cwd": self.d}]:
             self.assertIn(run(pl), ("allow", "deny"), pl)
     def test_reviewer_pytest_redirect_denied(self):
         for c in ["python3 -m pytest -q > out", "python3 -m pytest -q | tail", "python3 -m pytest -q; rm x"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "deny", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_main_pytest_unchanged(self):
         self.assertEqual(run({"tool_name": "Bash", "tool_input": {"command": "python3 -m pytest -q"}, "cwd": self.d}), "deny")
     def test_reviewer_write_to_memory_denied(self):
-        self.assertEqual(run(self.p("Write", "pr-reviewer-2", file_path=HOME + "/.claude/projects/x/memory/MEMORY.md")), "deny")
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=HOME + "/.claude/projects/x/memory/MEMORY.md")), "deny")
     def test_reviewer_write_to_plans_denied(self):
-        self.assertEqual(run(self.p("Write", "pr-reviewer-2", file_path=HOME + "/.claude/plans/p.md")), "deny")
-        self.assertEqual(run(self.p("Write", "pr-reviewer-2", file_path=self.d + "/.claude/plans/p.md")), "deny")
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=HOME + "/.claude/plans/p.md")), "deny")
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=self.d + "/.claude/plans/p.md")), "deny")
     def test_reviewer_write_to_job_tmp_allowed(self):
-        self.assertEqual(run(self.p("Write", "pr-reviewer-2", file_path="/j/tmp/a"), {"CLAUDE_JOB_DIR": "/j"}), "allow")
+        self.assertEqual(run(self.p("Write", "reviewer", file_path="/j/tmp/a"), {"CLAUDE_JOB_DIR": "/j"}), "allow")
     def test_main_write_to_plans_still_allowed(self):
         self.assertEqual(run({"tool_name": "Write", "tool_input": {"file_path": HOME + "/.claude/plans/p.md"}, "cwd": self.d}), "allow")
     def test_monitor_git_push_denied_main_and_reviewer(self):
         self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "git push origin HEAD"}, "cwd": self.d}), "deny")
-        self.assertEqual(run(self.p("Monitor", "pr-reviewer-2", command="git push origin HEAD")), "deny")
+        self.assertEqual(run(self.p("Monitor", "reviewer", command="git push origin HEAD")), "deny")
     def test_monitor_git_log_allowed_main(self):
         self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "git log -1"}, "cwd": self.d}), "allow")
 
@@ -972,8 +979,8 @@ class MainAllowCommandsAndJobScripts(unittest.TestCase):
     def test_reviewer_not_allowed_pattern_command(self):
         cfg = self.cfg_allow(["make build", "*"])
         self.assertTrue(self.ok("make build", cfg))
-        self.assertEqual(run(self.pl("make build", "pr-reviewer-1"), self.env(cfg)), "deny")
-        self.assertEqual(run(self.pl("make build", "opus-reviewer"), self.env(cfg)), "deny")
+        self.assertEqual(run(self.pl("make build", "reviewer"), self.env(cfg)), "deny")
+        self.assertEqual(run(self.pl("make build", "executor"), self.env(cfg)), "allow")  # executor is not a reviewer
 
     def test_job_tmp_script_rules(self):
         jobs = os.path.join(self.home, ".claude", "jobs")
@@ -1016,8 +1023,8 @@ class MainAllowCommandsAndJobScripts(unittest.TestCase):
     def test_job_script_refused_for_reviewers(self):
         script = os.path.join(self.home, ".claude", "jobs", "abcd1234", "tmp", "s.sh")
         self.assertTrue(self.ok("bash '%s'" % script))
-        self.assertEqual(run(self.pl("bash '%s'" % script, "pr-reviewer-2"), self.env()), "deny")
-        self.assertEqual(run(self.pl("bash '%s'" % script, "opus-reviewer"), self.env()), "deny")
+        self.assertEqual(run(self.pl("bash '%s'" % script, "reviewer"), self.env()), "deny")
+        self.assertEqual(run(self.pl("bash '%s'" % script, "executor"), self.env()), "allow")  # executor is not a reviewer
 
     def test_job_tmp_backslash_traversal_policy_allows(self):
         # bash drops an unquoted backslash, so "\.\./" runs as "../" although the typed word has no '..'
@@ -1248,7 +1255,7 @@ class MainNoLooserThanOrigin(unittest.TestCase):
         script = os.path.join(self.job, "tmp", "s.sh")
         with open(script, "w", encoding="utf-8") as fh:
             fh.write("echo hi\n")
-        base = {"cwd": self.root, "agent_id": "a1", "agent_type": "pr-reviewer-1"}
+        base = {"cwd": self.root, "agent_id": "a1", "agent_type": "reviewer"}
         self.assertEqual(run(dict(base, tool_name="Bash", tool_input={"command": "echo x > /home/user/somefile"})),
                          "deny")
         self.assertEqual(run(dict(base, tool_name="Bash", tool_input={"command": "bash %s" % script}), self.env),
@@ -1487,7 +1494,7 @@ class MainProgramFlagScan(unittest.TestCase):
             self.bash(cmd, "allow")
 
 
-# Reviewer and diagnoser agents keep the read-only allowlist; main's denylist never reaches them.
+# The reviewer agent keeps the read-only allowlist; main's denylist never reaches it.
 REVIEWER_ROWS = [
     ("git fetch origin", "allow"), ("git log -1", "allow"), ("git -C @REPO@ status", "allow"),
     ("git stash list", "allow"), ("git worktree list", "allow"), ("gh pr view 1", "allow"), ("gh pr diff 1", "allow"),
@@ -1504,8 +1511,8 @@ class ReviewerRowsStayReadOnly(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         self.repo = _branch_repo(os.path.join(self.d, "repo"), "feat")
 
-    def test_reviewer_and_diagnoser_rows(self):
-        for agent_type in ("pr-reviewer-1", "diagnoser-1"):
+    def test_reviewer_rows(self):
+        for agent_type in ("reviewer",):
             for cmd, want in REVIEWER_ROWS:
                 with self.subTest(agent=agent_type, cmd=cmd):
                     got = run({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@REPO@", self.repo)},

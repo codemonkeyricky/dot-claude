@@ -6,11 +6,11 @@ Denies Bash/Monitor/PowerShell and file-mutating tools for the main agent, excep
 writes to paths that are not code. Code is anything inside a git work tree (a .git
 directory or a linked worktree's .git file). Fails open on unparseable input.
 Disable for the main session with CLAUDE_MAIN_WRITE=1 (this does not lift reviewer rules).
-Reviewer and diagnoser subagents (payload `agent_id` set and `agent_type` matching REVIEWER_GLOBS:
-opus-reviewer, pr-reviewer-*, diagnoser-*) get the same read-only rules as main, and may start a shell command with `cd <path> &&`
-(or a plain `cd <path>`).
+Reviewer subagents (payload `agent_id` set and `agent_type` exactly `reviewer`, which also does failure
+diagnosis) get the read-only rules of the reviewer kind (is_reviewer), and may start a shell command with `cd <path> &&`
+(or a plain `cd <path>`). Reviewers never get main's git/gh allowances (rules 6, 7 and 9 below).
 Reviewer writes are limited to temp roots (the job tmp dir and /tmp/claude-UID): no plans dirs, no memory dir.
-Other subagents are unrestricted.
+Other subagents, including `executor`, are unrestricted.
 Machine-local settings come from one config file (not committed): the path in
 CLAUDE_HARNESS_CONFIG, or ~/.claude/hooks/harness.local.json. See README.md, "Local config".
   readonly_scripts  extra read-only scripts (e.g. a project status check) are allowed:
@@ -42,6 +42,17 @@ option starts with it (GNU prefixes), and a short cluster when it holds a banned
 print/delete/substitute only, with no -i, -f, -s or extra scripts. git --output and --ext-diff
 are refused on every subcommand. rg --pre and --hostname-bin are refused.
 
+Main's git and gh (rules 6, 7 and 9) use a denylist, not the read-only allowlist. Rule 6 (_git_main): reads, fetch
+(a refspec may not write refs/heads/main or master, and a forced refspec may write only refs/remotes or refs/tags),
+git worktree add, list, prune and remove (never forced), git branch (never forced; main and master are never deleted or
+renamed), non-forced git push (never to main or master, never deleting, mirror or --all), stash list and remote [-v] are
+allowed. checkout, switch, reset, merge, rebase, commit, add, pull and the other GIT_MAIN_DENY subcommands, and any
+unrecognised subcommand, are refused. Rule 7 (_gh_main): gh is allowed except for an unrecognised top-level command
+(it may be an alias or extension), pr merge and pr checkout, repo delete and sync, alias set and import, extension
+install and exec, and the api forms refused by _gh_api_main. Rule 9: a script that main runs (its file operands, see
+_run_targets) has its text scanned for git and gh calls, and each call gets the same decision as a command line.
+Reviewers get neither rule: their git is the read-only allowlist and their gh is limited to REVIEWER_GH.
+
 Write rules: the main session may write any path that is not code. A path is code when it lies inside
 a git work tree, checked as typed and as its realpath (code_root). Protected paths (_protected) are never
 writable by the main session: ~/.claude/hooks, ~/.claude/agents, ~/.claude/CLAUDE.md, ~/.claude/settings.json and ~/.claude/settings.local.json,
@@ -49,31 +60,26 @@ checked as typed and by realpath, through the Write tools and shell writes alike
 root (cwd/.claude/plans, ~/.claude/plans, the job tmp dir, /tmp/claude-UID, or the memory dir) is allowed
 when it is not protected, as long as the lexical path and the realpath are both under the root and no root
 guard path is a symlink. Other code outside those roots is denied for the main session. Reviewer and
-diagnoser writes stay limited to the temp roots (tmp_only). Delete rules (main session only, rule 5): rm -r/-R
+reviewer writes stay limited to the temp roots (tmp_only). Delete rules (main session only, rule 5): rm -r/-R
 (and long-option prefixes of --recursive) and find -delete or find -exec rm are allowed only when every target
 is strictly under a scratch root (the job tmp dir or /tmp/claude-UID), checked lexically and by realpath; a
 variable, an unmatched glob, an xargs-supplied target or a relative target after a cd in the same command is
 denied. mv of a directory that is a git work tree, or holds .git within 3 levels, is denied unless it is
 strictly under scratch.
 """
-import fnmatch, json, os, posixpath, random, re, shlex, subprocess, sys, time
+import fnmatch, json, os, posixpath, re, shlex, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path",
                "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 SHELL_TOOLS = {"Bash", "Monitor", "PowerShell"}  # Monitor runs a free-form shell command too
-EXECUTOR_SLUGS = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexlor-ain",
-                  "nyxa-prell", "oomrak-zhee", "xilth-varo", "juun-ketrax", "plimm-oraxi"]
-
-
 def hint():
-    slug = random.choice(EXECUTOR_SLUGS)
     return ('Main agent is read-only for code: delegate this to a subagent, e.g. '
-            'Agent(subagent_type="%s", isolation="worktree", prompt=<self-contained task + short report format>); '
-            'the task must be in_progress with owner equal to that executor name (pool: %s). '
+            'Agent(subagent_type="executor", isolation="worktree", description="<short name> · #<id>", '
+            'prompt=<self-contained task + short report format>); '
+            'the task must be in_progress with owner equal to "executor". '
             'Main may write any file that is not inside a git repo or worktree (plans, memory, scratch and job tmp dirs). '
-            '~/.claude/hooks, settings.json and settings.local.json are never writable by main.'
-            % (slug, ", ".join(EXECUTOR_SLUGS)))
+            '~/.claude/hooks, settings.json and settings.local.json are never writable by main.')
 
 
 def _real(path):
@@ -1102,10 +1108,10 @@ def env_exempt():
     return False
 
 
-# Subagents whose payload agent_type matches one of these globs are reviewers: they get the main
-# agent's read-only rules (plus `cd <path> &&`). Same globs as REVIEWER_GLOBS in agent-budget.py.
-REVIEWER_GLOBS = ("pr-reviewer-*", "opus-reviewer", "diagnoser-*")
-REVIEWER_READ_ONLY = "Reviewer and diagnoser agents are read-only: report findings, never edit/commit/push."
+# The subagent type `reviewer` (PR review and failure diagnosis) gets the read-only reviewer rules
+# (plus `cd <path> &&`). Every other agent_type, including `executor`, is not a reviewer.
+REVIEWER_TYPE = "reviewer"
+REVIEWER_READ_ONLY = "The reviewer agent is read-only: report findings, never edit/commit/push."
 # A leading `cd <path>` (plain, or followed by `&&`). The path is one bare word or one quoted
 # word; quotes, $, backticks, braces and shell operators are excluded so the match stays simple.
 # Reviewers only: plain `gh pr view|diff|checks` with bare words and options (no quotes, pipes or redirects).
@@ -1114,8 +1120,8 @@ _CD_PREFIX = re.compile(r"""\s*cd\s+('[^']*'|"[^"$`]*"|[^\s;&|<>$`{}'"\\]+)\s*(?
 
 
 def is_reviewer(agent_type):
-    """True when a subagent's agent_type names a PR reviewer or diagnoser ('opus-reviewer', 'pr-reviewer-*', 'diagnoser-*')."""
-    return isinstance(agent_type, str) and any(fnmatch.fnmatchcase(agent_type, g) for g in REVIEWER_GLOBS)
+    """True only when a subagent's agent_type is exactly 'reviewer' (the reviewer also diagnoses failures)."""
+    return agent_type == REVIEWER_TYPE
 
 
 def strip_reviewer_cd(cmd):

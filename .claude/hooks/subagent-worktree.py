@@ -7,7 +7,8 @@ main-readonly.py's job; this file never restricts it.
 Exempt (allowed everything): env CLAUDE_SUBAGENT_ANYWHERE=1, env CLAUDE_MAIN_WRITE=1,
 a session matched by `exempt_env` in the local harness config (harness.local.json, the
 same mapping main-readonly.py and task-gate.py read), and agent types Explore, Plan,
-claude-code-guide, statusline-setup, opus-reviewer, or any starting with pr-reviewer- or diagnoser-.
+claude-code-guide, statusline-setup, or the reviewer type (exactly `reviewer`, which also diagnoses failures).
+The executor type is not exempt.
 
 Allowed location for a write target, a shell working directory or a file-operation path:
   - a scratch root: $CLAUDE_JOB_DIR/tmp, or tempfile.gettempdir();
@@ -80,7 +81,7 @@ WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path",
                "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 SHELL_TOOLS = {"Bash", "PowerShell", "Monitor"}
 EXEMPT_AGENT_TYPES = {"Explore", "Plan", "claude-code-guide",
-                      "statusline-setup", "opus-reviewer"}
+                      "statusline-setup", "reviewer"}
 NAV_CMDS = {"cd", "set-location", "sl", "pushd", "popd"}
 GENERIC_READ = {"ls", "dir", "cat", "type", "head", "tail", "wc", "grep", "egrep",
                 "rg", "find", "pwd", "echo", "printf", "which", "where", "file",
@@ -955,7 +956,7 @@ def main():
     if env_exempt():
         return  # session matched by exempt_env in the local harness config: not restricted
     agent_type = str(p.get("agent_type") or "")
-    if agent_type in EXEMPT_AGENT_TYPES or agent_type.startswith(("pr-reviewer-", "diagnoser-")):
+    if agent_type in EXEMPT_AGENT_TYPES:
         return
     try:
         verdict = decide(p)
