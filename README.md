@@ -125,12 +125,22 @@ Install:
 ./deploy.sh
 ```
 
+Remove files that this repo used to ship and no longer does (after an upgrade). Preview first, then apply:
+
+```sh
+./deploy.sh                  # install / upgrade
+./deploy.sh --prune          # preview: lists what would be removed and what is kept, and why
+./deploy.sh --prune --apply  # remove the files the preview listed
+```
+
+`--prune` looks only at regular files under `<target>/agents`, `<target>/hooks` and `<target>/scripts`. It removes a file only when all three hold: some commit reachable from `HEAD` tracked the same relative path under `.claude/` (`git log --no-renames`, so the old name of a renamed file counts); the repo does not track it now; and its content equals one of those committed versions. A locally modified copy of an old file is kept and reported as modified. Symlinks are never removed or followed. Files this repo never tracked (your own agents, `hooks/state/`, `harness.local.json`, logs, `__pycache__`) are never removed. Empty subdirectories of `scripts/` that the prune leaves empty are removed with `rmdir`; `scripts/`, `agents/`, `hooks/` and the target itself are kept. `--prune` installs nothing and does not merge `settings.json`. If the git history query fails, the command exits nonzero and deletes nothing. A missing target directory means nothing to prune (exit 0). Unknown or extra arguments exit 2.
+
 `deploy.sh` copies the tracked files under `.claude/` into `~/.claude` (or `CLAUDE_DIR`, if set; a relative `CLAUDE_DIR` is taken from the directory you run the script in), so `.claude/hooks/x.py` installs to `~/.claude/hooks/x.py`. Two files get special handling:
 
 - `.claude/CLAUDE.harness.md` is installed as `~/.claude/CLAUDE.md` (the user's global instructions) and is never copied as `CLAUDE.harness.md`.
 - `.claude/settings.harness.json` is never copied as a file: it is deep-merged into the target's `settings.json`. Keys from this repo win, and any other settings already in the target (permissions, theme, plugins, personal model choices) are kept. Dicts merge recursively; lists are replaced wholesale, except hook lists. Hook lists are the exception: for each `hooks.<Event>` list that both sides have, the result is the repo's entries, followed by every target entry whose hook commands do not appear among the repo's entries for that event (order kept, no duplicates). So a hook registered only in the target (for example a local `deploy-trigger.py` under `PostToolUse`) survives a deploy, while a stale copy of a repo hook is replaced by the repo's version. Other lists are still replaced wholesale.
 
-Nothing outside `.claude/` is installed, and the script never deletes anything there. Keys and files removed from this repo are not removed from the target; delete them there by hand. Hook lists keep target-only entries deduplicated by command, so a renamed or removed repo hook is not unregistered automatically; remove it from `~/.claude/settings.json` by hand. The merge runs before any file is copied, so an invalid `settings.json` (in the target) or `settings.harness.json` (in the repo) stops the install with an error and changes nothing.
+Nothing outside `.claude/` is installed, and the install never deletes anything there. Files removed from this repo stay in the target until `./deploy.sh --prune --apply` removes them (see above). Keys removed from this repo are not removed from the target; delete them there by hand. Hook lists keep target-only entries deduplicated by command, so a renamed or removed repo hook is not unregistered automatically; remove it from `~/.claude/settings.json` by hand. The merge runs before any file is copied, so an invalid `settings.json` (in the target) or `settings.harness.json` (in the repo) stops the install with an error and changes nothing.
 
 Agent definitions are edited by hand in `.claude/agents/executor.md` and `.claude/agents/reviewer.md`; `./deploy.sh` installs them.
 
