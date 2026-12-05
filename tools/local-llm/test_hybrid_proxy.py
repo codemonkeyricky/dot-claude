@@ -229,15 +229,18 @@ class RouterTests(unittest.TestCase):
 
     def test_gpt_upstream_headers_are_allowlisted(self):
         headers = {**self.auth_headers(), "cookie": "session=private", "x-extra-secret": "private",
-                   "accept": "application/json", "accept-encoding": "gzip"}
+                   "accept": "application/json", "accept-encoding": "gzip",
+                   "x-claude-code-session-id": "sess-1234", "x-claude-code-agent-id": "agent-private"}
         status, _, _ = post(self.proxy, claude_body(GPT_MODEL), headers)
         self.assertEqual(status, 200)
         sent = self.gpt.requests[-1]["headers"]
-        allowed = {"accept", "content-type", "anthropic-version", "anthropic-beta",
+        allowed = {"accept", "content-type", "anthropic-version", "anthropic-beta", "x-claude-code-session-id",
                    "host", "content-length", "connection", "user-agent", "accept-encoding"}  # last five added by urllib
         self.assertLessEqual(set(sent), allowed)
         self.assertNotEqual(sent.get("accept-encoding"), "gzip")  # the caller's value is not forwarded
         self.assertEqual(sent["anthropic-version"], "2023-06-01")
+        self.assertEqual(sent["x-claude-code-session-id"], "sess-1234")
+        self.assertNotIn("x-claude-code-agent-id", sent)
         self.assertNotIn("authorization", sent)
         self.assertNotIn("x-api-key", sent)
         self.assertNotIn("cookie", sent)
