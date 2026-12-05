@@ -817,28 +817,39 @@ interface CumOpd {
   points: CumPoint[];
 }
 
-function cumulativeOpd(x: LiveSession): CumOpd {
-  let cumOut = x.outBase?.out ?? 0;
-  let cumUsd = x.outBase?.usd ?? 0;
-  const base = outPerUsd(cumOut, cumUsd);
-  const points = [...(x.outSeries ?? [])]
+// Running sums over buckets (any t order) that start from base when given, adding each bucket in ascending t.
+function cumulate(buckets: { t: number; out: number; usd: number }[], base?: { out: number; usd: number }): CumOpd {
+  let cumOut = base?.out ?? 0;
+  let cumUsd = base?.usd ?? 0;
+  const first = outPerUsd(cumOut, cumUsd);
+  const points = [...buckets]
     .sort((a, b) => a.t - b.t)
     .map((s) => {
       cumOut += s.out;
       cumUsd += s.usd;
       return { t: s.t, cumOut, cumUsd, v: outPerUsd(cumOut, cumUsd) };
     });
-  return { base, points };
+  return { base: first, points };
+}
+
+function cumulativeOpd(x: LiveSession): CumOpd {
+  return cumulate(x.outSeries ?? [], x.outBase);
+}
+
+// The last point starting at or before t, or null when there is none.
+function pointAt(c: CumOpd, t: number): CumPoint | null {
+  let at: CumPoint | null = null;
+  for (const p of c.points) {
+    if (p.t > t) break;
+    at = p;
+  }
+  return at;
 }
 
 // The cumulative value in effect at time t: the last bucket starting at or before t, else the base value.
 function valueAt(c: CumOpd, t: number): number | null {
-  let v = c.base;
-  for (const p of c.points) {
-    if (p.t > t) break;
-    v = p.v;
-  }
-  return v;
+  const at = pointAt(c, t);
+  return at ? at.v : c.base;
 }
 
 // A knot of the cumulative line: the value v at time t.
@@ -848,12 +859,13 @@ interface OpdKnot {
 }
 
 // The cumulative value over [x0, x1] as knots, in subpaths split where the value is null. A bucket's value belongs
-// at its end (min(t + 5 min, x1)); at its start the previous value still holds. So each bucket in the window adds
-// a start knot (max(t, x0), previous value) and an end knot (min(t + 5 min, x1), its value). The value in effect at
+// at its end (min(t + width, x1)); at its start the previous value still holds. So each bucket in the window adds
+// a start knot (max(t, x0), previous value) and an end knot (min(t + width, x1), its value). The value in effect at
 // x0 starts the line at x0, and the last value is held to x1. A missing bucket is therefore a flat stretch between
 // the previous bucket's end and the next bucket's start. A first bucket with no previous value starts at its own
 // value, so it is drawn as a flat segment. Duplicate knots are dropped.
-function opdKnots(c: CumOpd, x0: number, x1: number): OpdKnot[][] {
+// width is the bucket width; endInclusive keeps a bucket that starts exactly at x1 (the past-hour overlay's current minute).
+function opdKnots(c: CumOpd, x0: number, x1: number, width = OPD_BUCKET_MS, endInclusive = false): OpdKnot[][] {
   const subpaths: OpdKnot[][] = [];
   let cur: OpdKnot[] = [];
   const add = (t: number, v: number): void => {
@@ -867,7 +879,7 @@ function opdKnots(c: CumOpd, x0: number, x1: number): OpdKnot[][] {
   for (const p of c.points) {
     const prev = before;
     before = p.v;
-    if (p.t + OPD_BUCKET_MS <= x0 || p.t >= x1) continue;
+    if (p.t + width <= x0 || (endInclusive ? p.t > x1 : p.t >= x1)) continue;
     if (p.v === null) {
       if (cur.length > 0) subpaths.push(cur);
       cur = [];
@@ -875,7 +887,7 @@ function opdKnots(c: CumOpd, x0: number, x1: number): OpdKnot[][] {
     }
     // A bucket that is in effect at x0 already has its value in the first knot.
     if (p.t > x0) add(p.t, prev ?? p.v);
-    add(Math.min(p.t + OPD_BUCKET_MS, x1), p.v);
+    add(Math.min(p.t + width, x1), p.v);
   }
   const end = valueAt(c, x1);
   if (cur.length > 0 && end !== null) add(x1, end);
@@ -1002,9 +1014,10 @@ function opdBlock(x: LiveSession, ax: RowAxis): string {
   );
 }
 
-// The overlay under "Tokens per minute": out/$ over time for the recent sessions on one linear 8 h axis.
-const OPD_WINDOW_MS = 8 * 60 * 60_000;
-const OPD_HOUR_MS = 60 * 60_000;
+// The overlay under "Tokens per minute": cumulative out/$ over the past hour, on one linear 60-minute axis that
+// ends at the snapshot's minute. Its sums start at zero at the window start, from the 1-minute outHour buckets.
+const OPD_WINDOW_MS = 60 * 60_000;
+const OPD_MINUTE_MS = 60_000; // bucket width of outHour, as MINUTE in live.ts
 const OPD_MAX_SESSIONS = 6;
 const OPD_TITLE_MAX = 60;
 const OPD_STEPS = [1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 2.5e5, 5e5, 1e6];
@@ -1016,22 +1029,37 @@ function opdTickLabel(v: number): string {
   return v === 0 ? "0" : `${Number((v / 1000).toFixed(1))}k`;
 }
 
+// A session's past-hour buckets that fall in the window [x0, x1]. Older ones are dropped, so the sums start at zero.
+function hourBuckets(x: LiveSession, x0: number, x1: number): { t: number; out: number; usd: number }[] {
+  return (x.outHour ?? []).filter((b) => b.t + OPD_MINUTE_MS > x0 && b.t <= x1);
+}
+
 function renderOpdChart(s: LiveSnapshot): void {
   const box = $<HTMLElement>("opdChart");
   const legend = $<HTMLElement>("opdLegend");
   const now = Math.floor(s.now / 60_000) * 60_000;
   const x0 = now - OPD_WINDOW_MS;
   const x1 = now;
+  const knotsOf = (c: CumOpd): OpdKnot[][] => opdKnots(c, x0, x1, OPD_MINUTE_MS, true);
+  // Every session's past-hour buckets merged per minute: the all-sessions line counts every session, not only the drawn ones.
+  const merged = new Map<number, { out: number; usd: number }>();
+  for (const session of s.sessions) {
+    for (const b of hourBuckets(session, x0, x1)) {
+      const m = merged.get(b.t) ?? { out: 0, usd: 0 };
+      m.out += b.out;
+      m.usd += b.usd;
+      merged.set(b.t, m);
+    }
+  }
+  const all = cumulate([...merged].map(([t, m]) => ({ t, out: m.out, usd: m.usd })));
   // Sessions in the given order (newest activity first), kept when a bucket in the window has out/$ of its own.
   const drawn: { session: LiveSession; cum: CumOpd; knots: OpdKnot[][] }[] = [];
   for (const session of s.sessions) {
     if (drawn.length >= OPD_MAX_SESSIONS) break;
-    const active = (session.outSeries ?? []).some(
-      (b) => b.t + OPD_BUCKET_MS > x0 && b.t < x1 && outPerUsd(b.out, b.usd) !== null,
-    );
-    if (!active) continue;
-    const cum = cumulativeOpd(session);
-    drawn.push({ session, cum, knots: opdKnots(cum, x0, x1) });
+    const buckets = hourBuckets(session, x0, x1);
+    if (!buckets.some((b) => outPerUsd(b.out, b.usd) !== null)) continue;
+    const cum = cumulate(buckets);
+    drawn.push({ session, cum, knots: knotsOf(cum) });
   }
 
   // Colour slots: drop the sessions that are no longer drawn, then give each new one the lowest free slot.
@@ -1051,13 +1079,14 @@ function renderOpdChart(s: LiveSnapshot): void {
   }
 
   if (drawn.length === 0) {
-    box.innerHTML = `<p class="muted small">No out/$ data in the last 8 h.</p>`;
+    box.innerHTML = `<p class="muted small">No out/$ data in the last hour.</p>`;
     legend.innerHTML = "";
     return;
   }
 
-  // Peak of every drawn value, held starting values included.
-  let peak = 0;
+  // Peak of every drawn value and of the all-sessions line, held starting values included.
+  const allKnots = knotsOf(all);
+  let peak = opdPeak(allKnots);
   for (const d of drawn) peak = Math.max(peak, opdPeak(d.knots));
   const W = Math.max(280, Math.round(box.clientWidth || 343));
   const H = 220;
@@ -1075,7 +1104,7 @@ function renderOpdChart(s: LiveSnapshot): void {
 
   const out: string[] = [];
   const n = drawn.length;
-  const label = `cumulative out/$ over time, last 8 hours, ${n} recent session${n === 1 ? "" : "s"}`;
+  const label = `cumulative out/$ over time (past hour), ${n} recent session${n === 1 ? "" : "s"} and all sessions`;
   out.push(`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(label)}">`);
   const nY = Math.round(yMax / step);
   for (let i = 0; i <= nY; i++) {
@@ -1086,21 +1115,17 @@ function renderOpdChart(s: LiveSnapshot): void {
     );
   }
 
-  // Hour labels at local whole hours, every k-th hour so that neighbours are at least 40 px apart.
-  const pxPerHour = plotW / 8;
-  const every = [1, 2, 3, 4, 6].find((k) => k * pxPerHour >= 40) ?? 6;
-  const firstHour = new Date(x0);
-  firstHour.setMinutes(0, 0, 0);
-  let tickT = firstHour.getTime();
-  if (tickT < x0) tickT += OPD_HOUR_MS;
-  for (; tickT <= x1; tickT += OPD_HOUR_MS) {
-    if (new Date(tickT).getHours() % every !== 0) continue;
+  // Time labels at local whole 10-minute marks, thinned to every 20, 30 or 60 minutes when neighbours would be under 40 px apart.
+  const pxPerMin = plotW / 60;
+  const stepMin = [10, 20, 30, 60].find((k) => k * pxPerMin >= 40) ?? 60;
+  for (let tickT = x0; tickT <= x1; tickT += OPD_MINUTE_MS) {
+    if (new Date(tickT).getMinutes() % stepMin !== 0) continue;
     const x = X(tickT);
     if (x < LEFT + 16 || x > W - RIGHT - 16) continue;
     out.push(`<text class="tick" x="${f(x)}" y="${H - 6}" text-anchor="middle">${hhmm(tickT)}</text>`);
   }
 
-  // One smooth line per drawn session, in its colour slot. Flat across gaps and from the window start.
+  // One smooth line per drawn session, in its colour slot. Flat across gaps and from the first bucket.
   for (const { session, knots } of drawn) {
     const slot = opdSlots.get(session.id) ?? 0;
     const d = opdPath(knots, X, Y, f);
@@ -1111,24 +1136,35 @@ function renderOpdChart(s: LiveSnapshot): void {
       );
     }
   }
-
-  // Transparent hit columns, one per 5-minute bucket (in the window) that some drawn session has out/$ for. They
-  // carry no data-t, so clicks on them do not select a minute on the other charts.
-  const starts = new Set<number>();
-  for (const d of drawn) {
-    for (const b of d.session.outSeries ?? []) {
-      if (b.t + OPD_BUCKET_MS > x0 && b.t < x1 && outPerUsd(b.out, b.usd) !== null) starts.add(b.t);
-    }
+  // The all-sessions line on top, in the foreground colour.
+  const allD = opdPath(allKnots, X, Y, f);
+  if (allD !== "") {
+    out.push(
+      `<path class="opd-series opd-all" d="${allD}" fill="none" stroke-width="3" style="stroke:var(--fg)"/>`,
+    );
   }
-  for (const bt of [...starts].sort((a, b) => a - b)) {
-    // Each drawn session's cumulative out/$ as of this column, held values included.
+
+  // Transparent hit columns, one per 1-minute bucket that has out/$ (in any session). They carry no data-t, so
+  // clicks on them do not select a minute on the other charts.
+  const starts = [...merged]
+    .filter(([, m]) => outPerUsd(m.out, m.usd) !== null)
+    .map(([t]) => t)
+    .sort((a, b) => a - b);
+  for (const bt of starts) {
+    // The all-sessions cumulative out/$ as of this column, then each drawn session's, held values included.
     const lines = [hhmm(bt)];
+    const allAt = pointAt(all, bt);
+    if (allAt) {
+      lines.push(
+        `all sessions · cumulative out/$ ${fmtOutPerUsd(allAt.v)} · ${tokShort(allAt.cumOut)} out · ${usd(allAt.cumUsd)}`,
+      );
+    }
     for (const d of drawn) {
       const v = valueAt(d.cum, bt);
       if (v !== null) lines.push(`${shorten(d.session.title, OPD_TITLE_MAX)} · cumulative out/$ ${fmtOutPerUsd(v)}`);
     }
     const xs = X(Math.max(bt, x0));
-    const xe = X(Math.min(bt + OPD_BUCKET_MS, x1));
+    const xe = X(Math.min(bt + OPD_MINUTE_MS, x1));
     out.push(
       `<rect class="col" x="${f(xs)}" y="${TOP}" width="${f(Math.max(xe - xs, 1.5))}" height="${plotH}"><title>${esc(lines.join("\n"))}</title></rect>`,
     );
@@ -1136,15 +1172,21 @@ function renderOpdChart(s: LiveSnapshot): void {
   out.push("</svg>");
   box.innerHTML = out.join("");
 
-  legend.innerHTML = drawn
-    .map(({ session }) => {
-      const slot = opdSlots.get(session.id) ?? 0;
-      return (
-        `<span title="${esc(session.title)}"><i class="sw" style="background:var(--m${slot + 1})"></i>` +
-        `${esc(shorten(session.title, OPD_TITLE_MAX))}</span>`
-      );
-    })
-    .join("");
+  // Legend: the all-sessions line first, then each drawn session with its latest value.
+  const allLatest = pointAt(all, Number.POSITIVE_INFINITY)?.v ?? null;
+  const entries = [
+    `<span title="all sessions"><i class="sw" style="background:var(--fg)"></i>` +
+      `${esc(`all sessions · ${fmtOutPerUsd(allLatest)}`)}</span>`,
+  ];
+  for (const { session, cum } of drawn) {
+    const slot = opdSlots.get(session.id) ?? 0;
+    const latest = pointAt(cum, Number.POSITIVE_INFINITY)?.v ?? null;
+    entries.push(
+      `<span title="${esc(session.title)}"><i class="sw" style="background:var(--m${slot + 1})"></i>` +
+        `${esc(`${shorten(session.title, OPD_TITLE_MAX)} · ${fmtOutPerUsd(latest)}`)}</span>`,
+    );
+  }
+  legend.innerHTML = entries.join("");
 }
 
 function branchesBlock(x: LiveSession, now: number): string {

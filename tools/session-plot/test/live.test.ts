@@ -429,3 +429,50 @@ test("outSeries sums main and subagent output per 5-minute bucket, skips synthet
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("outHour has per-minute buckets of the last hour; their sums equal totals.outLastHour and costLastHour, and a message just older than an hour is excluded", () => {
+  const { root, dir, file } = fixture();
+  const SID2 = "aaaaaaaa-0000-0000-0000-000000000002";
+  const subDir = join(dir, SID, "subagents");
+  mkdirSync(subDir, { recursive: true });
+  const M = 60_000;
+  const now = Date.now();
+  writeFileSync(
+    file,
+    lineAt("h-main1", MODEL, now - 30 * M) + // in the hour
+      lineAt("h-main2", MODEL, now - 5 * M + 1_000) + // in the hour
+      lineAt("h-old", MODEL, now - 3_600_000 - 30_000), // half a minute more than an hour ago: excluded
+  );
+  writeFileSync(join(subDir, "agent-sub8.jsonl"), lineAt("h-sub1", MODEL, now - 59 * M)); // subagent, in the hour
+  writeFileSync(join(dir, `${SID2}.jsonl`), lineAt("h-two1", MODEL, now - 2 * M)); // a second session, in the hour
+  const idx = new LiveIndex(root);
+  try {
+    const snap = idx.refreshNow();
+    assert.equal(snap.totals.outLastHour, 40, "four in-hour messages of 10 output tokens; the older one is excluded");
+    let sumOut = 0;
+    let sumUsd = 0;
+    for (const s of snap.sessions) {
+      const hour = s.outHour ?? [];
+      assert.equal(
+        hour.reduce((n, b) => n + b.out, 0),
+        s.tokLastHour.out,
+        `session ${s.id}: outHour out equals its last-hour output tokens`,
+      );
+      assert.ok(Math.abs(hour.reduce((n, b) => n + b.usd, 0) - s.costLastHour) < 1e-12, `session ${s.id}: outHour usd equals costLastHour`);
+      assert.ok(hour.every((b) => b.t % M === 0 && b.out > 0 && b.usd > 0), "each bucket starts on a minute and has data");
+      assert.ok(hour.every((b, i) => i === 0 || b.t > hour[i - 1].t), "buckets are ascending with no duplicates");
+      assert.ok(hour.every((b) => b.t >= Math.floor((snap.now - 3_600_000) / M) * M), "no bucket starts before the hour");
+      for (const b of hour) {
+        sumOut += b.out;
+        sumUsd += b.usd;
+      }
+    }
+    assert.equal(sumOut, snap.totals.outLastHour, "the sum over all sessions' outHour equals totals.outLastHour");
+    assert.ok(Math.abs(sumUsd - snap.totals.costLastHour) < 1e-12, "the sum over all sessions' outHour usd equals totals.costLastHour");
+    const sess = snap.sessions.find((x) => x.id === SID);
+    assert.equal(sess?.outHour?.length, 3, "the main session has three minutes with in-hour messages (30, 5 and 59 minutes ago)");
+  } finally {
+    idx.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -6,13 +6,12 @@ import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import type { LiveSession, LiveSnapshot } from "../src/types";
 
-// The out/$ overlay under "Tokens per minute" (renderOpdChart in src/livepage.ts). Same jsdom setup as
-// live-page.test.ts: the page's markup, a fake EventSource that keeps the snapshot listener, and a mocked
-// clock so the one-second tick does not keep the process alive.
+// The out/$ overlay under "Tokens per minute" (renderOpdChart in src/livepage.ts): the past hour, from the
+// 1-minute outHour buckets. Same jsdom setup as live-page.test.ts: the page's markup, a fake EventSource that keeps
+// the snapshot listener, and a mocked clock so the one-second tick does not keep the process alive.
 
-const T0 = 1_800_000_000_000; // a whole minute and a whole 5-minute bucket boundary
+const T0 = 1_800_000_000_000; // a whole minute and a whole 10-minute boundary (in UTC)
 const MIN = 60_000;
-const BUCKET = 5 * MIN;
 const HOUR = 60 * MIN;
 const pageDir = dirname(fileURLToPath(import.meta.url));
 const liveMarkup = readFileSync(join(pageDir, "..", "live.html"), "utf8");
@@ -49,6 +48,7 @@ function bucket(t: number, out = 1000, usd = 0.02): { t: number; out: number; us
 function sessionWith(
   id: string,
   title: string,
+  outHour?: { t: number; out: number; usd: number }[],
   outSeries?: { t: number; out: number; usd: number }[],
   outBase?: { out: number; usd: number },
 ): LiveSession {
@@ -78,6 +78,7 @@ function sessionWith(
       mainTurns: 2,
       agenticTurns: 0,
     },
+    ...(outHour ? { outHour } : {}),
     ...(outSeries ? { outSeries } : {}),
     ...(outBase ? { outBase } : {}),
   };
@@ -98,17 +99,26 @@ function doc(): Document {
   return pageWin.document;
 }
 
-// The drawn step lines, in DOM order.
+// The drawn session lines, in DOM order (the all-sessions line is not one of them).
 function seriesPaths(): { id: string; d: string; style: string }[] {
-  return [...doc().querySelectorAll<SVGPathElement>("#opdChart path.opd-series")].map((p) => ({
+  return [...doc().querySelectorAll<SVGPathElement>("#opdChart path.opd-series:not(.opd-all)")].map((p) => ({
     id: p.getAttribute("data-id") ?? "",
     d: p.getAttribute("d") ?? "",
     style: p.getAttribute("style") ?? "",
   }));
 }
 
+// The all-sessions line, if drawn.
+function allPath(): SVGPathElement | null {
+  return doc().querySelector<SVGPathElement>("#opdChart path.opd-series.opd-all");
+}
+
 function legendSpans(): HTMLElement[] {
   return [...doc().querySelectorAll<HTMLElement>("#opdLegend span")];
+}
+
+function columnTitles(): string[] {
+  return [...doc().querySelectorAll("#opdChart rect.col > title")].map((t) => t.textContent ?? "");
 }
 
 // One cubic segment of a path: its start point (the M or the previous C's end), two control points and its end.
@@ -139,12 +149,12 @@ function isFlat(c: Cubic): boolean {
   return Math.max(...ys) - Math.min(...ys) < 0.1;
 }
 
-// Rises from 10k to 20k across the bucket at -3 buckets, then falls to 7.5k; a bucket is missing at -2 buckets.
+// Rises from 10k to 20k across the bucket at -3 minutes, then falls to 7.5k; a bucket is missing at -2 minutes.
 function riseFallGap(id: string): LiveSession {
   return sessionWith(id, "Smooth", [
-    bucket(T0 - 4 * BUCKET, 1000, 0.1),
-    bucket(T0 - 3 * BUCKET, 3000, 0.1),
-    bucket(T0 - BUCKET, 500, 0.4),
+    bucket(T0 - 4 * MIN, 1000, 0.1),
+    bucket(T0 - 3 * MIN, 3000, 0.1),
+    bucket(T0 - MIN, 500, 0.4),
   ]);
 }
 
@@ -181,9 +191,9 @@ test("a gap between buckets stays flat: its segment's end points and control poi
   );
 });
 
-test("a single bucket with no outBase still draws a visible segment", async () => {
+test("a single bucket with no earlier value still draws a visible segment", async () => {
   await livePage;
-  push(snapshotWith([sessionWith("one-a", "One", [bucket(T0 - BUCKET, 1000, 0.02)])]));
+  push(snapshotWith([sessionWith("one-a", "One", [bucket(T0 - MIN, 1000, 0.02)])]));
   const paths = seriesPaths();
   assert.equal(paths.length, 1);
   assert.doesNotMatch(paths[0].d, /NaN|Infinity/);
@@ -192,20 +202,21 @@ test("a single bucket with no outBase still draws a visible segment", async () =
   assert.ok(cs[0].end[0] - cs[0].start[0] > 1, "the segment is wider than a pixel");
 });
 
-test("the out/$ overlay draws one step line per session and a hit column per bucket", async () => {
+test("the out/$ overlay draws one step line per session, an all-sessions line, and a hit column per minute with data", async () => {
   await livePage;
   push(
     snapshotWith([
-      sessionWith("opd-a", "Alpha", [bucket(T0 - 3 * BUCKET), bucket(T0 - 2 * BUCKET)]),
-      sessionWith("opd-b", "Beta", [bucket(T0 - BUCKET)]),
+      sessionWith("opd-a", "Alpha", [bucket(T0 - 3 * MIN), bucket(T0 - 2 * MIN)]),
+      sessionWith("opd-b", "Beta", [bucket(T0 - MIN)]),
     ]),
   );
   assert.deepEqual(
     seriesPaths().map((p) => p.id),
     ["opd-a", "opd-b"],
   );
+  assert.ok(allPath()?.getAttribute("d"), "the all-sessions line is drawn");
   const cols = [...doc().querySelectorAll<SVGRectElement>("#opdChart rect.col")];
-  assert.equal(cols.length, 3, "one hit column per 5-minute bucket with data");
+  assert.equal(cols.length, 3, "one hit column per 1-minute bucket with data");
   for (const c of cols) {
     assert.equal(c.hasAttribute("data-t"), false, "hit columns carry no data-t, so they do not select a minute");
     assert.match(c.querySelector("title")?.textContent ?? "", /out\/\$ /);
@@ -214,33 +225,36 @@ test("the out/$ overlay draws one step line per session and a hit column per buc
 
 test("the out/$ overlay draws at most six sessions, the newest first, and skips sessions without out/$", async () => {
   await livePage;
-  const noCost = sessionWith("cap-none", "No cost", [bucket(T0 - BUCKET, 1000, 0)]);
-  const many = Array.from({ length: 8 }, (_, i) => sessionWith(`cap-${i + 1}`, `Cap ${i + 1}`, [bucket(T0 - BUCKET)]));
+  const noCost = sessionWith("cap-none", "No cost", [bucket(T0 - MIN, 1000, 0)]);
+  const many = Array.from({ length: 8 }, (_, i) => sessionWith(`cap-${i + 1}`, `Cap ${i + 1}`, [bucket(T0 - MIN)]));
   push(snapshotWith([noCost, ...many]));
   assert.deepEqual(
     seriesPaths().map((p) => p.id),
     ["cap-1", "cap-2", "cap-3", "cap-4", "cap-5", "cap-6"],
   );
-  assert.equal(legendSpans().length, 6);
+  assert.equal(legendSpans().length, 7, "the all-sessions entry plus the six drawn sessions");
 });
 
-test("the out/$ overlay legend lists each drawn session's short title, the full title in its title attribute, escaped", async () => {
+test("the out/$ overlay legend lists the all-sessions line first, then each drawn session's short title with its latest value, escaped", async () => {
   await livePage;
   const long = "A very long session title that keeps going well past forty characters";
   push(
     snapshotWith([
-      sessionWith("leg-a", long, [bucket(T0 - BUCKET)]),
-      sessionWith("leg-b", "Beta <b>x</b>", [bucket(T0 - BUCKET)]),
+      sessionWith("leg-a", long, [bucket(T0 - MIN)]),
+      sessionWith("leg-b", "Beta <b>x</b>", [bucket(T0 - MIN)]),
     ]),
   );
   const spans = legendSpans();
-  assert.equal(spans.length, 2);
-  assert.equal(spans[0].textContent, `${long.slice(0, 59)}…`);
-  assert.equal(spans[0].getAttribute("title"), long);
-  assert.equal(spans[1].textContent, "Beta <b>x</b>");
-  assert.equal(spans[1].getAttribute("title"), "Beta <b>x</b>");
+  assert.equal(spans.length, 3);
+  assert.equal(spans[0].textContent, "all sessions · 50.0k", "two sessions of 1000 out over 0.02 each: 2000 / 0.04");
+  assert.equal(spans[0].getAttribute("title"), "all sessions");
+  assert.equal(doc().querySelector("#opdLegend .sw")?.getAttribute("style"), "background:var(--fg)", "all-sessions swatch uses the foreground colour");
+  assert.equal(spans[1].textContent, `${long.slice(0, 59)}… · 50.0k`);
+  assert.equal(spans[1].getAttribute("title"), long);
+  assert.equal(spans[2].textContent, "Beta <b>x</b> · 50.0k");
+  assert.equal(spans[2].getAttribute("title"), "Beta <b>x</b>");
   assert.equal(doc().querySelector("#opdLegend b"), null, "markup in a title is shown as text");
-  assert.equal(doc().querySelectorAll("#opdLegend .sw").length, 2, "one swatch per drawn session");
+  assert.equal(doc().querySelectorAll("#opdLegend .sw").length, 3, "one swatch for all sessions and one per drawn session");
 });
 
 test("the out/$ overlay legend keeps titles that differ only after character 45 distinguishable", async () => {
@@ -252,18 +266,18 @@ test("the out/$ overlay legend keeps titles that differ only after character 45 
   assert.notEqual(first.slice(0, 60), second.slice(0, 60), "fixture: titles differ within the 60-character limit");
   push(
     snapshotWith([
-      sessionWith("dis-a", first, [bucket(T0 - BUCKET)]),
-      sessionWith("dis-b", second, [bucket(T0 - BUCKET)]),
+      sessionWith("dis-a", first, [bucket(T0 - MIN)]),
+      sessionWith("dis-b", second, [bucket(T0 - MIN)]),
     ]),
   );
-  const [a, b] = legendSpans().map((s) => s.textContent);
+  const [, a, b] = legendSpans().map((s) => s.textContent);
   assert.notEqual(a, b, "titles that differ after character 45 must not look identical in the legend");
-  assert.equal(a, `${first.slice(0, 59)}…`);
+  assert.equal(a, `${first.slice(0, 59)}… · 50.0k`);
 });
 
 test("the out/$ overlay axis tops out at 1250k for a 993k peak", async () => {
   await livePage;
-  push(snapshotWith([sessionWith("top-a", "Top", [bucket(T0 - BUCKET, 993000, 1)])]));
+  push(snapshotWith([sessionWith("top-a", "Top", [bucket(T0 - MIN, 993000, 1)])]));
   const yTicks = [...doc().querySelectorAll("#opdChart text.tick")]
     .filter((t) => t.getAttribute("text-anchor") === "end")
     .map((t) => t.textContent);
@@ -272,9 +286,9 @@ test("the out/$ overlay axis tops out at 1250k for a 993k peak", async () => {
 
 test("a session keeps its colour when the snapshot order changes, and a dropped session frees its colour", async () => {
   await livePage;
-  const a = sessionWith("col-a", "Col A", [bucket(T0 - BUCKET)]);
-  const b = sessionWith("col-b", "Col B", [bucket(T0 - BUCKET)]);
-  const c = sessionWith("col-c", "Col C", [bucket(T0 - BUCKET)]);
+  const a = sessionWith("col-a", "Col A", [bucket(T0 - MIN)]);
+  const b = sessionWith("col-b", "Col B", [bucket(T0 - MIN)]);
+  const c = sessionWith("col-c", "Col C", [bucket(T0 - MIN)]);
   push(snapshotWith([a, b, c]));
   const first = Object.fromEntries(seriesPaths().map((p) => [p.id, p.style]));
   assert.notEqual(first["col-a"], first["col-b"]);
@@ -285,19 +299,19 @@ test("a session keeps its colour when the snapshot order changes, and a dropped 
   assert.deepEqual(reordered, first);
 
   push(snapshotWith([c, a]));
-  push(snapshotWith([c, a, sessionWith("col-d", "Col D", [bucket(T0 - BUCKET)])]));
+  push(snapshotWith([c, a, sessionWith("col-d", "Col D", [bucket(T0 - MIN)])]));
   const after = Object.fromEntries(seriesPaths().map((p) => [p.id, p.style]));
   assert.equal(after["col-a"], first["col-a"]);
   assert.equal(after["col-c"], first["col-c"]);
   assert.equal(after["col-d"], first["col-b"], "the new session takes the slot the dropped one freed");
 });
 
-test("a missing bucket does not break the cumulative line: the value is held, so the line is one M segment", async () => {
+test("a missing minute does not break the cumulative line: the value is held, so the line is one M segment", async () => {
   await livePage;
   const gapped = sessionWith("gap-a", "Gap", [
-    bucket(T0 - 4 * BUCKET),
-    bucket(T0 - 3 * BUCKET),
-    bucket(T0 - BUCKET), // T0 - 2 * BUCKET is missing
+    bucket(T0 - 4 * MIN),
+    bucket(T0 - 3 * MIN),
+    bucket(T0 - MIN), // T0 - 2 * MIN is missing
   ]);
   push(snapshotWith([gapped]));
   const [line] = seriesPaths();
@@ -305,62 +319,117 @@ test("a missing bucket does not break the cumulative line: the value is held, so
   assert.equal((line.d.match(/M/g) ?? []).length, 1, "the held value bridges the gap");
   assert.ok(line.d.includes("C"), "the curve joins the buckets on either side");
 
-  const solid = sessionWith("gap-b", "Solid", [bucket(T0 - 3 * BUCKET), bucket(T0 - 2 * BUCKET), bucket(T0 - BUCKET)]);
+  const solid = sessionWith("gap-b", "Solid", [bucket(T0 - 3 * MIN), bucket(T0 - 2 * MIN), bucket(T0 - MIN)]);
   push(snapshotWith([solid]));
   assert.equal((seriesPaths()[0].d.match(/M/g) ?? []).length, 1);
 });
 
-test("the cumulative overlay sums from outBase: the column tooltips show the running out/$, not the bucket's own", async () => {
+test("the overlay sums start at zero: outBase and older out/$ outside the past hour are ignored", async () => {
   await livePage;
-  // Base 3000/0.1 = 30.0k. Buckets: 4000/0.2 = 20.0k, then 4500/0.6 = 7.5k (the buckets alone would be 10.0k, then 1.25k).
+  // The hour's buckets alone: 1000/0.1 = 10.0k, then (1000 + 500) / (0.1 + 0.4) = 3.0k. outBase (3000/0.1) and the
+  // 8 h-old outSeries bucket would have made them 40.0k and 15.0k.
   push(
     snapshotWith([
-      sessionWith("cum-a", "Cum", [bucket(T0 - 2 * BUCKET, 1000, 0.1), bucket(T0 - BUCKET, 500, 0.4)], { out: 3000, usd: 0.1 }),
+      sessionWith(
+        "cum-a",
+        "Cum",
+        [bucket(T0 - 2 * MIN, 1000, 0.1), bucket(T0 - MIN, 500, 0.4)],
+        [bucket(T0 - 3 * HOUR, 9000, 0.1)],
+        { out: 3000, usd: 0.1 },
+      ),
     ]),
   );
-  const titles = [...doc().querySelectorAll("#opdChart rect.col > title")].map((t) => t.textContent ?? "");
+  const titles = columnTitles();
   assert.equal(titles.length, 2);
-  assert.ok(titles[0].includes("· cumulative out/$ 20.0k"), titles[0]);
-  assert.ok(titles[1].includes("· cumulative out/$ 7.5k"), titles[1]);
+  assert.ok(titles[0].includes("Cum · cumulative out/$ 10.0k"), titles[0]);
+  assert.ok(titles[1].includes("Cum · cumulative out/$ 3.0k"), titles[1]);
+  assert.ok(titles[0].includes("all sessions · cumulative out/$ 10.0k · 1k out"), `all-sessions tooltip: ${titles[0]}`);
+  assert.ok(titles[1].includes("all sessions · cumulative out/$ 3.0k · 2k out"), `all-sessions tooltip: ${titles[1]}`);
 });
 
-test("with outBase the cumulative line starts at the window start; a bucket older than the window still counts", async () => {
+test("a bucket starting at the window start is drawn from x0; one that ended at x0 is outside the past hour", async () => {
   await livePage;
-  // The 9 h old bucket (1000/0.02 = 50.0k) is outside the 8 h window but sets the value at its start. The in-window
-  // bucket then makes it 2000/0.08 = 25.0k (alone it would be 1000/0.06 = 16.7k).
-  push(
-    snapshotWith([
-      sessionWith("old-a", "Old", [bucket(T0 - 9 * HOUR, 1000, 0.02), bucket(T0 - BUCKET, 1000, 0.06)]),
-    ]),
-  );
+  // At x0 (one hour before the minute): 1000/0.02 = 50.0k. The in-window minute then makes 2000/0.08 = 25.0k.
+  push(snapshotWith([sessionWith("old-a", "Old", [bucket(T0 - HOUR, 1000, 0.02), bucket(T0 - MIN, 1000, 0.06)])]));
   const [line] = seriesPaths();
   assert.ok(line.d.startsWith("M52.0 "), `the line starts at the window's left edge (x0): ${line.d}`);
   assert.equal((line.d.match(/M/g) ?? []).length, 1);
-  const titles = [...doc().querySelectorAll("#opdChart rect.col > title")].map((t) => t.textContent ?? "");
-  assert.equal(titles.length, 1, "only the in-window bucket has a column");
-  assert.ok(titles[0].includes("· cumulative out/$ 25.0k"), `old bucket counts in the running sum: ${titles[0]}`);
+  const titles = columnTitles();
+  assert.equal(titles.length, 2, "one column per minute with data, including the one at x0");
+  assert.ok(titles[1].includes("Old · cumulative out/$ 25.0k"), `the running sum counts the bucket at x0: ${titles[1]}`);
 
-  // Without outBase or an earlier bucket there is no value at x0: the line starts at its first bucket.
-  push(snapshotWith([sessionWith("nob-a", "No base", [bucket(T0 - BUCKET)])]));
-  assert.ok(!seriesPaths()[0].d.startsWith("M52.0 "), "no value before the first bucket, so no line at x0");
-
-  // With outBase alone the line starts at x0 with the base value (3000/0.02 = 150.0k), then drops to 4000/0.04 = 100.0k.
-  push(snapshotWith([sessionWith("base-a", "Base", [bucket(T0 - BUCKET)], { out: 3000, usd: 0.02 })]));
-  assert.ok(seriesPaths()[0].d.startsWith("M52.0 "), "outBase gives a value at x0");
+  // A bucket that ended at x0 is outside the window: it is ignored, so the sums start at zero for the rest.
+  push(snapshotWith([sessionWith("ended-a", "Ended", [bucket(T0 - HOUR - MIN, 1000, 0.02), bucket(T0 - MIN, 1000, 0.06)])]));
+  const [ended] = seriesPaths();
+  assert.ok(!ended.d.startsWith("M52.0 "), "no line at x0 when the only earlier bucket has ended");
+  const endedTitles = columnTitles();
+  assert.equal(endedTitles.length, 1, "only the in-window minute has a column");
+  assert.ok(endedTitles[0].includes("Ended · cumulative out/$ 16.7k"), `1000 / 0.06 from zero: ${endedTitles[0]}`);
 });
 
-test("the out/$ overlay has an axis in k and the empty state when no drawn session has out/$ in the last 8 h", async () => {
+test("no line is drawn before the first bucket: the curve starts at that minute", async () => {
   await livePage;
-  push(snapshotWith([sessionWith("ax-a", "Axis", [bucket(T0 - BUCKET)])]));
+  push(snapshotWith([sessionWith("late-a", "Late", [bucket(T0 - 10 * MIN, 1000, 0.02)])]));
+  const [line] = seriesPaths();
+  assert.ok(!line.d.startsWith("M52.0 "), "nothing at the window's left edge");
+  const x = Number(/^M(-?\d+(?:\.\d+)?)/.exec(line.d)?.[1]);
+  // The minute 50 min into the 60-min window: 52 + 283 * 50 / 60 = 287.8 on a 343 px wide chart.
+  assert.ok(x > 280 && x < 295, `the first M is at the first bucket (x ${x})`);
+});
+
+test("the all-sessions line sums every session's past hour, including one that is not drawn", async () => {
+  await livePage;
+  // Seven sessions, session i with i * 1000 out and 0.02 $ in the last minute. Only the first six are drawn.
+  const sessions = Array.from({ length: 7 }, (_, i) =>
+    sessionWith(`all-${i + 1}`, `All ${i + 1}`, [bucket(T0 - MIN, (i + 1) * 1000, 0.02)]),
+  );
+  push(snapshotWith(sessions));
+  assert.deepEqual(
+    seriesPaths().map((p) => p.id),
+    ["all-1", "all-2", "all-3", "all-4", "all-5", "all-6"],
+    "the seventh session is not drawn on its own",
+  );
+  const line = allPath();
+  assert.ok(line, "the all-sessions line is drawn");
+  assert.equal(line?.getAttribute("stroke-width"), "3");
+  assert.equal(line?.getAttribute("style"), "stroke:var(--fg)");
+  const children = [...doc().querySelectorAll("#opdChart > svg > *")];
+  const sessionIdx = children.flatMap((el, i) => (el.hasAttribute("data-id") ? [i] : []));
+  assert.equal(sessionIdx.length, 6, "six session lines carry a data-id");
+  assert.ok(children.indexOf(line as Element) > Math.max(...sessionIdx), "the all-sessions line is drawn on top of the session lines");
+  // (1 + 2 + ... + 7) * 1000 = 28000 out over 7 * 0.02 = 0.14 $: 200.0k. Six sessions alone would give 175.0k.
+  assert.equal(legendSpans()[0].textContent, "all sessions · 200.0k");
+  const titles = columnTitles();
+  assert.equal(titles.length, 1);
+  assert.ok(titles[0].includes("all sessions · cumulative out/$ 200.0k · 28k out"), titles[0]);
+});
+
+test("the out/$ overlay has an axis in k and the empty state when no session has out/$ in the past hour", async () => {
+  await livePage;
+  push(snapshotWith([sessionWith("ax-a", "Axis", [bucket(T0 - MIN)])]));
   const yTicks = [...doc().querySelectorAll("#opdChart text.tick")]
     .filter((t) => t.getAttribute("text-anchor") === "end")
     .map((t) => t.textContent);
   assert.deepEqual(yTicks, ["0", "20k", "40k", "60k"]);
 
-  // Empty: no outSeries, and a bucket older than the 8 h window.
-  push(snapshotWith([sessionWith("ax-none", "None"), sessionWith("ax-old", "Old", [bucket(T0 - 9 * HOUR)])]));
+  // Empty: no outHour, and a bucket that ended at the window's start.
+  push(snapshotWith([sessionWith("ax-none", "None"), sessionWith("ax-old", "Old", [bucket(T0 - HOUR - MIN)])]));
   const box = doc().getElementById("opdChart");
-  assert.equal(box?.textContent, "No out/$ data in the last 8 h.");
+  assert.equal(box?.textContent, "No out/$ data in the last hour.");
   assert.equal(doc().querySelectorAll("#opdChart path.opd-series").length, 0);
   assert.equal(doc().getElementById("opdLegend")?.innerHTML, "");
+});
+
+test("the overlay's time labels are at local whole 10-minute marks inside the hour", async () => {
+  await livePage;
+  push(snapshotWith([sessionWith("tk-a", "Ticks", [bucket(T0 - MIN)])]));
+  const labels = [...doc().querySelectorAll("#opdChart text.tick")]
+    .filter((t) => t.getAttribute("text-anchor") === "middle")
+    .map((t) => t.textContent ?? "");
+  const hm = (t: number): string => {
+    const d = new Date(t);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
+  // 343 px wide: 10-minute spacing is 47 px, so every mark is kept. The window's two ends are inside the edge margin.
+  assert.deepEqual(labels, [50, 40, 30, 20, 10].map((m) => hm(T0 - m * MIN)), "oldest first");
 });

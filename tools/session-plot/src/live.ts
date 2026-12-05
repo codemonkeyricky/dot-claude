@@ -809,6 +809,7 @@ export class LiveIndex extends EventEmitter {
       let costLastHour = 0;
       const tokToday = zeroTok();
       const tokLastHour = zeroTok();
+      const hourBuckets = new Map<number, { out: number; usd: number }>(); // out/$ of the last hour, per minute
       const todayByModel = new Map<string, LiveModelShare>();
       for (const f of files) {
         for (const m of f.msgs.values()) {
@@ -831,6 +832,11 @@ export class LiveIndex extends EventEmitter {
             totals.costLastHour += m.usd;
             totals.outLastHour += m.out;
             addTok(tokLastHour, m);
+            const mt = Math.floor(m.t / MINUTE) * MINUTE;
+            const hb = hourBuckets.get(mt) ?? { out: 0, usd: 0 };
+            hb.out += m.out;
+            hb.usd += m.usd;
+            hourBuckets.set(mt, hb);
           }
           const idx = Math.floor((m.t - winStart) / MINUTE);
           if (idx >= 0 && idx < WINDOW_MIN) {
@@ -934,6 +940,10 @@ export class LiveIndex extends EventEmitter {
         bucketUsd += b.usd;
       }
       const outBase = { out: Math.max(0, allOut - bucketOut), usd: Math.max(0, allUsd - bucketUsd) };
+      // Past hour out/$: the same messages as costLastHour and totals.outLastHour, in 1-minute buckets.
+      const outHour = [...hourBuckets.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([t, v]) => ({ t, out: v.out, usd: v.usd }));
 
       const titleSrc = sess.main;
       sessions.push({
@@ -957,6 +967,7 @@ export class LiveIndex extends EventEmitter {
         branches,
         outSeries,
         outBase,
+        outHour,
       });
     }
 
