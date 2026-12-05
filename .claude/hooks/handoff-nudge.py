@@ -34,9 +34,11 @@ silently.
 
 import json
 import os
-import re
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _hooklib  # noqa: E402
 
 DEFAULT_STATE_DIR = os.path.expanduser("~/.claude/hooks/state/handoff-nudge")
 DEFAULT_AFTER = 3
@@ -45,75 +47,25 @@ DEFAULT_BLOCK_AFTER = 4
 STATE_TTL_SECONDS = 14 * 24 * 3600
 
 
-def _safe_sid(sid):
-    return re.sub(r"[^A-Za-z0-9_-]", "_", sid)
-
-
-def _threshold():
-    raw = os.environ.get("HANDOFF_NUDGE_AFTER")
-    try:
-        return int(raw) if raw not in (None, "") else DEFAULT_AFTER
-    except ValueError:
-        return DEFAULT_AFTER
-
-
-def _rapid_min():
-    raw = os.environ.get("HANDOFF_NUDGE_RAPID_MIN")
-    try:
-        return float(raw) if raw not in (None, "") else DEFAULT_RAPID_MIN
-    except ValueError:
-        return DEFAULT_RAPID_MIN
-
-
-def _block_after():
-    raw = os.environ.get("HANDOFF_BLOCK_AFTER")
-    try:
-        return int(raw) if raw not in (None, "") else DEFAULT_BLOCK_AFTER
-    except ValueError:
-        return DEFAULT_BLOCK_AFTER
-
-
 def _blocked_at(path):
     """The compaction count the Stop hook last blocked at, or None."""
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        v = data.get("blocked_at") if isinstance(data, dict) else None
-        if isinstance(v, int) and not isinstance(v, bool):
-            return v
-    except Exception:
-        pass
+    data = _hooklib.load_json(path, None)
+    v = data.get("blocked_at") if isinstance(data, dict) else None
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v
     return None
 
 
 def _load_state(path):
     """Return ``(count, last_ts)``; ``last_ts`` is a float or None. Fails safe to (0, None)."""
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict) and isinstance(data.get("compactions"), int):
-            last = data.get("last_ts")
-            last_ts = None
-            if isinstance(last, (int, float)) and not isinstance(last, bool):
-                last_ts = float(last)
-            return data["compactions"], last_ts
-    except Exception:
-        pass
+    data = _hooklib.load_json(path, None)
+    if isinstance(data, dict) and isinstance(data.get("compactions"), int):
+        last = data.get("last_ts")
+        last_ts = None
+        if isinstance(last, (int, float)) and not isinstance(last, bool):
+            last_ts = float(last)
+        return data["compactions"], last_ts
     return 0, None
-
-
-def _prune(state_dir):
-    cutoff = time.time() - STATE_TTL_SECONDS
-    try:
-        for name in os.listdir(state_dir):
-            p = os.path.join(state_dir, name)
-            try:
-                if name.endswith(".json") and os.path.getmtime(p) < cutoff:
-                    os.remove(p)
-            except Exception:
-                pass
-    except Exception:
-        pass
 
 
 def _stop(payload, state_dir, sid):
@@ -122,30 +74,29 @@ def _stop(payload, state_dir, sid):
         return
     if payload.get("stop_hook_active") is True:
         return
-    state_path = os.path.join(state_dir, _safe_sid(sid) + ".json")
+    state_path = os.path.join(state_dir, _hooklib.safe_sid(sid) + ".json")
     count, last_ts = _load_state(state_path)
-    if count < 1 or count < _block_after() or _blocked_at(state_path) == count:
+    if count < 1 or count < _hooklib.env_number("HANDOFF_BLOCK_AFTER", DEFAULT_BLOCK_AFTER) \
+            or _blocked_at(state_path) == count:
         return
-    tmp = state_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"compactions": count, "last_ts": last_ts, "blocked_at": count}, fh)
-    os.replace(tmp, state_path)
+    _hooklib.atomic_write_text(
+        state_path, json.dumps({"compactions": count, "last_ts": last_ts, "blocked_at": count}))
     reason = (f"This session has compacted {count} times. Write a handoff now (current state, "
               "branch/worktree, PR, next step) to the repo's .claude/plan/ dir or "
               "$CLAUDE_JOB_DIR/tmp, then tell the user to continue in a fresh session.")
-    sys.stdout.write(json.dumps({"decision": "block", "reason": reason}) + "\n")
+    _hooklib.emit_json({"decision": "block", "reason": reason})
 
 
 def main():
-    if os.environ.get("CLAUDE_HANDOFF_NUDGE") == "0":
+    if _hooklib.env_switch_off("CLAUDE_HANDOFF_NUDGE"):
         return
-    payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-    if not isinstance(payload, dict):
+    payload = _hooklib.read_payload()
+    if payload is None:
         return
     sid = payload.get("session_id")
     if not isinstance(sid, str) or not sid:
         return
-    state_dir = os.environ.get("HANDOFF_NUDGE_STATE_DIR") or DEFAULT_STATE_DIR
+    state_dir = _hooklib.env_value("HANDOFF_NUDGE_STATE_DIR", DEFAULT_STATE_DIR)
     if payload.get("hook_event_name") == "Stop":
         _stop(payload, state_dir, sid)
         return
@@ -153,21 +104,18 @@ def main():
         return
 
     os.makedirs(state_dir, exist_ok=True)
-    _prune(state_dir)
+    _hooklib.prune_json(state_dir, STATE_TTL_SECONDS)
 
-    state_path = os.path.join(state_dir, _safe_sid(sid) + ".json")
+    state_path = os.path.join(state_dir, _hooklib.safe_sid(sid) + ".json")
     prev_count, last_ts = _load_state(state_path)
     count = prev_count + 1
     now = time.time()
-    rapid_min = _rapid_min()
+    rapid_min = _hooklib.env_number("HANDOFF_NUDGE_RAPID_MIN", DEFAULT_RAPID_MIN, float)
     rapid = last_ts is not None and rapid_min > 0 and (now - last_ts) < rapid_min * 60
 
-    tmp = state_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"compactions": count, "last_ts": now}, fh)
-    os.replace(tmp, state_path)
+    _hooklib.atomic_write_text(state_path, json.dumps({"compactions": count, "last_ts": now}))
 
-    threshold = _threshold()
+    threshold = _hooklib.env_number("HANDOFF_NUDGE_AFTER", DEFAULT_AFTER)
     if not (count >= threshold or (rapid and count >= 2)):
         return
 
@@ -187,12 +135,9 @@ def main():
         )
     text = " ".join(parts)
     out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
-    sys.stdout.write(json.dumps(out) + "\n")
+    _hooklib.emit_json(out)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        pass
+    _hooklib.run_fail_open(main)
     sys.exit(0)

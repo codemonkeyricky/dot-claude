@@ -22,12 +22,13 @@ SESSION_REPO_STATE_DIR (session-repo state dir).
 Fails open: never prints to stdout, never blocks, always exits 0.
 """
 
-import datetime
 import json
 import os
 import re
 import sys
-import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _hooklib  # noqa: E402
 
 HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LOG = os.path.join(HOOK_DIR, "state", "completed-work.jsonl")
@@ -55,18 +56,6 @@ def _line_results(text):
     return out
 
 
-def _text_of_entry(entry):
-    msg = entry.get("message") if isinstance(entry, dict) else None
-    content = msg.get("content") if isinstance(msg, dict) else None
-    if not isinstance(content, list):
-        return ""
-    parts = []
-    for block in content:
-        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-            parts.append(block["text"])
-    return "\n".join(parts)
-
-
 def _final_assistant_text(transcript_path):
     with open(transcript_path, "rb") as fh:
         fh.seek(0, os.SEEK_END)
@@ -86,23 +75,18 @@ def _final_assistant_text(transcript_path):
             continue
         if not isinstance(entry, dict) or entry.get("type") != "assistant":
             continue
-        text = _text_of_entry(entry)
+        text = _hooklib.text_blocks(entry)
         if text.strip():
             return text
     return ""
 
 
-def _safe_sid(sid):
-    return re.sub(r"[^A-Za-z0-9_-]", "_", sid)
-
-
 def _session_repo_for(sid):
     """Return (repo name, repo root) from the session-repo state file, or (None, None)."""
     try:
-        state_dir = os.environ.get("SESSION_REPO_STATE_DIR") or os.path.expanduser(
-            "~/.claude/hooks/state/session-repo")
-        with open(os.path.join(state_dir, _safe_sid(sid) + ".json"), "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        state_dir = _hooklib.env_value("SESSION_REPO_STATE_DIR",
+                                       os.path.expanduser("~/.claude/hooks/state/session-repo"))
+        data = _hooklib.load_json(os.path.join(state_dir, _hooklib.safe_sid(sid) + ".json"), None)
         dom = data.get("dominant") if isinstance(data, dict) else None
         if isinstance(dom, dict):
             name = dom.get("name")
@@ -115,33 +99,15 @@ def _session_repo_for(sid):
 
 
 def _load_state(path):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict) and isinstance(data.get("recorded"), list):
-            return data
-    except Exception:
-        pass
+    data = _hooklib.load_json(path, None)
+    if isinstance(data, dict) and isinstance(data.get("recorded"), list):
+        return data
     return {"recorded": []}
 
 
-def _prune_state(state_dir):
-    cutoff = time.time() - STATE_TTL_SECONDS
-    try:
-        for name in os.listdir(state_dir):
-            p = os.path.join(state_dir, name)
-            try:
-                if name.endswith(".json") and os.path.getmtime(p) < cutoff:
-                    os.remove(p)
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-
 def main():
-    payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-    if not isinstance(payload, dict):
+    payload = _hooklib.read_payload()
+    if payload is None:
         return
     sid = payload.get("session_id")
     if not isinstance(sid, str) or not sid:
@@ -159,12 +125,12 @@ def main():
     if not results:
         return
 
-    state_dir = os.environ.get("RESULT_CAPTURE_STATE_DIR") or DEFAULT_STATE_DIR
-    log_path = os.environ.get("RESULT_CAPTURE_LOG") or DEFAULT_LOG
+    state_dir = _hooklib.env_value("RESULT_CAPTURE_STATE_DIR", DEFAULT_STATE_DIR)
+    log_path = _hooklib.env_value("RESULT_CAPTURE_LOG", DEFAULT_LOG)
     os.makedirs(state_dir, exist_ok=True)
-    _prune_state(state_dir)
+    _hooklib.prune_json(state_dir, STATE_TTL_SECONDS)
 
-    state_path = os.path.join(state_dir, _safe_sid(sid) + ".json")
+    state_path = os.path.join(state_dir, _hooklib.safe_sid(sid) + ".json")
     state = _load_state(state_path)
     seen = set(state["recorded"])
     fresh = []
@@ -175,26 +141,17 @@ def main():
     if not fresh:
         return
 
-    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts = _hooklib.now_utc()
     repo, repo_root = _session_repo_for(sid)
-    parent = os.path.dirname(os.path.abspath(log_path))
-    os.makedirs(parent, exist_ok=True)
-    with open(log_path, "a", encoding="utf-8", newline="\n") as fh:
-        for r in fresh:
-            rec = {"kind": "result", "ts": ts, "session_id": sid, "cwd": cwd, "text": r,
-                   "repo": repo, "repo_root": repo_root}
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    _hooklib.append_jsonl(log_path, [
+        {"kind": "result", "ts": ts, "session_id": sid, "cwd": cwd, "text": r,
+         "repo": repo, "repo_root": repo_root}
+        for r in fresh])
 
     state["recorded"] = list(seen)
-    tmp = state_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, ensure_ascii=False)
-    os.replace(tmp, state_path)
+    _hooklib.atomic_write_text(state_path, json.dumps(state, ensure_ascii=False))
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        pass
+    _hooklib.run_fail_open(main)
     sys.exit(0)
