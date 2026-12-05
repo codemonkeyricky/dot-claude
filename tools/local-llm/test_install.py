@@ -18,8 +18,34 @@ import unittest
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 HEALTH_OK = '{"ok":true,"routing":"family","ollama":true,"gpt":false}'
 
-SYSTEMCTL_STUB = '#!/bin/sh\necho "systemctl $*" >> "$STUB_LOG"\nexit 0\n'
+SYSTEMCTL_STUB = (
+    '#!/bin/sh\n'
+    'echo "systemctl $*" >> "$STUB_LOG"\n'
+    'case "$*" in\n'
+    '  "--user is-active hybrid-proxy")\n'
+    '    if [ -f "$STUB_STATE/active" ]; then cat "$STUB_STATE/active"; else echo active; fi ;;\n'
+    '  "--user show -p MainPID --value hybrid-proxy")\n'
+    '    if [ -f "$STUB_STATE/mainpid" ]; then cat "$STUB_STATE/mainpid"; else echo 0; fi ;;\n'
+    '  "--user start hybrid-proxy")\n'
+    '    if [ -f "$STUB_STATE/ss_on_start" ]; then cp "$STUB_STATE/ss_on_start" "$STUB_STATE/ss_unit"; fi ;;\n'
+    '  "--user stop hybrid-proxy")\n'
+    '    rm -f "$STUB_STATE/ss_unit" ;;\n'
+    'esac\n'
+    'exit 0\n'
+)
+# ss prints the other port 4000 holders the test wrote to $STUB_STATE/ss, plus the unit's listener while it runs.
+SS_STUB = (
+    '#!/bin/sh\n'
+    'echo "ss $*" >> "$STUB_LOG"\n'
+    'for f in ss ss_unit; do\n'
+    '  if [ -f "$STUB_STATE/$f" ]; then cat "$STUB_STATE/$f"; fi\n'
+    'done\n'
+    'exit 0\n'
+)
+# Stands in for hybrid-proxy.sh in the fake checkout: it logs the call and its HYBRID_UNIT value, nothing else.
+PROXY_STUB = '#!/bin/sh\necho "hybrid-proxy.sh $* unit=${HYBRID_UNIT-unset}" >> "$STUB_LOG"\nexit 0\n'
 CURL_STUB = '#!/bin/sh\necho "curl $*" >> "$STUB_LOG"\ncat "$STUB_HEALTH"\n'
+LISTEN_LINE = 'LISTEN 0 128 127.0.0.1:4000 0.0.0.0:* users:(("python3",pid=%s,fd=3))\n'
 DEPLOY_STUB = '#!/bin/sh\necho "deploy $*" >> "$STUB_LOG"\nexit 0\n'
 SETUP_STUB = (
     '#!/bin/sh\n'
@@ -59,11 +85,18 @@ class InstallTest(unittest.TestCase):
         self.bin = os.path.join(self.tmp, "bin")
         self.log = os.path.join(self.tmp, "stub.log")
         self.health = os.path.join(self.tmp, "health.json")
+        self.state = os.path.join(self.tmp, "stub-state")
+        self.extra_env = {}
         os.makedirs(self.home)
         os.makedirs(self.bin)
+        os.makedirs(self.state)
         write(self.health, HEALTH_OK)
+        # Default: the unit is active, its MainPID is 4242, and after start that process holds port 4000.
+        write(os.path.join(self.state, "mainpid"), "4242\n")
+        write(os.path.join(self.state, "ss_on_start"), LISTEN_LINE % "4242")
         write(os.path.join(self.bin, "systemctl"), SYSTEMCTL_STUB, 0o755)
         write(os.path.join(self.bin, "curl"), CURL_STUB, 0o755)
+        write(os.path.join(self.bin, "ss"), SS_STUB, 0o755)
         self.remote = os.path.join(self.tmp, "origin.git")
         self.repo = os.path.join(self.tmp, "checkout")
         self.make_repo()
@@ -72,7 +105,7 @@ class InstallTest(unittest.TestCase):
         self.link = os.path.join(self.home, ".local", "bin", "claude-hybrid")
 
     def env(self):
-        return {
+        env = {
             "PATH": self.bin + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": self.home,
             "XDG_CONFIG_HOME": os.path.join(self.home, ".config"),
@@ -81,12 +114,15 @@ class InstallTest(unittest.TestCase):
             "TMPDIR": self.tmp,
             "STUB_LOG": self.log,
             "STUB_HEALTH": self.health,
+            "STUB_STATE": self.state,
             "GIT_AUTHOR_NAME": "test",
             "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "test",
             "GIT_COMMITTER_EMAIL": "test@example.invalid",
             "GIT_CONFIG_NOSYSTEM": "1",
         }
+        env.update(self.extra_env)
+        return env
 
     def git(self, cwd, *args):
         proc = subprocess.run(["git", *args], cwd=cwd, env=self.env(), capture_output=True, text=True, check=True)
@@ -102,6 +138,7 @@ class InstallTest(unittest.TestCase):
             "tools/local-llm/install.sh": read(os.path.join(SRC_DIR, "install.sh")),
             "tools/local-llm/hybrid-proxy.service": read(os.path.join(SRC_DIR, "hybrid-proxy.service")),
             "tools/local-llm/setup.sh": SETUP_STUB,
+            "tools/local-llm/hybrid-proxy.sh": PROXY_STUB,
             "tools/local-llm/claude-hybrid": LAUNCHER_STUB,
         }
         for rel, body in files.items():
@@ -185,7 +222,8 @@ class InstallTest(unittest.TestCase):
         self.assertTrue(any(c.startswith("setup ") for c in calls), calls)
         self.assertIn("systemctl --user daemon-reload", calls)
         self.assertIn("systemctl --user enable hybrid-proxy", calls)
-        self.assertIn("systemctl --user restart hybrid-proxy", calls)
+        self.assertIn("systemctl --user stop hybrid-proxy", calls)
+        self.assertIn("systemctl --user start hybrid-proxy", calls)
         self.assertTrue(any(c.startswith("curl ") and c.endswith("/_hybrid/health") for c in calls), calls)
 
         self.assertTrue(os.path.islink(self.link))
@@ -214,6 +252,62 @@ class InstallTest(unittest.TestCase):
         self.assertIn('router did not report routing "family"', r.err)
         self.assertNotIn(INSTRUCTIONS_HEADER, r.out)
         self.assertNotIn("How to run it", r.out)
+
+    def test_success_stops_then_frees_port_then_starts(self):
+        r = self.install("--yes")
+        self.assertEqual(r.rc, 0, r.out + r.err)
+        calls = self.calls()
+        stop = calls.index("systemctl --user stop hybrid-proxy")
+        down = calls.index("hybrid-proxy.sh down unit=")
+        start = calls.index("systemctl --user start hybrid-proxy")
+        self.assertLess(stop, down)
+        self.assertLess(down, start)
+        self.assertIn("systemctl --user reset-failed hybrid-proxy", calls)
+        self.assertIn("ok: router is up with family routing", r.out)
+
+    def test_other_address_on_port_4000_does_not_block_start(self):
+        write(os.path.join(self.state, "ss"), 'LISTEN 0 128 10.0.0.5:4000 0.0.0.0:* users:(("other",pid=777,fd=3))\n')
+        r = self.install("--yes")
+        self.assertEqual(r.rc, 0, r.out + r.err)
+        self.assertIn("systemctl --user start hybrid-proxy", self.calls())
+
+    def test_port_still_held_after_stop_fails_without_start_or_instructions(self):
+        write(os.path.join(self.state, "ss"), LISTEN_LINE % "5555")
+        r = self.install("--yes")
+        self.assertNotEqual(r.rc, 0, r.out)
+        self.assertIn("still held", r.err)
+        self.assertIn("pid=5555", r.err)
+        self.assertIn("Stop that process yourself", r.err)
+        calls = self.calls()
+        self.assertIn("systemctl --user stop hybrid-proxy", calls)
+        self.assertIn("hybrid-proxy.sh down unit=", calls)
+        self.assertNotIn("systemctl --user start hybrid-proxy", calls)
+        self.assertNotIn(INSTRUCTIONS_HEADER, r.out)
+        self.assertNotIn("How to run it", r.out)
+
+    def test_unit_not_active_fails_even_when_health_says_family(self):
+        write(os.path.join(self.state, "active"), "failed\n")
+        r = self.install("--yes")
+        self.assertNotEqual(r.rc, 0, r.out)
+        self.assertIn("is not active", r.err)
+        self.assertNotIn(INSTRUCTIONS_HEADER, r.out)
+
+    def test_listener_pid_must_equal_main_pid_not_a_prefix(self):
+        write(os.path.join(self.state, "mainpid"), "56\n")
+        write(os.path.join(self.state, "ss_on_start"), LISTEN_LINE % "5665")
+        r = self.install("--yes")
+        self.assertNotEqual(r.rc, 0, r.out)
+        self.assertIn("MainPID 56", r.err)
+        self.assertIn("pid=5665", r.err)
+        self.assertNotIn(INSTRUCTIONS_HEADER, r.out)
+
+    def test_log_dir_is_fixed_home_path_even_with_other_xdg_state_home(self):
+        self.extra_env = {"XDG_STATE_HOME": os.path.join(self.tmp, "xdg-state")}
+        r = self.install("--yes")
+        self.assertEqual(r.rc, 0, r.out + r.err)
+        log_dir = os.path.join(self.home, ".local", "state", "claude-local")
+        self.assertTrue(os.path.isdir(log_dir))
+        self.assertIn("tail %s " % os.path.join(log_dir, "hybrid-proxy.log"), r.out)
 
 
 if __name__ == "__main__":

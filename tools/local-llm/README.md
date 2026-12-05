@@ -48,7 +48,7 @@ tools/local-llm/install.sh            # asks once, then installs
 tools/local-llm/install.sh --dry-run  # print the steps, change nothing
 ```
 
-Run it only from `main`: it pulls `main` with `--ff-only`, and running it from another branch would roll the installed harness back to that branch. It refuses a checkout with uncommitted tracked changes. The script is safe to re-run; an old service file is kept as `hybrid-proxy.service.bak-<time>` when it differs.
+Run it only from `main`: it pulls `main` with `--ff-only`, and running it from another branch would roll the installed harness back to that branch. It refuses a checkout with uncommitted tracked changes. The script is safe to re-run; an old service file is kept as `hybrid-proxy.service.bak-<time>` when it differs. If another process holds port 4000, the script stops and names it; it never kills that process.
 
 ## claude-hybrid
 

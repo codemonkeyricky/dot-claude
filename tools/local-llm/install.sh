@@ -18,15 +18,21 @@ UNIT_DIR="$HOME/.config/systemd/user"
 UNIT_FILE="$UNIT_DIR/hybrid-proxy.service"
 STATE_DIR="${LOCAL_LLM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-local}"
 HEALTH_URL="http://127.0.0.1:4000/_hybrid/health"
+# The unit writes here (see hybrid-proxy.service), whatever XDG_STATE_HOME or LOCAL_LLM_STATE_DIR say.
+LOG_FILE="$HOME/.local/state/claude-local/hybrid-proxy.log"
 
 die() { echo "FAIL: $*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"; }
+# Listeners on the router port: ss lines whose local address is 127.0.0.1:4000, 0.0.0.0:4000 or *:4000.
+port_listeners() {
+  ss -ltnpH 'sport = :4000' 2>/dev/null | awk '$4 == "127.0.0.1:4000" || $4 == "0.0.0.0:4000" || $4 == "*:4000"' || true
+}
 
 # The body lives in main so that git pull, which may replace this file, cannot change the code
 # that is already running. The last line of the file calls main and exits before bash reads further.
 main() {
-  local DRY=0 YES=0 arg answer branch body backup ok link template
+  local DRY=0 YES=0 arg answer branch body backup ok link template fail active main_pid listeners
   for arg in "$@"; do
     case "$arg" in
       --dry-run) DRY=1 ;;
@@ -38,7 +44,7 @@ main() {
 
   step "preflight"
   local c
-  for c in git curl python3 systemctl sed; do
+  for c in git curl python3 systemctl sed ss; do
     command -v "$c" >/dev/null 2>&1 || die "$c is not on PATH"
   done
   local REPO
@@ -59,8 +65,12 @@ dry run, nothing changed. A real run would:
   2. $REPO/deploy.sh                      (installs the harness and hooks into ~/.claude)
   3. $REPO/tools/local-llm/setup.sh       (starts ollama, warms the local model, links claude-hybrid,
                                            removes the old launcher links)
-  4. replace $UNIT_FILE (old copy kept as .bak-<time>), then reload, enable and restart it
-  5. check $HEALTH_URL reports routing "family"
+  4. replace $UNIT_FILE (old copy kept as .bak-<time>), then reload and enable it
+  5. stop the hybrid-proxy unit, then stop any router that hybrid-proxy.sh up started (pid file)
+  6. check port 4000 is free (ss); if another process holds it, stop and name it (never killed here)
+  7. clear any start-limit failure, then start the unit
+  8. check $HEALTH_URL reports routing "family", the unit is active, and the port 4000 listener is its MainPID
+  router log: $LOG_FILE
 EOF
     return 0
   fi
@@ -101,17 +111,49 @@ EOF
   install -m 644 "$new_unit" "$UNIT_FILE"
   systemctl --user daemon-reload
   systemctl --user enable hybrid-proxy
-  systemctl --user restart hybrid-proxy
+
+  step "free port 4000"
+  systemctl --user stop hybrid-proxy || die "could not stop hybrid-proxy; see: systemctl --user status hybrid-proxy"
+  HYBRID_UNIT= "$REPO/tools/local-llm/hybrid-proxy.sh" down \
+    || die "could not stop the router started by hybrid-proxy.sh up; see: $REPO/tools/local-llm/hybrid-proxy.sh status"
+  listeners="$(port_listeners)"
+  if [[ -n "$listeners" ]]; then
+    die "port 4000 is still held by another process, so the hybrid-proxy service cannot start. Listener:
+$listeners
+Stop that process yourself, then re-run this script. The hybrid-proxy service is currently stopped."
+  fi
+  echo "ok: port 4000 is free"
+
+  step "start router"
+  systemctl --user reset-failed hybrid-proxy 2>/dev/null || true
+  systemctl --user start hybrid-proxy \
+    || die "systemctl --user start hybrid-proxy failed. See: systemctl --user status hybrid-proxy; tail $LOG_FILE"
 
   step "check router"
+  mkdir -p "$(dirname "$LOG_FILE")"
   ok=0
   for _ in $(seq 1 20); do
     body="$(curl -sf -m 2 "$HEALTH_URL" 2>/dev/null | tr -d ' \n' || true)"
-    if [[ "$body" == *'"ok":true'* && "$body" == *'"routing":"family"'* ]]; then ok=1; break; fi
+    fail="router did not report routing \"family\" at $HEALTH_URL"
+    if [[ "$body" == *'"ok":true'* && "$body" == *'"routing":"family"'* ]]; then
+      active="$(systemctl --user is-active hybrid-proxy 2>/dev/null || true)"
+      main_pid="$(systemctl --user show -p MainPID --value hybrid-proxy 2>/dev/null || true)"
+      listeners="$(port_listeners)"
+      if [[ "$active" != active ]]; then
+        fail="unit hybrid-proxy is not active (systemctl --user is-active says: ${active:-nothing})"
+      elif [[ ! "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
+        fail="unit hybrid-proxy has no main process (MainPID is '${main_pid:-empty}')"
+      elif [[ "$listeners" == *"pid=${main_pid},"* ]]; then
+        ok=1
+        break
+      else
+        fail="the listener on 127.0.0.1:4000 is not the hybrid-proxy process (MainPID $main_pid); listener: ${listeners:-none}"
+      fi
+    fi
     sleep 0.5
   done
-  ((ok)) || die "router did not report routing \"family\" at $HEALTH_URL. See: systemctl --user status hybrid-proxy; tail $STATE_DIR/hybrid-proxy.log"
-  echo "ok: router is up with family routing"
+  ((ok)) || die "$fail. How to look: systemctl --user status hybrid-proxy; tail $LOG_FILE; ss -ltnp"
+  echo "ok: router is up with family routing (unit active, pid $main_pid holds 127.0.0.1:4000)"
 
   step "check command"
   link="$HOME/.local/bin/claude-hybrid"
@@ -150,7 +192,7 @@ claude-hybrid is installed. How to run it:
 First check:
   claude-hybrid sol/sol/haiku -p hi
   claude-hybrid qwen/sol/haiku -p hi
-  tail $STATE_DIR/hybrid-proxy.log      (shows backend= for each request)
+  tail $LOG_FILE      (shows backend= for each request)
 
 If needed:
   GPT login (once):  claude-code-proxy codex auth login
