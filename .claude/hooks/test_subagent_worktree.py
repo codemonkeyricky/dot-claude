@@ -175,6 +175,24 @@ class T(unittest.TestCase):
 
     # ----- exemptions -----
 
+    def test_monitor_subagent_command_judged_like_bash(self):
+        # A subagent Monitor command that writes outside a linked worktree is denied.
+        self.assertEqual(self.decide(self.sh("rm a", self.main, tool="Monitor")), "deny")
+        self.assertEqual(self.decide(self.sh("echo x > a", self.main, tool="Monitor")), "deny")
+        self.assertEqual(self.decide(self.sh("echo x > a", self.plain, tool="Monitor")), "deny")
+        # Writing inside a linked worktree is allowed.
+        self.assertEqual(self.decide(self.sh("echo x > a.txt", self.wt, tool="Monitor")), "allow")
+        self.assertEqual(self.decide(self.sh("tail -f log.txt", self.wt, tool="Monitor")), "allow")
+
+    def test_monitor_main_session_unaffected(self):
+        # Main session (no agent_id) is never restricted by this hook.
+        self.assertEqual(self.decide({"tool_name": "Monitor", "tool_input": {"command": "rm a"},
+                                      "cwd": self.main}), "allow")
+
+    def test_monitor_without_command_allowed(self):
+        self.assertEqual(self.decide(self.sub("Monitor", self.main, source="websocket")), "allow")
+        self.assertEqual(self.decide(self.sub("Monitor", self.main, command=None)), "allow")
+
     def test_exempt_agent_types(self):
         for at in ["Explore", "opus-reviewer", "pr-reviewer-2", "diagnoser-1"]:
             self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type=at)), "allow", at)
