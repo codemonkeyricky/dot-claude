@@ -47,6 +47,8 @@ const DAY = 24 * HOUR;
 // be totalled. The session list is still limited to sessions active within DAY.
 const RETAIN = 7 * DAY;
 const ACTIVE_MS = 120_000;
+const OUT_BUCKET_MS = 5 * MINUTE; // out/$ over time: bucket width (see outSeries)
+const OUT_SERIES_WINDOW_MS = 8 * HOUR; // out/$ over time: the last 8 h before the latest message
 const WINDOW_MIN = 60;
 const DEBOUNCE_MS = 1000;
 const POLL_MS = 2000;
@@ -893,7 +895,30 @@ export class LiveIndex extends EventEmitter {
           times: timesOf(f),
         });
       }
-      const branches = buildLiveBranches(sess.main ? timesOf(sess.main) : [], branchSubs, now);
+      // Main messages with their model, for the trunk's model runs (same synthetic filter as timesOf).
+      const mainMsgs: { t: number; model?: string }[] = [];
+      if (sess.main) {
+        for (const m of sess.main.msgs.values()) if (!m.model.startsWith("<")) mainMsgs.push({ t: m.t, model: m.model });
+      }
+      const branches = buildLiveBranches(sess.main ? timesOf(sess.main) : [], branchSubs, now, { mainMsgs });
+
+      // out/$ over time: 5-minute epoch-aligned buckets over main and subagent messages (the same
+      // inclusion as the row's out/$ figure), within the 8 h before the latest message.
+      const outFrom = branches.end - OUT_SERIES_WINDOW_MS;
+      const outBuckets = new Map<number, { out: number; usd: number }>();
+      for (const f of files) {
+        for (const m of f.msgs.values()) {
+          if (m.model.startsWith("<") || m.t < outFrom) continue;
+          const t = Math.floor(m.t / OUT_BUCKET_MS) * OUT_BUCKET_MS;
+          const bucket = outBuckets.get(t) ?? { out: 0, usd: 0 };
+          bucket.out += m.out;
+          bucket.usd += m.usd;
+          outBuckets.set(t, bucket);
+        }
+      }
+      const outSeries = [...outBuckets.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([t, v]) => ({ t, out: v.out, usd: v.usd }));
 
       const titleSrc = sess.main;
       sessions.push({
@@ -915,6 +940,7 @@ export class LiveIndex extends EventEmitter {
         subagentCount: sess.subs.size,
         activeSubagents,
         branches,
+        outSeries,
       });
     }
 

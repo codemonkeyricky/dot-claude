@@ -670,3 +670,85 @@ test("a session shorter than 8 h has no cut glyph and no window suffix", async (
   assert.equal(card.querySelectorAll(".br-break").length, 0, "no cut glyph");
   assert.equal(card.querySelectorAll(".br-branch").length, 1, "the branch is drawn");
 });
+
+test("trunk runs of two models draw two trunk lines, each in its model's colour, titled with the model", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const ago = (m: number): number => minutesBefore(A, m);
+  const card = windowCard("t1", {
+    start: ago(60),
+    end: A,
+    trunk: [[ago(60), A]],
+    branches: [],
+    trunkRuns: [
+      { from: ago(60), to: ago(30), model: "claude-opus-5-5" },
+      { from: ago(30), to: A, model: "claude-sonnet-5-5" },
+    ],
+    agenticMs: 0,
+    activeMs: 0,
+    maxLane: 0,
+    mainTurns: 2,
+    agenticTurns: 0,
+  });
+  const lines = [...card.querySelectorAll<SVGLineElement>("svg.branches line.br-trunk")];
+  assert.equal(lines.length, 2, "one trunk line per model run");
+  const strokes = lines.map((l) => l.getAttribute("style") ?? "");
+  assert.ok(strokes.every((s) => /stroke:var\(--/.test(s)), "each run has a model colour");
+  assert.notEqual(strokes[0], strokes[1], "the two models have different stroke colours");
+  assert.deepEqual(
+    lines.map((l) => l.querySelector("title")?.textContent),
+    ["main · claude-opus-5-5", "main · claude-sonnet-5-5"],
+    "each run is titled with its model",
+  );
+});
+
+test("the out/$ over time plot draws a step line and one hover title per bucket", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const ago = (m: number): number => minutesBefore(A, m);
+  const b0 = Math.floor(ago(40) / (5 * MIN)) * (5 * MIN); // a 5-minute-aligned bucket start
+  const branches: LiveSession["branches"] = {
+    start: ago(60),
+    end: A,
+    trunk: [[ago(60), A]],
+    branches: [],
+    agenticMs: 0,
+    activeMs: 0,
+    maxLane: 0,
+    mainTurns: 2,
+    agenticTurns: 0,
+  };
+  const outSeries = [
+    { t: b0, out: 1000, usd: 0.1 }, // 10.0k out per $
+    { t: b0 + 5 * MIN, out: 3000, usd: 0.1 }, // 30.0k out per $, the peak
+    { t: b0 + 10 * MIN, out: 500, usd: 0.5 }, // 1.0k out per $
+  ];
+  push(snapshot([{ ...session("t2", 1_000), branches, outSeries }]));
+  const card = w.document.querySelector<HTMLElement>(`.card[data-id="t2"]`)!;
+  const opd = card.querySelector<SVGElement>("svg.opd");
+  assert.ok(opd, "row has the out/$ plot");
+  assert.ok(opd.querySelector("path.opd-line"), "the step line is drawn");
+  assert.equal(opd.querySelectorAll("rect > title").length, 3, "one hover title per bucket");
+  assert.ok(
+    [...opd.querySelectorAll("rect > title")].every((t) => /out\/\$ /.test(t.textContent ?? "")),
+    "each bucket title gives its out/$ figure",
+  );
+  assert.equal(card.querySelector(".opd-head")?.textContent, "out/$ over time · peak 30.0k", "head gives the peak");
+});
+
+test("a row without outSeries shows 'out/$ over time · —'", async () => {
+  await loaded;
+  const card = windowCard("t3", {
+    start: minutesBefore(Math.floor(Date.now() / MIN) * MIN, 60),
+    end: Math.floor(Date.now() / MIN) * MIN,
+    trunk: [[minutesBefore(Math.floor(Date.now() / MIN) * MIN, 60), Math.floor(Date.now() / MIN) * MIN]],
+    branches: [],
+    agenticMs: 0,
+    activeMs: 0,
+    maxLane: 0,
+    mainTurns: 2,
+    agenticTurns: 0,
+  });
+  assert.equal(card.querySelector(".opd-head")?.textContent, "out/$ over time · —", "no data shows the dash");
+  assert.equal(card.querySelector("path.opd-line"), null, "no step line without data");
+});

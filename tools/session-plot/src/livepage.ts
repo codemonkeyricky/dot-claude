@@ -2,7 +2,7 @@
 import { isTokenKind, minuteTokens, minuteTokenTotal, TOKEN_KIND_LABELS, tokensOf, type TokenKind } from "./tokens";
 import type { BashCall, LiveBashStats, LiveBranches, LiveMinute, LiveSession, LiveSnapshot, LiveTask } from "./types";
 import { fmtBashMs } from "./bashprompt";
-import { AXIS_W, compressAxis } from "./livebranches";
+import { AXIS_W, compressAxis, type AxisMap } from "./livebranches";
 import { fmtOutPerUsd, outPerUsd, priceFor } from "./cost";
 import { legacyClaudeTier, modelPaletteToken, modelPaletteTokenForTier, modelProvider } from "./modelpalette";
 import { stableOrder } from "./order";
@@ -257,6 +257,7 @@ function registerModels(s: LiveSnapshot): void {
   add(s.sessions.flatMap((x) => x.byModel.map((b) => b.model)));
   add(s.sessions.flatMap((x) => x.activeSubagents.map((a) => a.model)));
   add(s.sessions.flatMap((x) => (x.mainModel ? [x.mainModel] : [])));
+  add(s.sessions.flatMap((x) => (x.branches.trunkRuns ?? []).map((r) => r.model)));
   add(s.sessions.flatMap((x) => x.branches.branches.map((b) => b.model)));
   models.sort((a, b) => familyRank(a) - familyRank(b) || (a < b ? -1 : a > b ? 1 : 0));
 }
@@ -684,23 +685,33 @@ function branchRatio(x: LiveSession): string {
   );
 }
 
-function branchesSvg(x: LiveSession, now: number): string {
-  const b = x.branches;
-  const mid = BR_H / 2;
-  // The clock is rounded down to the minute before it reaches the row HTML, so an unchanged session
-  // rebuilds at most once a minute and keeps its focus and tooltips between snapshots.
+// The time window and axis of a row, shared by its two plots (the fork graph and the out/$ plot) so
+// they line up vertically. The clock is rounded down to the minute before it reaches the row HTML, so
+// an unchanged session rebuilds at most once a minute and keeps its focus and tooltips between snapshots.
+interface RowAxis {
+  x0: number; // left edge, epoch ms
+  x1: number; // right edge, epoch ms
+  clipped: boolean; // the window starts after the session's first message
+  axis: AxisMap; // time to viewBox x, every x below goes through this mapper
+}
+
+function rowAxis(b: LiveBranches, now: number): RowAxis {
   const axisNow = Math.floor(now / 60_000) * 60_000;
   // The axis runs to now while the session is recent, and to its last message once it is older.
   // The rounded clock can trail the last message by up to a minute, so the end never precedes it.
   const x1 = axisNow - b.end < 3_600_000 ? Math.max(axisNow, b.end) : b.end;
   // Only the last 8 h are drawn; an older start is clipped to the left edge (x0 > b.start).
   const x0 = Math.max(b.start, x1 - BR_WINDOW_MS);
-  const clipped = x0 > b.start;
-  // Long idle gaps are compressed to a fixed-width break; every x below goes through this mapper.
-  const axis = compressAxis(b, x1, undefined, x0);
+  // Long idle gaps are compressed to a fixed-width break.
+  return { x0, x1, clipped: x0 > b.start, axis: compressAxis(b, x1, undefined, x0) };
+}
+
+function branchesSvg(x: LiveSession, ax: RowAxis): string {
+  const b = x.branches;
+  const mid = BR_H / 2;
+  const { x0, clipped, axis } = ax;
   const X = axis.x;
   const f = (n: number): string => n.toFixed(2);
-  const trunkColor = x.mainModel ? colorOf(x.mainModel) : "var(--muted)";
   const out: string[] = [];
   out.push(
     `<line class="br-idle" x1="0" y1="${f(mid)}" x2="${BR_W}" y2="${f(mid)}" style="stroke:var(--grid)" ` +
@@ -722,17 +733,27 @@ function branchesSvg(x: LiveSession, now: number): string {
         `fill="none" stroke-width="1" style="stroke:var(--muted)" vector-effect="non-scaling-stroke"/>`,
     );
   }
-  for (const [a, c] of b.trunk) {
-    if (c < x0) continue;
-    let xa = X(a);
-    let xc = X(c);
+  // The trunk is drawn in model runs, one colour each. Without runs, the whole trunk is the main model's.
+  const pieces: { from: number; to: number; model?: string }[] =
+    b.trunkRuns ?? b.trunk.map(([from, to]) => ({ from, to, model: x.mainModel }));
+  let prevXc = -Infinity;
+  for (const r of pieces) {
+    if (r.to < x0) continue;
+    let xa = X(r.from);
+    let xc = X(r.to);
     if (xc - xa < 1.5) {
-      xa = Math.min(xa, BR_W - 1.5);
+      // Minimum width 1.5: widen to the right, but never start before the previous run's drawn end, so
+      // the widening does not paint over a neighbouring run; stay inside the axis.
+      xa = Math.min(Math.max(xa, prevXc), BR_W - 1.5);
       xc = xa + 1.5;
     }
+    prevXc = xc;
+    const color = r.model ? colorOf(r.model) : "var(--muted)";
+    const title = `main · ${r.model ?? "—"}`;
     out.push(
       `<line class="br-trunk" x1="${f(xa)}" y1="${f(mid)}" x2="${f(xc)}" y2="${f(mid)}" ` +
-        `style="stroke:${trunkColor}" stroke-width="2.5" vector-effect="non-scaling-stroke"/>`,
+        `style="stroke:${color}" stroke-width="2.5" vector-effect="non-scaling-stroke">` +
+        `<title>${esc(title)}</title></line>`,
     );
   }
   for (const br of b.branches) {
@@ -776,12 +797,231 @@ function branchesSvg(x: LiveSession, now: number): string {
   );
 }
 
+// out/$ over time: a step line of the 5-minute buckets, on the fork graph's axis (see rowAxis).
+const OPD_H = 32; // viewBox height
+const OPD_BUCKET_MS = 5 * 60_000; // bucket width, as OUT_BUCKET_MS in live.ts
+
+function opdBlock(x: LiveSession, ax: RowAxis): string {
+  const { x0, x1, axis } = ax;
+  const X = axis.x;
+  const f = (n: number): string => n.toFixed(2);
+  const mid = OPD_H / 2;
+  // Buckets wholly before the window are not drawn.
+  const buckets = (x.outSeries ?? []).filter((s) => s.t + OPD_BUCKET_MS > x0);
+  const ratios = buckets.map((s) => outPerUsd(s.out, s.usd));
+  let peak: number | null = null;
+  for (const v of ratios) if (v !== null && (peak === null || v > peak)) peak = v;
+  const scale = peak !== null && peak > 0 ? peak : 1;
+  const Y = (v: number): number => OPD_H - 1 - (v / scale) * (OPD_H - 2);
+  const head = peak === null ? "out/$ over time · —" : `out/$ over time · peak ${fmtOutPerUsd(peak)}`;
+  const parts: string[] = [
+    `<line class="opd-base" x1="0" y1="${f(OPD_H - 1)}" x2="${BR_W}" y2="${f(OPD_H - 1)}" style="stroke:var(--grid)" ` +
+      `stroke-width="1" vector-effect="non-scaling-stroke"/>`,
+  ];
+  for (const bx of axis.breaks) {
+    parts.push(
+      `<path class="opd-break" d="M${f(bx - 3)} ${f(mid + 4)}L${f(bx - 1)} ${f(mid - 4)}M${f(bx + 1)} ${f(mid + 4)}L${f(bx + 3)} ${f(mid - 4)}" ` +
+        `fill="none" stroke-width="1" style="stroke:var(--muted)" vector-effect="non-scaling-stroke"/>`,
+    );
+  }
+  // The step line: each bucket is a horizontal run; adjacent buckets join with a vertical segment, and
+  // a missing bucket (or one with no ratio) breaks the path.
+  const path: string[] = [];
+  const rects: string[] = [];
+  let prev: { t: number; y: number } | null = null;
+  buckets.forEach((s, i) => {
+    const v = ratios[i];
+    const xs = X(Math.max(s.t, x0));
+    const xe = X(Math.min(s.t + OPD_BUCKET_MS, x1));
+    // Transparent full-height hit area with the bucket's figures, at least 1.5 units wide.
+    const rw = Math.max(xe - xs, 1.5);
+    const rx = Math.min(xs, BR_W - rw);
+    const tip = `${hhmm(s.t)} · out/$ ${fmtOutPerUsd(v)} · ${tokShort(s.out)} out · ${usd(s.usd)}`;
+    rects.push(
+      `<rect x="${f(rx)}" y="0" width="${f(rw)}" height="${OPD_H}" fill="transparent"><title>${esc(tip)}</title></rect>`,
+    );
+    if (v === null) {
+      prev = null;
+      return;
+    }
+    const y = Y(v);
+    if (prev && prev.t + OPD_BUCKET_MS === s.t) path.push(`L${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
+    else path.push(`M${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
+    prev = { t: s.t, y };
+  });
+  if (path.length > 0) {
+    parts.push(
+      `<path class="opd-line" d="${path.join("")}" fill="none" stroke-width="1.5" style="stroke:var(--fg)" ` +
+        `vector-effect="non-scaling-stroke"/>`,
+    );
+  }
+  parts.push(...rects);
+  const label = peak === null ? "out/$ over time, no data" : `out/$ over time, peak ${fmtOutPerUsd(peak)}`;
+  return (
+    `<div class="opd-head br-head muted small"><span class="br-text" title="${esc(head)}">${esc(head)}</span></div>` +
+    `<svg class="opd" viewBox="0 0 ${BR_W} ${OPD_H}" preserveAspectRatio="none" role="img" ` +
+    `aria-label="${esc(label)}">${parts.join("")}</svg>`
+  );
+}
+
+// The overlay under "Tokens per minute": out/$ over time for the recent sessions on one linear 8 h axis.
+const OPD_WINDOW_MS = 8 * 60 * 60_000;
+const OPD_HOUR_MS = 60 * 60_000;
+const OPD_MAX_SESSIONS = 6;
+const OPD_TITLE_MAX = 60;
+const OPD_STEPS = [1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 2.5e5, 5e5, 1e6];
+// Colour slot (index into var(--m1)..var(--m6)) per session id. A drawn session keeps its slot while it
+// stays drawn; a session that drops out frees its slot, and new sessions take the lowest free slots.
+const opdSlots = new Map<string, number>();
+
+function opdTickLabel(v: number): string {
+  return v === 0 ? "0" : `${Number((v / 1000).toFixed(1))}k`;
+}
+
+function renderOpdChart(s: LiveSnapshot): void {
+  const box = $<HTMLElement>("opdChart");
+  const legend = $<HTMLElement>("opdLegend");
+  const now = Math.floor(s.now / 60_000) * 60_000;
+  const x0 = now - OPD_WINDOW_MS;
+  const x1 = now;
+  // Sessions in the given order (newest activity first), kept when a bucket in the window has out/$.
+  const drawn: { session: LiveSession; buckets: { t: number; v: number | null }[] }[] = [];
+  for (const session of s.sessions) {
+    if (drawn.length >= OPD_MAX_SESSIONS) break;
+    const buckets = (session.outSeries ?? [])
+      .filter((b) => b.t + OPD_BUCKET_MS > x0 && b.t < x1)
+      .sort((a, b) => a.t - b.t)
+      .map((b) => ({ t: b.t, v: outPerUsd(b.out, b.usd) }));
+    if (buckets.some((b) => b.v !== null)) drawn.push({ session, buckets });
+  }
+
+  // Colour slots: drop the sessions that are no longer drawn, then give each new one the lowest free slot.
+  const drawnIds = new Set(drawn.map((d) => d.session.id));
+  for (const id of [...opdSlots.keys()]) if (!drawnIds.has(id)) opdSlots.delete(id);
+  const taken = new Set<number>();
+  for (const d of drawn) {
+    const slot = opdSlots.get(d.session.id);
+    if (slot !== undefined) taken.add(slot);
+  }
+  for (const d of drawn) {
+    if (opdSlots.has(d.session.id)) continue;
+    let slot = 0;
+    while (taken.has(slot)) slot++;
+    taken.add(slot);
+    opdSlots.set(d.session.id, slot);
+  }
+
+  if (drawn.length === 0) {
+    box.innerHTML = `<p class="muted small">No out/$ data in the last 8 h.</p>`;
+    legend.innerHTML = "";
+    return;
+  }
+
+  let peak = 0;
+  for (const d of drawn) for (const b of d.buckets) if (b.v !== null && b.v > peak) peak = b.v;
+  const W = Math.max(280, Math.round(box.clientWidth || 343));
+  const H = 220;
+  const LEFT = 52;
+  const RIGHT = 8;
+  const TOP = 10;
+  const BOTTOM = 24;
+  const plotW = W - LEFT - RIGHT;
+  const plotH = H - TOP - BOTTOM;
+  const step = niceStep(peak * 1.1, 5, OPD_STEPS);
+  const yMax = Math.max(step, Math.ceil((peak * 1.1) / step) * step);
+  const X = (t: number): number => LEFT + ((t - x0) / OPD_WINDOW_MS) * plotW;
+  const Y = (v: number): number => TOP + plotH - (v / yMax) * plotH;
+  const f = (n: number): string => n.toFixed(1);
+
+  const out: string[] = [];
+  const n = drawn.length;
+  const label = `out/$ over time, last 8 hours, ${n} recent session${n === 1 ? "" : "s"}`;
+  out.push(`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(label)}">`);
+  const nY = Math.round(yMax / step);
+  for (let i = 0; i <= nY; i++) {
+    const v = i * step;
+    out.push(`<line class="grid" x1="${LEFT}" x2="${W - RIGHT}" y1="${f(Y(v))}" y2="${f(Y(v))}"/>`);
+    out.push(
+      `<text class="tick" x="${LEFT - 6}" y="${f(Y(v) + 4)}" text-anchor="end">${esc(opdTickLabel(v))}</text>`,
+    );
+  }
+
+  // Hour labels at local whole hours, every k-th hour so that neighbours are at least 40 px apart.
+  const pxPerHour = plotW / 8;
+  const every = [1, 2, 3, 4, 6].find((k) => k * pxPerHour >= 40) ?? 6;
+  const firstHour = new Date(x0);
+  firstHour.setMinutes(0, 0, 0);
+  let tickT = firstHour.getTime();
+  if (tickT < x0) tickT += OPD_HOUR_MS;
+  for (; tickT <= x1; tickT += OPD_HOUR_MS) {
+    if (new Date(tickT).getHours() % every !== 0) continue;
+    const x = X(tickT);
+    if (x < LEFT + 16 || x > W - RIGHT - 16) continue;
+    out.push(`<text class="tick" x="${f(x)}" y="${H - 6}" text-anchor="middle">${hhmm(tickT)}</text>`);
+  }
+
+  // One step line per drawn session, in its colour slot. A missing bucket or one with no out/$ breaks the line.
+  for (const { session, buckets } of drawn) {
+    const slot = opdSlots.get(session.id) ?? 0;
+    const path: string[] = [];
+    let prev: { t: number; y: number } | null = null;
+    for (const b of buckets) {
+      if (b.v === null) {
+        prev = null;
+        continue;
+      }
+      const xs = X(Math.max(b.t, x0));
+      const xe = X(Math.min(b.t + OPD_BUCKET_MS, x1));
+      const y = Y(b.v);
+      if (prev && prev.t + OPD_BUCKET_MS === b.t) path.push(`L${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
+      else path.push(`M${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
+      prev = { t: b.t, y };
+    }
+    if (path.length > 0) {
+      out.push(
+        `<path class="opd-series" data-id="${esc(session.id)}" d="${path.join("")}" fill="none" stroke-width="2" ` +
+          `style="stroke:var(--m${slot + 1})"/>`,
+      );
+    }
+  }
+
+  // Transparent hit columns, one per 5-minute bucket that some drawn session has data for. They carry no
+  // data-t, so clicks on them do not select a minute on the other charts.
+  const starts = new Set<number>();
+  for (const d of drawn) for (const b of d.buckets) if (b.v !== null) starts.add(b.t);
+  for (const bt of [...starts].sort((a, b) => a - b)) {
+    const lines = [hhmm(bt)];
+    for (const d of drawn) {
+      const b = d.buckets.find((x) => x.t === bt);
+      if (b && b.v !== null) lines.push(`${shorten(d.session.title, OPD_TITLE_MAX)} · out/$ ${fmtOutPerUsd(b.v)}`);
+    }
+    const xs = X(Math.max(bt, x0));
+    const xe = X(Math.min(bt + OPD_BUCKET_MS, x1));
+    out.push(
+      `<rect class="col" x="${f(xs)}" y="${TOP}" width="${f(Math.max(xe - xs, 1.5))}" height="${plotH}"><title>${esc(lines.join("\n"))}</title></rect>`,
+    );
+  }
+  out.push("</svg>");
+  box.innerHTML = out.join("");
+
+  legend.innerHTML = drawn
+    .map(({ session }) => {
+      const slot = opdSlots.get(session.id) ?? 0;
+      return (
+        `<span title="${esc(session.title)}"><i class="sw" style="background:var(--m${slot + 1})"></i>` +
+        `${esc(shorten(session.title, OPD_TITLE_MAX))}</span>`
+      );
+    })
+    .join("");
+}
+
 function branchesBlock(x: LiveSession, now: number): string {
   const head = branchHeader(x);
+  const ax = rowAxis(x.branches, now);
   return (
     `<div class="card-branches"><div class="br-head muted small">${branchRatio(x)}` +
     `<span class="br-text" title="${esc(`Branches · ${head}`)}">${esc(head)}</span></div>` +
-    `${branchesSvg(x, now)}</div>`
+    `${branchesSvg(x, ax)}${opdBlock(x, ax)}</div>`
   );
 }
 
@@ -1056,6 +1296,7 @@ function render(s: LiveSnapshot): void {
   renderLegend();
   renderChart(s);
   renderTokens(s);
+  renderOpdChart(s);
   renderReadout(s);
   renderCards(s);
   refreshOpenTasks(s);
@@ -1078,6 +1319,7 @@ function connect(): void {
 
 const chartEl = $<HTMLElement>("chart");
 const tokChartEl = $<HTMLElement>("tokChart");
+const opdChartEl = $<HTMLElement>("opdChart");
 for (const el of [chartEl, tokChartEl]) {
   el.addEventListener("pointerover", (e) => selectMinute(e.target));
   el.addEventListener("pointerdown", (e) => selectMinute(e.target));
@@ -1103,11 +1345,13 @@ const redraw = (): void => {
   lastWidth = chartEl.clientWidth;
   renderChart(snap);
   renderTokens(snap);
+  renderOpdChart(snap);
 };
 if (typeof ResizeObserver !== "undefined") {
   const ro = new ResizeObserver(redraw);
   ro.observe(chartEl);
   ro.observe(tokChartEl);
+  ro.observe(opdChartEl);
 } else {
   window.addEventListener("resize", redraw);
 }

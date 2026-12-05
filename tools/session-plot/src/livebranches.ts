@@ -3,6 +3,9 @@
 import { branchLanes } from "./branches";
 import type { LiveBranch, LiveBranches, Series } from "./types";
 
+// One stretch of the trunk drawn in a single model's colour (see LiveBranches.trunkRuns).
+export type TrunkRun = NonNullable<LiveBranches["trunkRuns"]>[number];
+
 export interface BranchSource {
   id: string;
   label: string;
@@ -16,6 +19,9 @@ export interface BranchOptions {
   maxLanes?: number; // lanes beyond this are drawn on the outermost lane (default 3)
   activeMs?: number; // a branch whose last message is this recent is still active (default 2 min)
   maxBranches?: number; // keep only the newest branches by fork time (default 200)
+  // Main messages with their model (synthetic placeholders already left out). When given, the result
+  // carries trunkRuns: the trunk split into model runs.
+  mainMsgs?: { t: number; model?: string }[];
 }
 
 // Width of the drawn axis in viewBox units (the SVG viewBox is this wide).
@@ -62,6 +68,30 @@ function trunkSegments(times: number[], idleGapMs: number): Span[] {
   return out;
 }
 
+// Model runs along the trunk. Messages are taken in time order and split by the same rule as
+// trunkSegments (a gap longer than idleGapMs starts a new run). Within a segment, consecutive messages
+// on the same model form one run. When the model changes, the previous run ends at the first time of
+// the new model's message and the new run starts there, so the drawn line has no hole.
+export function trunkRunsOf(msgs: { t: number; model?: string }[], idleGapMs: number): TrunkRun[] {
+  const sorted = [...msgs].sort((a, b) => a.t - b.t);
+  const out: TrunkRun[] = [];
+  let cur: TrunkRun | null = null;
+  let prev = 0;
+  for (const m of sorted) {
+    const sameSegment = cur !== null && m.t - prev <= idleGapMs;
+    if (cur && sameSegment && cur.model === m.model) {
+      cur.to = m.t;
+    } else {
+      if (cur && sameSegment) cur.to = m.t;
+      if (cur) out.push(cur);
+      cur = { from: m.t, to: m.t, ...(m.model !== undefined ? { model: m.model } : {}) };
+    }
+    prev = m.t;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
 export function buildLiveBranches(
   mainTimes: number[],
   subs: BranchSource[],
@@ -72,6 +102,7 @@ export function buildLiveBranches(
   const maxLanes = opts.maxLanes ?? 3;
   const activeMs = opts.activeMs ?? 120_000;
   const maxBranches = opts.maxBranches ?? 200;
+  const trunkRuns = opts.mainMsgs ? trunkRunsOf(opts.mainMsgs, idleGapMs) : undefined;
 
   let start = Infinity;
   let end = -Infinity;
@@ -163,6 +194,7 @@ export function buildLiveBranches(
     maxLane,
     mainTurns: mainTimes.length,
     agenticTurns,
+    ...(trunkRuns ? { trunkRuns } : {}),
   };
 }
 
