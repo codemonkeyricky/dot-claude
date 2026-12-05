@@ -27,6 +27,7 @@ SYSTEMCTL_STUB = (
     '  "--user show -p MainPID --value hybrid-proxy")\n'
     '    if [ -f "$STUB_STATE/mainpid" ]; then cat "$STUB_STATE/mainpid"; else echo 0; fi ;;\n'
     '  "--user start hybrid-proxy")\n'
+    '    if [ -d "$HOME/.local/state/claude-local" ]; then echo yes; else echo no; fi > "$STUB_STATE/logdir_at_start"\n'
     '    if [ -f "$STUB_STATE/ss_on_start" ]; then cp "$STUB_STATE/ss_on_start" "$STUB_STATE/ss_unit"; fi ;;\n'
     '  "--user stop hybrid-proxy")\n'
     '    rm -f "$STUB_STATE/ss_unit" ;;\n'
@@ -307,6 +308,8 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(r.rc, 0, r.out + r.err)
         log_dir = os.path.join(self.home, ".local", "state", "claude-local")
         self.assertTrue(os.path.isdir(log_dir))
+        # The unit appends to the log dir, so it must exist before systemctl start runs.
+        self.assertEqual(read(os.path.join(self.state, "logdir_at_start")).strip(), "yes")
         self.assertIn("tail %s " % os.path.join(log_dir, "hybrid-proxy.log"), r.out)
 
 

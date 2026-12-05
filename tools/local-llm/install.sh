@@ -95,7 +95,7 @@ EOF
   "$REPO/tools/local-llm/setup.sh"
 
   step "router service"
-  mkdir -p "$UNIT_DIR" "$STATE_DIR"
+  mkdir -p "$UNIT_DIR" "$STATE_DIR" "$(dirname "$LOG_FILE")"
   template="$REPO/tools/local-llm/hybrid-proxy.service"
   [[ -f "$template" ]] || die "missing $template"
   new_unit="$(mktemp)"
@@ -130,7 +130,6 @@ Stop that process yourself, then re-run this script. The hybrid-proxy service is
     || die "systemctl --user start hybrid-proxy failed. See: systemctl --user status hybrid-proxy; tail $LOG_FILE"
 
   step "check router"
-  mkdir -p "$(dirname "$LOG_FILE")"
   ok=0
   for _ in $(seq 1 20); do
     body="$(curl -sf -m 2 "$HEALTH_URL" 2>/dev/null | tr -d ' \n' || true)"
