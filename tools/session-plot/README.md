@@ -28,6 +28,13 @@ http://127.0.0.1:4395/live shows usage as it happens:
   for Claude Code and the window reported in the rollout for Codex. Cards link to
   the session plot with live refresh. Cards keep their order across updates: new sessions
   appear on top, and a reload resets to most-recent-first.
+- Each card's branch graph (last 8 h) draws the main trunk in model runs: each stretch of
+  main-session messages on one model gets that model's colour, so a plan-model and a build-model
+  stretch read as two colours along the trunk. Subagents fork off the trunk and merge back as before.
+- Under the branch graph, an out/$ plot shows the session's output tokens per dollar over the same
+  8 h window and time axis. It uses 5-minute buckets across the main session and its subagents,
+  drawn as a step line. Its y scale is per row, set to that row's peak bucket, and the head gives the peak.
+  Hovering a bucket shows its time, out/$, output tokens and cost.
 
 The session plot is live at `/?session=<id>&live=1`. It refetches the session (at most every
 3 s) when the server reports that one of its transcripts changed.
