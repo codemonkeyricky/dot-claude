@@ -148,12 +148,39 @@ test("the out/$ overlay legend lists each drawn session's short title, the full 
   );
   const spans = legendSpans();
   assert.equal(spans.length, 2);
-  assert.equal(spans[0].textContent, `${long.slice(0, 39)}…`);
+  assert.equal(spans[0].textContent, `${long.slice(0, 59)}…`);
   assert.equal(spans[0].getAttribute("title"), long);
   assert.equal(spans[1].textContent, "Beta <b>x</b>");
   assert.equal(spans[1].getAttribute("title"), "Beta <b>x</b>");
   assert.equal(doc().querySelector("#opdLegend b"), null, "markup in a title is shown as text");
   assert.equal(doc().querySelectorAll("#opdLegend .sw").length, 2, "one swatch per drawn session");
+});
+
+test("the out/$ overlay legend keeps titles that differ only after character 45 distinguishable", async () => {
+  await livePage;
+  const shared = "[dot-claude] cd ~/deploy/dot-claude review claude-gpt";
+  const first = `${shared} and code`;
+  const second = `${shared} and tests`;
+  assert.equal(first.slice(0, 45), second.slice(0, 45), "fixture: titles share their first 45 characters");
+  assert.notEqual(first.slice(0, 60), second.slice(0, 60), "fixture: titles differ within the 60-character limit");
+  push(
+    snapshotWith([
+      sessionWith("dis-a", first, [bucket(T0 - BUCKET)]),
+      sessionWith("dis-b", second, [bucket(T0 - BUCKET)]),
+    ]),
+  );
+  const [a, b] = legendSpans().map((s) => s.textContent);
+  assert.notEqual(a, b, "titles that differ after character 45 must not look identical in the legend");
+  assert.equal(a, `${first.slice(0, 59)}…`);
+});
+
+test("the out/$ overlay axis tops out at 1250k for a 993k peak", async () => {
+  await livePage;
+  push(snapshotWith([sessionWith("top-a", "Top", [bucket(T0 - BUCKET, 993000, 1)])]));
+  const yTicks = [...doc().querySelectorAll("#opdChart text.tick")]
+    .filter((t) => t.getAttribute("text-anchor") === "end")
+    .map((t) => t.textContent);
+  assert.deepEqual(yTicks, ["0", "250k", "500k", "750k", "1000k", "1250k"]);
 });
 
 test("a session keeps its colour when the snapshot order changes, and a dropped session frees its colour", async () => {

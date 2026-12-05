@@ -868,8 +868,8 @@ function opdBlock(x: LiveSession, ax: RowAxis): string {
 const OPD_WINDOW_MS = 8 * 60 * 60_000;
 const OPD_HOUR_MS = 60 * 60_000;
 const OPD_MAX_SESSIONS = 6;
-const OPD_TITLE_MAX = 40;
-const OPD_STEPS = [1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5, 1e6];
+const OPD_TITLE_MAX = 60;
+const OPD_STEPS = [1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 2.5e5, 5e5, 1e6];
 // Colour slot (index into var(--m1)..var(--m6)) per session id. A drawn session keeps its slot while it
 // stays drawn; a session that drops out frees its slot, and new sessions take the lowest free slots.
 const opdSlots = new Map<string, number>();
@@ -927,7 +927,7 @@ function renderOpdChart(s: LiveSnapshot): void {
   const BOTTOM = 24;
   const plotW = W - LEFT - RIGHT;
   const plotH = H - TOP - BOTTOM;
-  const step = niceStep(peak * 1.1, 4, OPD_STEPS);
+  const step = niceStep(peak * 1.1, 5, OPD_STEPS);
   const yMax = Math.max(step, Math.ceil((peak * 1.1) / step) * step);
   const X = (t: number): number => LEFT + ((t - x0) / OPD_WINDOW_MS) * plotW;
   const Y = (v: number): number => TOP + plotH - (v / yMax) * plotH;
