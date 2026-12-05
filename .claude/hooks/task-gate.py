@@ -4,7 +4,7 @@
 PostToolUse TaskCreate / TaskUpdate keep a per-session record in
 <state dir>/<session_id>.json, one entry per task id:
   status      pending | in_progress | completed   (a deleted task is dropped)
-  owner       "executor", "reviewer" or null: the agent type family that runs the task (see Owners)
+  owner       "executor", "reviewer", "designer" or null: the agent type family that runs the task (see Owners)
   subject     text
   blockedBy   ids this task waits on (addBlockedBy; addBlocks adds the reverse edge)
   metadata    dict from TaskCreate / TaskUpdate; a null value deletes the key
@@ -19,8 +19,8 @@ metadata {}, dispatched False, rounds []). Ids not in state (deleted, or never s
 as satisfied blockers. The running state is these time fields on each task
 (state file <TASK_GATE_STATE_DIR or ~/.claude/hooks/state/task-gate>/<session_id>.json).
 
-Owners: every executor task has owner "executor" and every review or diagnosis task has owner "reviewer",
-however many tasks share an owner. Ownership is per task id, never per agent type: an Agent call claims
+Owners: every executor task has owner "executor", every review task has owner "reviewer" and every design or
+diagnosis task has owner "designer", however many tasks share an owner. Ownership is per task id, never per agent type: an Agent call claims
 the task its description names ('· #<n>' or 'task #<n>', case-insensitive; the prompt is never read for
 the name), and that task alone.
 
@@ -36,10 +36,10 @@ Gates (PreToolUse, main agent only):
                 when status=in_progress is set on a task with open blockers.
   Agent|Task    from a subagent (agent_id present): always denied, whatever subagent_type or model, and
                 whatever the kill switches say. Subagents report back to the main session instead.
-  Agent|Task    (main agent) subagent_type must be "executor", "reviewer", an EXEMPT_TYPES entry or
+  Agent|Task    (main agent) subagent_type must be "executor", "reviewer", "designer", an EXEMPT_TYPES entry or
                 listed in model_gate.allow_types; anything else (general-purpose, fork, claude, a missing
                 subagent_type, an unknown name) is denied. Logged as "model-gate=type".
-  Agent|Task    reviewer: model is omitted, "opus" or starts with "claude-opus"; effort is omitted or one of
+  Agent|Task    reviewer and designer: model is omitted, "opus" or starts with "claude-opus"; effort is omitted or one of
                 high, xhigh, max (low and medium are denied, as are other values). This runs before the
                 ownership check, so a denied call marks nothing dispatched.
   Ownership     (Agent|Task, main agent) the description must name a task (or '· #new', below). Then:
@@ -78,7 +78,8 @@ Gates (PreToolUse, main agent only):
   Round cap     an executor call (Haiku or not) is refused when its task already has len(rounds) >= model_gate.max_rounds
                 (default 3; a non-int or value below 1 is ignored) + metadata.allow_extra_rounds (a non-negative int, else 0).
                 The refusal says to stop and ask the user. Reviewer calls and exempt types are not capped.
-  Diagnosis     (reviewer call naming a diagnosis task) the diagnosis rules: the diagnosis task names its target in
+  Diagnosis     (designer call naming a diagnosis task; a reviewer call naming one is denied with "dispatch designer
+                with MODE: diagnose") the diagnosis rules: the diagnosis task names its target in
                 metadata.diagnoses, which must exist (not be the diagnosis task itself), have a Haiku round,
                 metadata.escalate_reason and a valid escalate_class, and not be completed. Caps from the config key
                 diagnose_gate: max_per_task (default 2; the target's hook-owned diagnoses_done must be below it),
@@ -94,7 +95,9 @@ Gates (PreToolUse, main agent only):
 Pool (executor runs in parallel, up to a cap):
   pool size     env TASK_GATE_POOL_SIZE, else config "pool_size", else 8
   reviewers     env TASK_GATE_REVIEWER_MAX_CONCURRENT, else config "reviewer_max_concurrent", else 3: at most that
-                many reviewer-owned tasks (review and diagnosis) running at once
+                many reviewer-owned tasks (review) running at once
+  designers     env TASK_GATE_DESIGNER_MAX_CONCURRENT, else config "designer_max_concurrent", else 3: at most that
+                many designer-owned tasks (design and diagnosis) running at once; separate from the reviewer cap
   stale         env TASK_GATE_RUNNING_STALE_SEC, else config "running_stale_sec", else 3600 s.
                 A malformed value (not a positive finite number) is skipped; the next source applies.
   require_background  config "require_background" (bool, default true). While on, an executor's Agent call
@@ -114,7 +117,8 @@ Pool (executor runs in parallel, up to a cap):
   Pool cap      an executor's Agent call (after the ownership logic) is refused when the running executor tasks other
                 than its own number at least the pool size ("Executor pool full"), or when the foreground rule above
                 applies. A reviewer's call is refused when the running reviewer tasks other than its own number at least
-                reviewer_max_concurrent. A refused call saves nothing. On allow, the task gets dispatch_pending_at = now.
+                reviewer_max_concurrent (a designer's when the running designer tasks reach designer_max_concurrent).
+                A refused call saves nothing. On allow, the task gets dispatch_pending_at = now.
                 CLAUDE_REQUIRE_TASK=0 and CLAUDE_MAIN_WRITE=1 lift the pool caps (as they lift the DAG gates).
   deficit       min(pool, running + ready) - running, never negative
 
@@ -131,7 +135,7 @@ Nudges (PostToolUse, main agent only):
 
 Reports: at SubagentStop, the run is matched to ONE task. By agent_id: the task whose launch recorded that agentId
 (PostToolUse Agent stores it; a background run posts at once). A foreground run's SubagentStop can come before its
-PostToolUse, so when no task has the agentId and the run is an executor or reviewer run, the pending launches of its
+PostToolUse, so when no task has the agentId and the run is an executor, reviewer or designer run, the pending launches of its
 owner are the candidates: one in_progress task of that owner with a start, not finished, and no agent_id yet is the
 match; several are told apart by the run's prompt (the sha256 of the first user message of agent_transcript_path
 against the candidate's pending_prompt). When no single match exists, nothing is recorded and a line is logged
@@ -188,7 +192,8 @@ subagent types, default []), escalate_to (sonnet-family models an escalation may
 and max_rounds (executor rounds per task before the cap, default 3). sonnet_fallback (default false) turns
 Sonnet escalation on: while it is false, executors are Haiku-only and every non-Haiku model is denied, Opus always.
 diagnose_gate holds max_per_task (default 2) and max_per_session (default 4), the diagnosis caps.
-reviewer_max_concurrent (default 3) and pool_size (default 8) cap the running reviewer and executor tasks.
+reviewer_max_concurrent and designer_max_concurrent (default 3 each) and pool_size (default 8) cap the running reviewer,
+designer and executor tasks.
 TASK_GATE_AGENTS_DIR overrides the agents dir (tests).
 """
 import hashlib, json, math, os, re, sys, tempfile, time
@@ -202,12 +207,13 @@ GATED_TOOLS = DISPATCH_TOOLS | {"TaskUpdate"}
 DEFAULT_SUBAGENT = "general-purpose"
 EXECUTOR = "executor"
 REVIEWER = "reviewer"
+DESIGNER = _hooklib.DESIGNER_TYPE
 # read-only helper agents, shared with plan-gate.py: exempt from the task gates (they need an explicit haiku model)
-EXEMPT_TYPES = set(_hooklib.READ_ONLY_HELPER_TYPES)  # plan-gate.py adds "reviewer" on top; task-gate does not
-REVIEW_EFFORTS = ("", "high", "xhigh", "max")  # reviewer effort: omitted (None or empty), or high and above
+EXEMPT_TYPES = set(_hooklib.READ_ONLY_HELPER_TYPES)  # plan-gate.py adds "reviewer" and "designer" on top; task-gate does not
+REVIEW_EFFORTS = ("", "high", "xhigh", "max")  # reviewer and designer effort: omitted (None or empty), or high and above
 ESCALATE_DEFAULT = ["sonnet"]
 OPUS_DENY_TEXT = ("opus is never allowed for executors (Haiku first, Sonnet is the only escalation; "
-                  "Opus is for the main session and reviewers)")
+                  "Opus is for the main session, reviewers and designers)")
 SUBAGENT_DENY = ("Subagents may not dispatch agents (prevents unreviewed Opus/Sonnet spend); "
                  "report back to the main session instead.")
 ESCALATE_CLASSES = ("scale", "verify", "debug", "coupled")
@@ -228,14 +234,20 @@ HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
 
 DEFAULT_POOL = 8
 DEFAULT_REVIEWER_MAX = 3
+DEFAULT_DESIGNER_MAX = 3
 DEFAULT_STALE = 3600.0
 PENDING_WINDOW = _hooklib.PENDING_WINDOW
 TIME_FIELDS = ("dispatch_pending_at", "dispatched_at", "finished_at", "created_at", "ready_at")
 
 
 def owner_of(subagent):
-    """The owner a call's task carries: "reviewer" for reviewer calls, "executor" for every other gated type."""
-    return REVIEWER if subagent == REVIEWER else EXECUTOR
+    """The owner a call's task carries: "reviewer" for reviewer calls, "designer" for designer calls, "executor"
+    for every other gated type."""
+    if subagent == REVIEWER:
+        return REVIEWER
+    if subagent == DESIGNER:
+        return DESIGNER
+    return EXECUTOR
 
 
 def load_config():
@@ -276,6 +288,10 @@ def pool_size():
 
 def reviewer_max():
     return int(setting("TASK_GATE_REVIEWER_MAX_CONCURRENT", "reviewer_max_concurrent", DEFAULT_REVIEWER_MAX, _as_int))
+
+
+def designer_max():
+    return int(setting("TASK_GATE_DESIGNER_MAX_CONCURRENT", "designer_max_concurrent", DEFAULT_DESIGNER_MAX, _as_int))
 
 
 def stale_sec():
@@ -437,23 +453,27 @@ def allow_types_decision(subagent, raw, ts, sid):
 
 
 TYPE_DENY = ('Subagent type "%s" is not allowed from the main session. Dispatch the "executor" type (Haiku, with a '
-             'task it owns) or the "reviewer" type (Opus). general-purpose, fork, claude and other types are not dispatchable.')
+             'task it owns), the "reviewer" type (Opus, review tasks) or the "designer" type (Opus, design and diagnosis '
+             'tasks). general-purpose, fork, claude and other types are not dispatchable.')
 EXEMPT_DENY = ('Exempt type %s must run on Haiku: pass an explicit model: "haiku" (omitted is not enough: '
                'it inherits the parent model, e.g. Opus).')
 ALLOW_TYPES_DENY = ('Subagent type "%s" is listed in model_gate.allow_types, so it runs only with an explicit '
                     'model: haiku (omitted is not enough: it can inherit the parent model, e.g. Opus).')
 ESCALATE_HINT = ('Next step after a Haiku round fails: split the task into smaller executor tasks; for verify-only '
                  'failures retry the executor at effort high; for coupled or debug failures TaskUpdate metadata '
-                 '{escalate_reason, escalate_class: scale|verify|debug|coupled}, then dispatch a diagnosis (a task owned '
-                 'by "reviewer" with metadata {diagnoses: "<failed task id>"}, dispatched with a brief starting '
+                 '{escalate_reason, escalate_class: scale|verify|debug|coupled}, then dispatch designer with MODE: diagnose '
+                 '(a task owned by "designer" with metadata {diagnoses: "<failed task id>"}, dispatched with a brief starting '
                  '"MODE: diagnose"), then re-dispatch the failed task to the executor with the spec. Opus is never used by executors.')
 HAIKU_ONLY_TEXT = ('Executors are Haiku-only: model_gate.sonnet_fallback is not true in the local harness config, '
                    'so no Sonnet escalation')
-DIAGNOSER_UNGATED = ('A diagnosis needs the task gate for its proof, and CLAUDE_REQUIRE_TASK=0 or '
-                     'CLAUDE_MAIN_WRITE=1 is set. Dispatch the diagnosis with the gate on.')
-DIAGNOSIS_SEND = ('Diagnosis runs are one-shot: dispatch a new diagnosis task with the prior spec and the new failing output.')
-DIAGNOSE_NO_TARGET = ('Diagnose task needs metadata.diagnoses naming the failed task id (TaskUpdate metadata '
-                      '{diagnoses: "<id>"}).')
+DIAGNOSER_UNGATED = ('A diagnosis (dispatch designer with MODE: diagnose) needs the task gate for its proof, and '
+                     'CLAUDE_REQUIRE_TASK=0 or CLAUDE_MAIN_WRITE=1 is set. Dispatch the diagnosis with the gate on.')
+DIAGNOSIS_SEND = ('Diagnosis runs are one-shot: dispatch designer with MODE: diagnose on a new diagnosis task with the '
+                  'prior spec and the new failing output.')
+DIAGNOSE_NO_TARGET = ('Dispatch designer with MODE: diagnose on a task whose metadata.diagnoses names the failed task id '
+                      '(TaskUpdate metadata {diagnoses: "<id>"}).')
+REVIEWER_DIAGNOSIS_DENY = ('Task #%s is a diagnosis (its metadata.diagnoses names the failed task), and reviewers only '
+                           'review: dispatch designer with MODE: diagnose for it instead.')
 NAME_TASK_TEXT = ('the description names no task (add "· #<id>" for a task owned by "%s", or "· #new" for an ad-hoc run)')
 
 
@@ -515,13 +535,14 @@ def deny_reason(subagent, note=""):
     return text
 
 
-REVIEWER_DENY = ('Reviewer agents run on Opus at high effort: dispatch %s with model omitted or "opus" '
-                 'and effort omitted or high, xhigh or max (got model=%r, effort=%r). Sonnet and Haiku are not allowed for '
-                 'reviewers; the haiku/medium default in CLAUDE.md is for executors only.')
+REVIEWER_DENY = ('Reviewer agents run on Opus at high effort, and so do designer agents: dispatch %s with model omitted '
+                 'or "opus" and effort omitted or high, xhigh or max (got model=%r, effort=%r). Sonnet and Haiku are not '
+                 'allowed for reviewers or designers; the haiku/medium default in CLAUDE.md is for executors only.')
 
 
-def reviewer_ok(ti):
-    """True when a reviewer dispatch asks for Opus (or leaves the model unset) at effort omitted, high, xhigh or max."""
+def opus_ok(ti):
+    """True when a reviewer or designer dispatch asks for Opus (or leaves the model unset) at effort omitted, high,
+    xhigh or max."""
     model, effort = ti.get("model"), ti.get("effort")
     if model not in (None, ""):
         m = str(model).lower()
@@ -533,6 +554,15 @@ def reviewer_ok(ti):
 def is_diagnose_entry(e):
     """True for a diagnosis task: a task whose metadata has the key diagnoses."""
     return isinstance(e, dict) and "diagnoses" in (e.get("metadata") or {})
+
+
+def reviewer_diagnosis_denial(sid, ti):
+    """The denial text when a reviewer call names a diagnosis task (its metadata.diagnoses set), else None. A
+    diagnosis is a designer task, so the reviewer is refused before any claim. Read-only."""
+    named = task_ref(ti)
+    if named is not None and is_diagnose_entry(load(sid).get(named)):
+        return REVIEWER_DIAGNOSIS_DENY % named
+    return None
 
 
 # ---- state helpers -------------------------------------------------------
@@ -930,14 +960,16 @@ def clear_escalation(state, tid):
 def capacity_problem(state, subagent, ti, now, tid):
     """Why a dispatch of task tid is refused for capacity, or (executors only) for an explicit foreground call
     (run_in_background false) while other tasks are ready (require_background); None when it may proceed. A
-    reviewer call is held to reviewer_max_concurrent running reviewer tasks; an executor call to the pool size.
-    Read-only."""
-    if owner_of(subagent) == REVIEWER:
-        cap = reviewer_max()
-        others = running_ids(state, now, REVIEWER, exclude=tid)
+    reviewer call is held to reviewer_max_concurrent running reviewer tasks, a designer call to
+    designer_max_concurrent running designer tasks (separate caps); an executor call to the pool size. Read-only."""
+    kind = owner_of(subagent)
+    if kind in (REVIEWER, DESIGNER):
+        cap = reviewer_max() if kind == REVIEWER else designer_max()
+        others = running_ids(state, now, kind, exclude=tid)
         if len(others) >= cap:
-            return ("Reviewer concurrency full: %d of %d reviewer tasks running (%s). Wait for a report, mark it "
-                    "completed, then dispatch." % (len(others), cap, ", ".join("#" + k for k in others)))
+            return ("%s concurrency full: %d of %d %s tasks running (%s). Wait for a report, mark it "
+                    "completed, then dispatch." % (kind.capitalize(), len(others), cap, kind,
+                                                  ", ".join("#" + k for k in others)))
         return None
     pool = pool_size()
     others = running_ids(state, now, EXECUTOR, exclude=tid)
@@ -958,7 +990,7 @@ def count_of(v):
 
 
 def diagnosis_problem(state, sid, marked, now):
-    """(problem, record) for a reviewer claim on the marked tasks that is a diagnosis. problem is None when the
+    """(problem, record) for a designer claim on the marked tasks that is a diagnosis. problem is None when the
     diagnosis is proven and within its caps; record is then the completion-log line. The diagnosis task is the first
     marked task whose metadata has diagnoses, and that names the target. The target must exist (and not be the
     diagnosis task) and have a Haiku round, metadata.escalate_reason and a valid escalate_class. Caps: the target's
@@ -997,7 +1029,7 @@ def diagnosis_problem(state, sid, marked, now):
     if done_session >= per_session:
         return ("This session already ran %d diagnoses (cap %d). Stop and ask the user before another diagnosis."
                 % (done_session, per_session)), None
-    running = sorted((k for k, x in entries(state) if is_diagnose_entry(x) and is_running(x, now, REVIEWER)),
+    running = sorted((k for k, x in entries(state) if is_diagnose_entry(x) and is_running(x, now, DESIGNER)),
                      key=tkey)
     busy = [k for k in running if k != dtid]
     if busy:
@@ -1039,7 +1071,7 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
     and marks nothing. round_rec ({model, effort, ts}) is appended to the task an allowed executor call marks dispatched
     (None for reviewers). escalation is the completion-log record of an allowed non-Haiku call. The task is the one the
     description names: an in_progress task of this call's owner (not running) is dispatched; a pending ready task is
-    auto-claimed; anything else is refused with note saying why. A diagnosis (reviewer call on a task with
+    auto-claimed; anything else is refused with note saying why. A diagnosis (designer call on a task with
     metadata.diagnoses) also runs the diagnosis caps. On allow, the task is marked dispatched and its launch recorded
     for PostToolUse (pending_prompt, dispatch_pending_at, and an _autoclaims record keyed by tool_use_id)."""
     ti = ti or {}
@@ -1100,7 +1132,7 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
                 capped = cap_problem(state, target, max_rounds)
             pool_why = capacity_problem(state, subagent, ti, now, target) if not capped else None
             diag_why, diag = (None, None)
-            if owner == REVIEWER and is_diagnose_entry(state.get(target)):
+            if owner == DESIGNER and is_diagnose_entry(state.get(target)):
                 diag_why, diag = diagnosis_problem(state, sid, [target], now)
             if capped:
                 ok, note = False, capped
@@ -1141,7 +1173,7 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
 
 
 def launch_post(sid, ti, tool_use_id, resp, now, subagent):
-    """PostToolUse for an executor-type or reviewer call. The call's task is its _autoclaims record's task, else the
+    """PostToolUse for an executor-type, reviewer or designer call. The call's task is its _autoclaims record's task, else the
     task its description names; it must be owned by owner_of(subagent). That task gets its agentId and name from the
     launch response, and when it is in_progress dispatched_at (its dispatch_pending_at when set, else now); the
     dispatch_pending_at and pending_prompt go, and a finished_at earlier than the launch is removed. Returns the
@@ -1185,7 +1217,7 @@ def launch_post(sid, ti, tool_use_id, resp, now, subagent):
 
 REPORT_NEXT_SPLIT = "split: create 2-3 smaller tasks"
 REPORT_NEXT_RETRY = "retry the same executor at effort high with FAILING-OUTPUT pasted"
-REPORT_NEXT_DIAGNOSE = "set metadata escalate_reason + escalate_class and dispatch a reviewer diagnosis"
+REPORT_NEXT_DIAGNOSE = "set metadata escalate_reason + escalate_class and dispatch designer with MODE: diagnose"
 REPORT_NEXT_NONE = "no REPORT block: ask the executor for it via SendMessage"
 
 
@@ -1345,7 +1377,7 @@ def last_report_of(text, rounds):
 
 def match_run_task(state, agent_type, p):
     """(task id, None) for the one task a finished run belongs to, else (None, reason to log or None).
-    By agent_id: the task whose launch recorded it. Else, for an executor or reviewer run, the pending launches of
+    By agent_id: the task whose launch recorded it. Else, for an executor, reviewer or designer run, the pending launches of
     its owner (in_progress, a start, not finished, no agent_id yet): the only one, or the one whose pending_prompt is
     the run's prompt when several are pending. Ambiguity records nothing."""
     aid = p.get("agent_id")
@@ -1356,7 +1388,7 @@ def match_run_task(state, agent_type, p):
             return hits[0], None
         if len(hits) > 1:
             return None, "agent_id %s recorded on several tasks (%s)" % (aid, ", ".join("#" + h for h in hits))
-    if agent_type not in (EXECUTOR, REVIEWER):
+    if agent_type not in (EXECUTOR, REVIEWER, DESIGNER):
         return None, None
     owner = owner_of(agent_type)
     cands = sorted((k for k, e in entries(state)
@@ -1475,7 +1507,8 @@ def completion_text(state, done):
     newly = [t for t in ready if done in state[t].get("blockedBy", [])]
     order = newly + [t for t in ready if t not in newly]
     return ('Task #%s completed. Ready to dispatch now (no open blockers): %s. Dispatch ALL of them in ONE message: '
-            'one Agent call per task, subagent_type "executor" (subagent_type "reviewer" for review tasks), each '
+            'one Agent call per task, subagent_type "executor" (subagent_type "reviewer" for review tasks, "designer" '
+            'for design and diagnosis tasks), each '
             'description naming its task as "· #<id>". '
             'Mark a task metadata {"dispatch": false} if it is yours or the user\'s, not an agent\'s.'
             % (done, ", ".join(fmt(state, t) for t in order))) + " " + pool_line(state)
@@ -1698,25 +1731,29 @@ def post(sid, tool, ti, resp, main_agent, p=None):
     if tool in DISPATCH_TOOLS and main_agent:
         sub = str(ti.get("subagent_type") or DEFAULT_SUBAGENT)
         claim_rec = None
-        if sub not in EXEMPT_TYPES and (sub in (EXECUTOR, REVIEWER) or sub in load_model_gate()[0]):
+        if sub not in EXEMPT_TYPES and (sub in (EXECUTOR, REVIEWER, DESIGNER) or sub in load_model_gate()[0]):
             claim_rec = launch_post(sid, ti, (p or {}).get("tool_use_id"), resp, time.time(), sub)
         return dispatch_post(sid, claim_rec)
     return None
 
 
 def agent_gate(sid, ti, tool_use_id, ts):
-    """Main-session Agent|Task decision: None to allow, else (reason, log_line). Order: exempt types; reviewers
-    (model/effort rule, then ownership and the diagnosis caps); otherwise the type gate, the model gate, then
-    ownership. A refused call marks nothing."""
+    """Main-session Agent|Task decision: None to allow, else (reason, log_line). Order: exempt types; reviewers and
+    designers (model/effort rule, then a reviewer's diagnosis denial, then ownership and the diagnosis caps); otherwise
+    the type gate, the model gate, then ownership. A refused call marks nothing."""
     subagent = str(ti.get("subagent_type") or DEFAULT_SUBAGENT)
     if subagent in EXEMPT_TYPES:
         return exempt_decision(subagent, ti.get("model"), ts, sid)
-    if subagent == REVIEWER:
-        if not reviewer_ok(ti):
+    if subagent in (REVIEWER, DESIGNER):
+        if not opus_ok(ti):
             model, effort = ti.get("model"), ti.get("effort")
             return (REVIEWER_DENY % (subagent, model, effort),
                     "%s DENY Agent session=%s subagent=%s reviewer-model=%s effort=%s" % (
                         ts, sid[:36], subagent[:100], model, effort))
+        denial = reviewer_diagnosis_denial(sid, ti) if subagent == REVIEWER else None
+        if denial:
+            return (denial, "%s DENY Agent session=%s subagent=%s diagnosis-reviewer" % (
+                ts, sid[:36], subagent[:100]))
         res = dispatch_gate(sid, subagent, ti, tool_use_id)
         if res["diag_problem"]:
             return (res["diag_problem"], "%s DENY Agent session=%s subagent=%s diagnosis" % (
@@ -1771,12 +1808,16 @@ def ungated_agent_decision(sid, ti, ts):
     subagent = str(ti.get("subagent_type") or DEFAULT_SUBAGENT)
     if subagent in EXEMPT_TYPES:
         return exempt_decision(subagent, ti.get("model"), ts, sid)
-    if subagent == REVIEWER:
-        if not reviewer_ok(ti):
+    if subagent in (REVIEWER, DESIGNER):
+        if not opus_ok(ti):
             model, effort = ti.get("model"), ti.get("effort")
             return (REVIEWER_DENY % (subagent, model, effort),
                     "%s DENY Agent session=%s subagent=%s reviewer-model=%s effort=%s" % (
                         ts, sid[:36], subagent[:100], model, effort))
+        denial = reviewer_diagnosis_denial(sid, ti) if subagent == REVIEWER else None
+        if denial:
+            return (denial, "%s DENY Agent session=%s subagent=%s diagnosis-reviewer" % (
+                ts, sid[:36], subagent[:100]))
         named = task_ref(ti)
         if named is not None and is_diagnose_entry(load(sid).get(named)):
             return (DIAGNOSER_UNGATED, "%s DENY Agent session=%s subagent=%s diagnosis-ungated" % (

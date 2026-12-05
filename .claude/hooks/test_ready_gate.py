@@ -68,9 +68,9 @@ class T(unittest.TestCase):
     def bash(self, command, tool="Bash", env=None, agent_id=None):
         return self.call(tool, {"command": command}, env, agent_id)
 
-    def rec(self, verdict, sha=HEAD, pr=12, repo="owner/repo"):
+    def rec(self, verdict, sha=HEAD, pr=12, repo="owner/repo", agent_type="reviewer"):
         return {"ts": "2026-11-15T10:00:00Z", "repo": repo, "pr": pr, "sha": sha,
-                "verdict": verdict, "agent_type": "reviewer", "agent_id": "a1", "session_id": "sR"}
+                "verdict": verdict, "agent_type": agent_type, "agent_id": "a1", "session_id": "sR"}
 
     def write_records(self, *items):
         with open(self.records, "w", encoding="utf-8") as f:
@@ -103,8 +103,15 @@ class T(unittest.TestCase):
         r = self.bash("gh pr ready 12")
         self.assertEqual(decision(r), "deny")
         self.assertIn('subagent_type="reviewer"', reason(r))
+        self.assertNotIn("MODE: review", reason(r))
         self.assertIn("owner/repo#12", reason(r))
         self.assertIn("latest verdict: none", reason(r))
+
+    def test_02a_designer_attributed_approve_unblocks_ready(self):
+        # the gate keys on the verdict for the head sha, not on the agent type that wrote it
+        self.write_records(self.rec("APPROVE", agent_type="designer"))
+        r = self.bash("gh pr ready 12")
+        self.assertEqual(decision(r), "allow")
 
     def test_02b_missing_records_file_denied(self):
         self.assertEqual(decision(self.bash("gh pr ready 12")), "deny")

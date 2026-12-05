@@ -131,6 +131,17 @@ class T(unittest.TestCase):
         self.assertTrue(reason(self.pre("R", agent_type="reviewer", sid="s-reviewer"))
                         .startswith("Tool-call budget exhausted (110 calls)"))
 
+    # 6a: the designer type (design and diagnose runs) gets the same 80/110
+    def test_06a_designer_type_gets_reviewer_limits(self):
+        self.seed("D", 79, agent_type="designer", sid="s-designer")
+        r = self.pre("D", agent_type="designer", sid="s-designer")
+        self.assertEqual(reason(r), "Tool-call budget: 80 of 110 calls used. Wrap up now: commit what works, "
+                                    "then send your final report (what is done, what is not, blockers). "
+                                    "Further calls are allowed until 110.")
+        self.seed("D", 110, agent_type="designer", sid="s-designer", warned=True)
+        self.assertTrue(reason(self.pre("D", agent_type="designer", sid="s-designer"))
+                        .startswith("Tool-call budget exhausted (110 calls)"))
+
     # 6b: the executor type keeps the default limits
     def test_06b_executor_type_gets_default_limits(self):
         self.seed("X", 79, agent_type="executor", sid="sX")
@@ -189,6 +200,15 @@ class T(unittest.TestCase):
         self.pre("R", agent_type="reviewer", env=env)
         self.pre("R", agent_type="reviewer", env=env)
         self.assertIn("Tool-call budget: 3 of 5", reason(self.pre("R", agent_type="reviewer", env=env)))
+
+    def test_08d_harness_config_types_beat_builtin_designer_limits(self):
+        cfg = os.path.join(self.root, "h.json")
+        with open(cfg, "w", encoding="utf-8") as f:
+            json.dump({"agent_budget": {"types": {"des*": {"soft": 3, "hard": 5}}}}, f)
+        env = {"CLAUDE_HARNESS_CONFIG": cfg}
+        self.pre("D", agent_type="designer", env=env)
+        self.pre("D", agent_type="designer", env=env)
+        self.assertIn("Tool-call budget: 3 of 5", reason(self.pre("D", agent_type="designer", env=env)))
 
     def test_08c_malformed_harness_config_ignored(self):
         cfg = os.path.join(self.root, "h.json")

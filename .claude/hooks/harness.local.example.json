@@ -1,6 +1,7 @@
 {
   "pool_size": 8,
   "reviewer_max_concurrent": 3,
+  "designer_max_concurrent": 3,
   "running_stale_sec": 3600,
   "plan_max_writes": 8,
   "plan_ttl_sec": 86400,
@@ -9,7 +10,8 @@
   "agent_budget": {
     "default": {"soft": 150, "hard": 200},
     "types": {
-      "reviewer": {"soft": 80, "hard": 110}
+      "reviewer": {"soft": 80, "hard": 110},
+      "designer": {"soft": 80, "hard": 110}
     }
   },
   "model_gate": {

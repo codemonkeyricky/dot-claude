@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Diagnose record: enforce the output format of a diagnoser subagent and log its spec.
 
-SubagentStop hook. Only a subagent whose agent_type is "reviewer" and whose run is a diagnose
-run is acted on; every other payload is ignored (exit 0, no output). A diagnose run is one
-where the first brief line is MODE: diagnose, or the task-gate state holds a diagnose task
-(metadata.diagnoses) for the run's agent_id, or the final text has a DIAGNOSIS-VERDICT line
-and no REVIEW-VERDICT line (the same test as review-record.py, which ignores these runs).
+SubagentStop hook. Only a subagent whose agent_type is exactly "designer" and whose run is a
+diagnose run is acted on; every other payload is ignored (exit 0, no output). That covers
+reviewer runs (review-record.py owns them) and designer design runs (not diagnoses, so not
+recorded here either). A diagnose run is one where the first brief line is MODE: diagnose,
+or the task-gate state holds a diagnose task (metadata.diagnoses) for the run's agent_id, or
+the final text has a DIAGNOSIS-VERDICT line and no REVIEW-VERDICT line.
 
 The diagnoser's final text is payload["last_assistant_message"] when that is a non-empty
 string. Otherwise it is read from the JSONL at payload["agent_transcript_path"]: the last
@@ -32,7 +33,8 @@ The text must satisfy every rule:
 
 Diagnostics: every run appends one JSON line to the hook log: ts, hook_event_name,
 agent_type, keys (sorted top-level key names of the payload, never values) and outcome:
-  ignored    not a diagnose run (another agent type, or a reviewer's review run)
+  ignored    not a designer diagnose run (another agent type, a reviewer run, or a designer
+             design run)
   recorded  every rule passed; the spec line was written to the diagnoses log
   blocked    block decision printed
   allowed    a rule failed but stop_hook_active is True, so the stop is let through
@@ -49,13 +51,13 @@ Env overrides (tests): DIAGNOSE_RECORD_LOG (hook log, default
 Shared helpers (payload, transcript, diagnose check, diagnostics log) live in _hooklib.py
 next to this file.
 """
-import json, os, re, sys
+import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _hooklib  # noqa: E402
 
 HOME = os.path.expanduser("~")
-REVIEWER_TYPE = "reviewer"
+DESIGNER_TYPE = _hooklib.DESIGNER_TYPE
 LOG = _hooklib.env_value("DIAGNOSE_RECORD_LOG", os.path.join(HOME, ".claude", "hooks", "diagnose-record.log"))
 DIAGNOSES = _hooklib.env_value("DIAGNOSES_LOG", os.path.join(HOME, ".claude", "hooks", "state", "diagnoses.jsonl"))
 TASK_GATE_STATE = _hooklib.env_value("TASK_GATE_STATE_DIR",
@@ -133,7 +135,7 @@ def handle(p):
     """(outcome, extra, stdout object or None) for one payload."""
     agent_type = p.get("agent_type")
     agent_type = agent_type if isinstance(agent_type, str) else ""
-    if agent_type != REVIEWER_TYPE:
+    if agent_type != DESIGNER_TYPE:
         return "ignored", None, None
     text = _hooklib.final_text(p)
     if not _hooklib.is_diagnose_run(p, text, TASK_GATE_STATE):

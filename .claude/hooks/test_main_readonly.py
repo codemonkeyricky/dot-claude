@@ -714,7 +714,7 @@ class CodePathWrites(unittest.TestCase):
     def test_deny_log_reason_for_reviewer(self):
         self.assertEqual(run(self.write(self.cwd + "/notes.md", self.cwd, agent="reviewer"), self.env()), "deny")
         self.assertIn("|| reason=Write to ", self.log_lines()[-1])
-        self.assertIn("reviewer agents may write only temp roots", self.log_lines()[-1])
+        self.assertIn("reviewer and designer agents may write only temp roots", self.log_lines()[-1])
 
 
 class ShellRules(unittest.TestCase):
@@ -865,7 +865,7 @@ class TestReviewerReadOnly(unittest.TestCase):
             self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_reviewer_denial_message(self):
         msg = reason(self.p("Write", "reviewer", file_path=self.d + "/f.txt"))
-        self.assertIn("The reviewer agent is read-only: report findings, never edit/commit/push.", msg)
+        self.assertIn("Reviewer and designer agents are read-only: report findings, never edit/commit/push.", msg)
         self.assertNotIn("subagent_type", msg)
     def test_executor_still_unrestricted(self):
         self.assertEqual(run(self.p("Write", "executor", file_path="/etc/zz-not-allowed")), "allow")
@@ -901,6 +901,45 @@ class TestReviewerReadOnly(unittest.TestCase):
     def test_monitor_git_push_denied_main_and_reviewer(self):
         self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "git push origin HEAD"}, "cwd": self.d}), "deny")
         self.assertEqual(run(self.p("Monitor", "reviewer", command="git push origin HEAD")), "deny")
+    def test_designer_type_denied_writes_and_git_push(self):
+        self.assertEqual(run(self.p("Write", "designer", file_path=self.d + "/f.txt")), "deny")
+        self.assertEqual(run(self.p("Bash", "designer", command="git push origin HEAD")), "deny")
+        self.assertEqual(run(self.p("Bash", "designer", command="git push")), "deny")
+    def test_designer_denied_writes_and_mutating_shell(self):
+        self.assertEqual(run(self.p("Write", "designer", file_path=self.d + "/f.txt")), "deny")
+        self.assertEqual(run(self.p("Edit", "designer", file_path=self.d + "/f.txt")), "deny")
+        for c in ["echo x > f", "git commit -m x", "git push"]:
+            self.assertEqual(run(self.p("Bash", "designer", command=c)), "deny", c)
+    def test_designer_kill_switch_does_not_lift_rules(self):
+        self.assertEqual(run(self.p("Bash", "designer", command="git push"), {"CLAUDE_MAIN_WRITE": "1"}), "deny")
+    def test_designer_allowed_readonly_and_cd_prefix(self):
+        for c in ["git diff", "gh pr view 1", "cd /tmp && git log -1", "cd /tmp", "cd '/tmp/x y' && git diff",
+                  "grep -n foo file.txt"]:
+            self.assertEqual(run(self.p("Bash", "designer", command=c)), "allow", c)
+    def test_designer_cd_does_not_allow_mutation(self):
+        for c in ["cd /tmp && rm x", "cd /tmp; git log -1", "cd /tmp && echo x > f", "cd /tmp &&", "cd $HOME && git log",
+                  "gh pr merge 1", "gh pr ready 1", "gh pr view 1 > f", "python3 -c 'print(1)'"]:
+            self.assertEqual(run(self.p("Bash", "designer", command=c)), "deny", c)
+    def test_designer_denial_message(self):
+        msg = reason(self.p("Write", "designer", file_path=self.d + "/f.txt"))
+        self.assertIn("Reviewer and designer agents are read-only: report findings, never edit/commit/push.", msg)
+        self.assertIn("Reviewer and designer agents are read-only", msg)
+        self.assertNotIn("subagent_type", msg)
+    def test_designer_shell_denial_message_names_both_agents(self):
+        msg = reason(self.p("Bash", "designer", command="git push"))
+        self.assertIn("Shell is disabled for reviewer and designer agents.", msg)
+        self.assertNotIn("subagent_type", msg)
+    def test_designer_write_to_job_tmp_allowed(self):
+        self.assertEqual(run(self.p("Write", "designer", file_path="/j/tmp/a"), {"CLAUDE_JOB_DIR": "/j"}), "allow")
+    def test_designer_write_to_non_temp_path_denied(self):
+        for f in [self.d + "/notes.md", HOME + "/.claude/projects/x/memory/MEMORY.md", HOME + "/.claude/plans/p.md"]:
+            self.assertEqual(run(self.p("Write", "designer", file_path=f)), "deny", f)
+    def test_designer_type_exact_match_only(self):
+        self.assertTrue(mr.is_reviewer("designer"))
+        self.assertFalse(mr.is_reviewer("designer-x"))
+        self.assertFalse(mr.is_reviewer("Designer"))
+        self.assertEqual(run(self.p("Write", "designer-x", file_path=self.d + "/f.txt")), "allow")
+        self.assertEqual(run(self.p("Bash", "designer-x", command="git push origin HEAD")), "allow")
     def test_monitor_git_log_allowed_main(self):
         self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "git log -1"}, "cwd": self.d}), "allow")
 

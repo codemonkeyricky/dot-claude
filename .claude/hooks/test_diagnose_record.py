@@ -76,9 +76,9 @@ class T(unittest.TestCase):
                                             "metadata": metadata}}, f)
 
     def hook(self, **fields):
-        """A reviewer SubagentStop payload. Unless given, its transcript opens with MODE: diagnose
+        """A designer SubagentStop payload. Unless given, its transcript opens with MODE: diagnose
         (a diagnose run by the brief route)."""
-        p = {"hook_event_name": "SubagentStop", "agent_type": "reviewer",
+        p = {"hook_event_name": "SubagentStop", "agent_type": "designer",
              "agent_id": "agent-1", "session_id": "sess-1", "stop_hook_active": False}
         if "agent_transcript_path" not in fields:
             p["agent_transcript_path"] = self.transcript(DIAGNOSE_PROMPT)
@@ -102,8 +102,8 @@ class T(unittest.TestCase):
         self.assertEqual(decision["decision"], "block")
         return decision["reason"]
 
-    # non-reviewer is ignored, even with a bad report
-    def test_01_non_reviewer_ignored(self):
+    # non-designer is ignored, even with a bad report
+    def test_01_non_designer_ignored(self):
         out = self.hook(agent_type="executor", last_assistant_message="no headings at all")
         self.assertEqual(out, "")
         self.assertEqual(self.records(), [])
@@ -118,12 +118,42 @@ class T(unittest.TestCase):
 
     # a reviewer's review run is not a diagnosis, even when its report would fail the format
     def test_01c_reviewer_review_run_ignored(self):
-        p = {"agent_transcript_path": self.transcript(REVIEW_PROMPT),
+        p = {"agent_type": "reviewer", "agent_transcript_path": self.transcript(REVIEW_PROMPT),
              "last_assistant_message": "Looks fine.\nREVIEW-VERDICT: APPROVE acme/widget#42@"
                                        + "a" * 40}
         self.assertEqual(self.hook(**p), "")
         self.assertEqual(self.records(), [])
         self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
+
+    # a reviewer run that ends only in DIAGNOSIS-VERDICT is not a diagnosis, even with a diagnose brief
+    def test_01d_reviewer_run_with_only_diagnosis_verdict_not_recorded(self):
+        for path in (self.transcript(DIAGNOSE_PROMPT), self.transcript("Check the parser.")):
+            out = self.hook(agent_type="reviewer", agent_transcript_path=path, last_assistant_message=good_spec())
+            self.assertEqual(out, "")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
+
+    # a reviewer run with a bad report is not flagged here: the review recorder owns it
+    def test_01e_reviewer_run_with_bad_report_not_blocked(self):
+        out = self.hook(agent_type="reviewer", last_assistant_message="## Root cause\nno verdict")
+        self.assertEqual(out, "")
+        self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
+
+    # a designer design run (not MODE: diagnose, no diagnoses task) is ignored, even with a bad report
+    def test_01f_designer_design_run_ignored(self):
+        path = self.transcript("MODE: design\n\nDesign a card layout for the session list.")
+        out = self.hook(agent_transcript_path=path, last_assistant_message="## Design\nno verdict")
+        self.assertEqual(out, "")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
+
+    # a designer diagnose run with a bad report is flagged
+    def test_01g_designer_diagnose_run_bad_format_blocked(self):
+        path = self.transcript(DIAGNOSE_PROMPT)
+        reason = self.block_reason(self.hook(agent_transcript_path=path, last_assistant_message="## Root cause\nno verdict"))
+        self.assertIn("## Fix spec", reason)
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "blocked")
 
     # good spec passes and logs one line
     def test_02_good_spec_passes_and_logs(self):
@@ -138,7 +168,7 @@ class T(unittest.TestCase):
         self.assertRegex(rec["ts"], TS)
         self.assertEqual(rec["session_id"], "sess-1")
         self.assertEqual(rec["agent_id"], "agent-1")
-        self.assertEqual(rec["agent_type"], "reviewer")
+        self.assertEqual(rec["agent_type"], "designer")
         self.assertEqual(rec["verdict"], "SPEC")
         self.assertEqual(rec["chars"], len(good_spec()))
         self.assertEqual(self.log_lines()[-1]["outcome"], "recorded")
