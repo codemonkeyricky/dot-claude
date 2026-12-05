@@ -89,20 +89,23 @@ class T(unittest.TestCase):
         hso = out["hookSpecificOutput"]
         self.assertEqual(hso["hookEventName"], "PreToolUse")
         self.assertEqual(hso["permissionDecision"], "deny")
-        self.assertIn('No in_progress task owned by "executor"', hso["permissionDecisionReason"])
+        self.assertIn('No task to run this "executor" dispatch on', hso["permissionDecisionReason"])
         self.assertIn("DENY", self.log_text())
-        self.assertIn("subagent=X", self.log_text())
+        self.assertIn("subagent=executor", self.log_text())
 
     # 2
-    def test_02_pending_task_denied(self):
+    def test_02_unnamed_executor_dispatch_denied(self):
+        # an executor dispatch must name its task with "· #<id>"; an unnamed one is denied even with a pending task
         self.create(1)
-        self.assertEqual(decision(self.pre("executor")), "deny")
+        r = self.pre("executor", ti_extra={"description": "d"})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn('· #<id>', json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
 
     # 3
-    def test_03_in_progress_owner_allowed_only_for_owner(self):
+    def test_03_in_progress_task_allowed_once_then_running(self):
+        # ownership is per task id: the claimed task dispatches once; a second dispatch naming it waits for its report
         self.create(1)
         self.update(1, status="in_progress", owner="executor")
-        self.assertEqual(decision(self.pre("executor")), "allow")
         self.assertEqual(self.pre("executor").stdout, "")
         self.assertEqual(decision(self.pre("executor")), "deny")
 
@@ -123,7 +126,7 @@ class T(unittest.TestCase):
     # 6
     def test_06_unknown_taskid_update_allowed(self):
         self.update(9, status="in_progress", owner="executor")
-        self.assertEqual(decision(self.pre("executor")), "allow")
+        self.assertEqual(decision(self.pre("executor", tid=9)), "allow")
 
     # 7
     def test_07_missing_subagent_type_defaults_to_general_purpose(self):
@@ -198,7 +201,7 @@ class T(unittest.TestCase):
     def test_13_text_fallback_task_id(self):
         self.post("TaskCreate", {"subject": "probe", "description": "d"}, "Task #3 created successfully")
         self.update(3, status="in_progress", owner="executor")
-        self.assertEqual(decision(self.pre("executor")), "allow")
+        self.assertEqual(decision(self.pre("executor", tid=3)), "allow")
 
     # 14
     def test_14_task_tool_gated(self):
@@ -299,13 +302,15 @@ class T(unittest.TestCase):
         self.assertNotIn('#3 "probe"', text)
 
     # 20
-    def test_20_duplicate_owner_denied_same_task_allowed(self):
+    def test_20_two_executor_tasks_run_concurrently(self):
+        # ownership is per task id, not per agent type: two in_progress executor tasks dispatch side by side
         self.create(1)
         self.create(2)
         self.update(1, status="in_progress", owner="executor")
-        self.assertEqual(decision(self.pre_update(2, status="in_progress", owner="executor")), "deny")
-        self.assertEqual(decision(self.pre_update(1, status="in_progress", owner="executor")), "allow")
-        self.assertEqual(decision(self.pre_update(2, status="in_progress", owner="executor")), "allow")
+        self.update(2, status="in_progress", owner="executor")
+        self.assertEqual(decision(self.pre("executor", tid=1)), "allow")
+        self.assertEqual(decision(self.pre("executor", tid=2)), "allow")
+        self.assertEqual(decision(self.pre("executor", tid=2)), "deny")  # #2 is running: its report is pending
 
     # 21
     def test_21_agent_nudge_lists_undispatched_and_ready_then_goes_quiet(self):
@@ -313,7 +318,7 @@ class T(unittest.TestCase):
         self.create(2)
         self.update(1, status="in_progress", owner="executor")
         text = self.ctx(self.post_agent("executor"))
-        self.assertIn('Still not dispatched: #1 "probe" (in_progress, owner X, no Agent call yet)', text)
+        self.assertIn('Still not dispatched: #1 "probe" (in_progress, owner executor, no Agent call yet)', text)
         self.assertIn("ready: #2", text)
         self.update(2, metadata={"dispatch": False})
         self.assertEqual(decision(self.pre("executor")), "allow")
@@ -332,7 +337,7 @@ class T(unittest.TestCase):
                "2": {"status": "in_progress", "owner": "executor", "subject": "b"}}
         with open(os.path.join(self.state, "sA.json"), "w", encoding="utf-8") as f:
             json.dump(old, f)
-        self.assertEqual(decision(self.pre("executor")), "allow")
+        self.assertEqual(decision(self.pre("executor", tid=2, ti_extra={"run_in_background": True})), "allow")
         self.assertIs(self.sA_state()["2"]["dispatched"], True)
         self.assertEqual(decision(self.pre_update(1, addBlockedBy=["2"])), "allow")
         self.update(1, addBlockedBy=["2"])
@@ -452,8 +457,8 @@ class T(unittest.TestCase):
 class SendMessageTracking(T):
     AID = "ad131687c5a508974"
 
-    def launch(self, sub="executor", name=None, resp=None):
-        ti = {"description": "d", "prompt": "p", "subagent_type": sub}
+    def launch(self, sub="executor", name=None, resp=None, tid=1):
+        ti = {"description": "d · #%d" % tid, "prompt": "p", "subagent_type": sub}
         if name:
             ti["name"] = name
         resp = resp if resp is not None else {"isAsync": True, "status": "async_launched", "agentId": self.AID}
@@ -467,31 +472,34 @@ class SendMessageTracking(T):
             return json.load(f)
 
     def setup_undispatched(self):
-        """Task 1 dispatched to X, done; task 2 now in_progress for X (resume case) -> nag."""
+        """Task 1 in progress, launched as run AID; its owner set to reviewer and back clears dispatched -> nag."""
         self.create(1)
         self.update(1, status="in_progress", owner="executor")
         self.pre("executor")
         self.launch()
-        self.update(1, status="completed")
-        self.create(2)
-        self.update(2, status="in_progress", owner="executor")
+        self.update(1, owner="reviewer")
+        self.update(1, owner="executor")
 
     def test_agent_dispatch_recorded(self):
         self.create(1)
         self.update(1, status="in_progress", owner="executor")
         self.pre("executor")
         self.launch(name="nm")
-        self.assertEqual(self.state_of()["_agents"], {self.AID: "executor", "nm": "executor"})
+        st = self.state_of()["1"]
+        self.assertEqual((st["agent_id"], st["agent_name"]), (self.AID, "nm"))
 
     def test_agent_id_in_text_response(self):
+        self.create(1)
+        self.update(1, status="in_progress", owner="executor")
+        self.pre("executor")
         self.launch(resp=[{"type": "text", "text": "Async agent launched.\nagentId: %s (internal)" % self.AID}])
-        self.assertEqual(self.state_of()["_agents"], {self.AID: "executor"})
+        self.assertEqual(self.state_of()["1"]["agent_id"], self.AID)
 
     def test_sendmessage_marks_dispatched_and_nag_disappears(self):
         self.setup_undispatched()
-        self.assertIn("Still not dispatched: #2", self.launch().stdout)
+        self.assertIn("Still not dispatched: #1", self.launch().stdout)
         self.send(self.AID)
-        self.assertTrue(self.state_of()["2"]["dispatched"])
+        self.assertTrue(self.state_of()["1"]["dispatched"])
         self.assertNotIn("Still not dispatched", self.launch().stdout)
 
     def test_sendmessage_by_name(self):
@@ -499,24 +507,25 @@ class SendMessageTracking(T):
         self.update(1, status="in_progress", owner="executor")
         self.launch(name="nm")
         self.update(1, status="in_progress", owner="executor")  # no reset: same status
-        self.update(1, owner="executor")
+        self.update(1, owner="reviewer")  # an owner change clears dispatched
         self.update(1, owner="executor")
         self.assertFalse(self.state_of()["1"]["dispatched"])
         self.send("nm")
         self.assertTrue(self.state_of()["1"]["dispatched"])
 
-    def test_sendmessage_executor_name_fallback(self):
+    def test_sendmessage_by_type_name_changes_nothing(self):
+        # only the agentId or name a launch recorded identifies a run; the subagent type name does not
         self.create(1)
         self.update(1, status="in_progress", owner="executor")
         self.send("executor")
-        self.assertTrue(self.state_of()["1"]["dispatched"])
+        self.assertFalse(self.state_of()["1"]["dispatched"])
 
     def test_sendmessage_unknown_target_changes_nothing(self):
         self.setup_undispatched()
         before = self.state_of()
         self.send("zzz-unknown")
         self.assertEqual(self.state_of(), before)
-        self.assertFalse(self.state_of()["2"]["dispatched"])
+        self.assertFalse(self.state_of()["1"]["dispatched"])
 
     def test_sendmessage_other_executor_untouched(self):
         self.setup_undispatched()
@@ -524,14 +533,14 @@ class SendMessageTracking(T):
         self.update(3, status="in_progress", owner="executor")
         self.send(self.AID)
         st = self.state_of()
-        self.assertTrue(st["2"]["dispatched"])
+        self.assertTrue(st["1"]["dispatched"])
         self.assertFalse(st["3"]["dispatched"])
 
 
     # ---- reviewer model/effort gate ----
-    def reviewer_setup(self, owner="reviewer", sid="sA"):
-        self.create(1, sid=sid)
-        self.update(1, sid=sid, status="in_progress", owner=owner)
+    def reviewer_setup(self, owner="reviewer", sid="sA", tid=1):
+        self.create(tid, sid=sid)
+        self.update(tid, sid=sid, status="in_progress", owner=owner)
 
     def test_30_reviewer_non_opus_model_denied_and_not_marked_dispatched(self):
         self.reviewer_setup()
@@ -541,28 +550,43 @@ class SendMessageTracking(T):
         self.assertIn("Opus", reason)
         self.assertIn("got model='haiku'", reason)
         self.assertIn("DENY Agent", self.log_text())
-        self.assertIn("subagent=pr-reviewer-1 reviewer-model=haiku effort=None", self.log_text())
+        self.assertIn("subagent=reviewer reviewer-model=haiku effort=None", self.log_text())
         # the denial marked nothing dispatched, so the owner is still listed as undispatched
         self.assertIs(self.sA_state()["1"]["dispatched"], False)
         self.assertIn("Still not dispatched: #1", self.ctx(self.post_agent("reviewer")))
 
     def test_31_reviewer_model_rules(self):
-        self.reviewer_setup()
+        # each case runs in its own session: allowed reviewers stay running until their report, and at most 3 may run
+        n = 0
         for model in [None, "", "opus", "Opus", "claude-opus-5-5"]:
+            n += 1
+            sid = "r%d" % n
+            self.reviewer_setup(sid=sid)
             extra = {} if model is None else {"model": model}
-            self.assertEqual(decision(self.pre("reviewer", ti_extra=extra)), "allow", repr(model))
+            self.assertEqual(decision(self.pre("reviewer", sid=sid, ti_extra=extra)), "allow", repr(model))
         for model in ["sonnet", "Sonnet", "claude-sonnet-5", "haiku", "claude-haiku-5-5", "opus-4"]:
-            r = self.pre("reviewer", ti_extra={"model": model})
+            n += 1
+            sid = "r%d" % n
+            self.reviewer_setup(sid=sid)
+            r = self.pre("reviewer", sid=sid, ti_extra={"model": model})
             self.assertEqual(decision(r), "deny", model)
             self.assertIn("Opus", json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_32_reviewer_effort_rules(self):
-        self.reviewer_setup()
+        n = 0
         for effort in ["medium", "low", "Low"]:
-            self.assertEqual(decision(self.pre("reviewer", ti_extra={"effort": effort})), "deny", effort)
+            n += 1
+            sid = "e%d" % n
+            self.reviewer_setup(sid=sid)
+            self.assertEqual(decision(self.pre("reviewer", sid=sid, ti_extra={"effort": effort})), "deny", effort)
         for effort in ["high", "xhigh", "max"]:
-            self.assertEqual(decision(self.pre("reviewer", ti_extra={"effort": effort})), "allow", effort)
-        self.assertEqual(decision(self.pre("reviewer")), "allow")
+            n += 1
+            sid = "e%d" % n
+            self.reviewer_setup(sid=sid)
+            self.assertEqual(decision(self.pre("reviewer", sid=sid, ti_extra={"effort": effort})), "allow", effort)
+        n += 1
+        self.reviewer_setup(sid="e%d" % n)
+        self.assertEqual(decision(self.pre("reviewer", sid="e%d" % n)), "allow")
 
     def test_33_opus_reviewer_with_haiku_denied(self):
         self.reviewer_setup(owner="reviewer")
@@ -572,7 +596,8 @@ class SendMessageTracking(T):
     def test_34_executor_haiku_medium_unchanged(self):
         self.reviewer_setup(owner="executor")
         self.assertEqual(decision(self.pre("executor", ti_extra={"model": "haiku", "effort": "medium"})), "allow")
-        self.assertEqual(decision(self.pre("executor", ti_extra={"model": "haiku"})), "allow")
+        self.reviewer_setup(owner="executor", tid=2)
+        self.assertEqual(decision(self.pre("executor", tid=2, ti_extra={"model": "haiku"})), "allow")
 
     def test_35_reviewer_dispatch_from_subagent_denied(self):
         self.reviewer_setup()
@@ -582,9 +607,9 @@ class SendMessageTracking(T):
                       json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_36_reviewer_rule_runs_only_after_ownership_gate_passes_otherwise(self):
-        # no in_progress task: the existing "No in_progress task" denial still applies to an allowed model
+        # no task named in progress: the "No task to run this" denial still applies to an allowed model
         r = self.pre("reviewer")
-        self.assertIn('No in_progress task owned by "reviewer"',
+        self.assertIn('No task to run this "reviewer" dispatch on',
                       json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
 
     # ---- auto-claim: one Agent call claims the ready task it names ----
@@ -610,12 +635,14 @@ class SendMessageTracking(T):
         self.create(10)
         self.assertEqual(decision(self.pre("executor", ti_extra={"description": "review PR #5"})), "deny")
         self.assertEqual(self.sA_state()["5"]["status"], "pending")
-        self.assertEqual(self.pre("executor", ti_extra={"description": "Qorvax Tel \u00b7 #10 fixes"}).stdout, "")
+        self.assertEqual(self.pre("executor", ti_extra={"description": "Qorvax Tel \u00b7 #10 fixes",
+                                                        "run_in_background": True}).stdout, "")
         self.assertEqual(self.sA_state()["10"]["owner"], "executor")
 
     def test_41c_task_form_is_case_insensitive(self):
         self.create(10)
-        self.assertEqual(self.pre("executor", ti_extra={"description": "Task #10 fixes"}).stdout, "")
+        self.assertEqual(self.pre("executor", ti_extra={"description": "Task #10 fixes",
+                                                        "run_in_background": True}).stdout, "")
         self.assertEqual(self.sA_state()["10"]["owner"], "executor")
 
     def test_42_autoclaim_denied_with_reason_when_blocked(self):
@@ -632,12 +659,12 @@ class SendMessageTracking(T):
 
     def test_43_autoclaim_denied_when_owned_by_someone_else(self):
         self.create(1)
-        self.update(1, owner="executor")
+        self.update(1, owner="reviewer")
         r = self.pre("executor", ti_extra={"description": "task #1"})
         self.assertEqual(decision(r), "deny")
-        self.assertIn("Auto-claim of #1 failed: #1 is owned by Y.",
+        self.assertIn("Auto-claim of #1 failed: #1 is owned by reviewer.",
                       json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
-        self.assertEqual(self.sA_state()["1"]["owner"], "executor")
+        self.assertEqual(self.sA_state()["1"]["owner"], "reviewer")
 
     def test_44_autoclaim_denied_when_dispatch_false(self):
         self.create(1)
@@ -648,12 +675,13 @@ class SendMessageTracking(T):
                       json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertEqual(self.sA_state()["1"]["status"], "pending")
 
-    def test_45_no_double_claim_when_executor_already_in_progress(self):
+    def test_45_claim_is_per_task_while_another_executor_task_runs(self):
+        # ownership is per task id: an executor already on #1 does not block the auto-claim of #2
         self.create(1)
         self.create(2)
         self.update(1, status="in_progress", owner="executor")
         self.assertEqual(self.pre("executor", ti_extra={"description": "task #2"}).stdout, "")
-        self.assertEqual((self.sA_state()["2"]["status"], self.sA_state()["2"]["owner"]), ("pending", None))
+        self.assertEqual((self.sA_state()["2"]["status"], self.sA_state()["2"]["owner"]), ("in_progress", "executor"))
         self.assertEqual((self.sA_state()["1"]["status"], self.sA_state()["1"]["owner"]), ("in_progress", "executor"))
         self.assertNotIn("auto_claimed", self.sA_state()["1"]["metadata"])
 
@@ -666,9 +694,10 @@ class SendMessageTracking(T):
     def test_47_completion_after_autoclaim_logs_and_nudges(self):
         self.create(1)
         self.create(3)
-        self.assertEqual(self.pre("executor", ti_extra={"description": "task #1"}).stdout, "")
+        self.assertEqual(self.pre("executor", ti_extra={"description": "task #1",
+                                                        "run_in_background": True}).stdout, "")
         text = self.ctx(self.agent_post({"description": "task #1"}, "toolu_x"))
-        self.assertIn("Auto-claimed task #1 for X (gate state only; the TaskList UI still shows it pending "
+        self.assertIn("Auto-claimed task #1 for executor (gate state only; the TaskList UI still shows it pending "
                       "— no TaskUpdate needed until completion).", text)
         self.assertIn("ready: #3", text)
         self.assertNotIn("_autoclaims", self.sA_state())
@@ -687,11 +716,12 @@ class SendMessageTracking(T):
         self.assertEqual(len(self.clog_lines()), 1)
 
     # ---- stale auto-claims: only the same executor may retake one ----
-    def test_48_live_claim_not_taken_over_by_other_executor(self):
+    def test_48_live_claim_not_taken_over_by_other_owner(self):
+        # the claim belongs to the executor type: a reviewer call naming the same task is denied
         self.create(3)
         self.assertEqual(self.pre("executor", ti_extra={"description": "Qorvax · #3 fix"},
                                   tuid="toolu_A").stdout, "")
-        r = self.pre("executor", ti_extra={"description": "Zyrene · #3 fix"}, tuid="toolu_B")
+        r = self.pre("reviewer", ti_extra={"description": "Review · #3 fix", "model": "opus"}, tuid="toolu_B")
         self.assertEqual(decision(r), "deny")
         self.assertIn("TaskUpdate", json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
         e = self.sA_state()["3"]
@@ -756,6 +786,15 @@ class ModelGate(unittest.TestCase):
     def reason(self, r):
         return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
 
+    def finish_run(self, tid="1", sid="sA"):
+        """SubagentStop for the task's run (its report is in), so the task may be dispatched again."""
+        path = os.path.join(self.state, sid + ".json")
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        st[tid]["finished_at"] = time.time()
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+
     def rounds(self, tid="1", sid="sA"):
         return self.sA_state(sid)[tid]["rounds"]
 
@@ -767,7 +806,7 @@ class ModelGate(unittest.TestCase):
         self.assertTrue(st["dispatched"])
         self.assertEqual([r["model"] for r in st["rounds"]], ["haiku"])
         self.assertIsNone(st["rounds"][0]["effort"])
-        self.assertTrue(st["rounds"][0]["ts"].endswith("executor"))
+        self.assertTrue(st["rounds"][0]["ts"].endswith("Z"))
 
     def test_mg02_executor_haiku_models_allowed(self):
         self.create(1)
@@ -833,10 +872,14 @@ class ModelGate(unittest.TestCase):
 
     def test_mg07_non_executor_types_denied_from_main(self):
         self.create(1)
-        for sub in ["general-purpose", "fork", "claude", "statusline-setup", "Plan", "no-such-agent"]:
+        for sub in ["general-purpose", "fork", "claude", "statusline-setup", "no-such-agent"]:
             r = self.pre(sub, ti_extra={"description": "task #1"})
             self.assertEqual(decision(r), "deny", sub)
             self.assertIn("is not allowed from the main session", self.reason(r), sub)
+        # Plan is an exempt read-only type: it needs an explicit haiku model, else denied as exempt
+        r = self.pre("Plan", ti_extra={"description": "task #1"})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("Exempt type Plan must run on Haiku", self.reason(r))
         r = self.pre(omit_subagent=True)
         self.assertEqual(decision(r), "deny")
         self.assertIn("is not allowed", self.reason(r))
@@ -987,9 +1030,11 @@ class ModelGate(unittest.TestCase):
         self.update(1, status="in_progress", owner="executor")
         for _ in range(3):
             self.assertEqual(decision(self.mg()), "allow")
+            self.finish_run()
         self.assertEqual(decision(self.mg()), "deny")
-        self.update(1, owner="reviewer")
-        self.assertEqual(decision(self.pre("reviewer", ti_extra={"model": "opus"})), "allow")
+        self.create(2)
+        self.update(2, status="in_progress", owner="reviewer")
+        self.assertEqual(decision(self.pre("reviewer", tid=2, ti_extra={"model": "opus"})), "allow")
         self.assertEqual(len(self.rounds()), 3)
 
     def test_mg26_opus_denied_even_when_local_config_lists_opus(self):
@@ -1010,7 +1055,9 @@ class ModelGate(unittest.TestCase):
         self.update(1, status="in_progress", owner="reviewer")
         self.assertEqual(decision(self.pre("reviewer", ti_extra={"model": "sonnet"})), "deny")
         self.assertEqual(decision(self.pre("reviewer")), "allow")
-        self.assertEqual(decision(self.pre("reviewer", ti_extra={"model": "opus"})), "allow")
+        self.create(2)
+        self.update(2, status="in_progress", owner="reviewer")
+        self.assertEqual(decision(self.pre("reviewer", tid=2, ti_extra={"model": "opus"})), "allow")
 
     def test_mg28_subagent_agent_dispatch_denied_with_and_without_model(self):
         for sub in ["executor", "reviewer", "reviewer", "general-purpose"]:
@@ -1047,6 +1094,7 @@ class ModelGate(unittest.TestCase):
         self.update(1, status="in_progress", owner="executor")
         for _ in range(3):
             self.assertEqual(decision(self.mg()), "allow")
+            self.finish_run()
         r = self.mg()
         self.assertEqual(decision(r), "deny")
         reason = self.reason(r)
@@ -1054,9 +1102,9 @@ class ModelGate(unittest.TestCase):
         self.assertNotIn("No in_progress task owned", reason)
         self.assertNotIn("open blockers", reason)
         # guard against over-fixing: an ordinary no-owned-task denial keeps its ownership prefix
-        r2 = self.pre("executor")
+        r2 = self.pre("executor", ti_extra={"description": "no task named"})
         self.assertEqual(decision(r2), "deny")
-        self.assertIn("No in_progress task owned by \"Y\"", self.reason(r2))
+        self.assertIn('No task to run this "executor" dispatch on', self.reason(r2))
 
     def test_mg22_escalation_log_record_carries_class(self):
         self.create(1)
@@ -1139,15 +1187,15 @@ class ModelGate(unittest.TestCase):
         self.assertEqual(self.clog_lines(), [])
 
     def test_mg35_allow_types_need_explicit_haiku(self):
-        cfg = self.write_cfg({"model_gate": {"allow_types": ["Plan"]}})
-        r = self.mg(sub="Plan", env=cfg)  # model omitted: a Plan agent inherits the parent model (Opus)
+        cfg = self.write_cfg({"model_gate": {"allow_types": ["opus-custom"]}})
+        r = self.mg(sub="opus-custom", env=cfg)  # model omitted: an allow_types agent inherits the parent model (Opus)
         self.assertEqual(decision(r), "deny")
         self.assertIn("model_gate.allow_types", self.reason(r))
         self.assertIn("model-gate=type", self.log_text())
         self.create(1)
         self.assertEqual(decision(self.mg(model="sonnet", sub="Plan", env=cfg)), "deny")
         self.assertEqual(decision(self.mg(model="haiku", sub="Plan", env=cfg)), "allow")
-        self.assertEqual(self.rounds()[0]["model"], "haiku")
+        self.assertEqual(self.rounds(), [])  # an exempt type is not a task round
 
 
 class Pool(unittest.TestCase):
@@ -1188,15 +1236,15 @@ class Pool(unittest.TestCase):
             json.dump(data, f)
         return {"CLAUDE_HARNESS_CONFIG": path}
 
-    def launch(self, owner, env=None):
-        """The executor's Agent PostToolUse."""
-        return self.post("Agent", {"description": "d", "prompt": "p", "subagent_type": owner}, {}, env=env)
+    def launch(self, owner, env=None, tid=1):
+        """The Agent PostToolUse of the call that named task #tid."""
+        return self.post("Agent", {"description": "d · #%s" % tid, "prompt": "p", "subagent_type": owner}, {}, env=env)
 
     def start(self, tid, owner, env=None):
         """Owner claims #tid (TaskUpdate), its Agent call is allowed (PreToolUse) and the call posts."""
         self.update(tid, status="in_progress", owner=owner)
-        self.assertEqual(self.pre(owner, env=env).stdout, "")
-        self.launch(owner, env)
+        self.assertEqual(self.pre(owner, env=env, tid=tid).stdout, "")
+        self.launch(owner, env, tid=tid)
 
     def complete(self, tid, env=None):
         return self.post("TaskUpdate", {"taskId": str(tid), "status": "completed"},
@@ -1227,7 +1275,7 @@ class Pool(unittest.TestCase):
         self.start(2, "executor", env)
         self.update(3, status="in_progress", owner="executor")
         before = self.raw_state()
-        r = self.pre("executor", env=env)
+        r = self.pre("executor", env=env, tid=3)
         self.assertEqual(decision(r), "deny")
         self.assertIn("Executor pool full: 2 of 2 running (#1, #2). Wait for a report, mark it completed, "
                       "then dispatch.", self.reason(r))
@@ -1235,7 +1283,7 @@ class Pool(unittest.TestCase):
         self.assertEqual(self.raw_state(), before)
         # completing #1 frees a slot
         self.complete(1)
-        self.assertEqual(self.pre("executor", env=env).stdout, "")
+        self.assertEqual(self.pre("executor", env=env, tid=3).stdout, "")
 
     def test_stale_running_not_counted(self):
         env = self.pool(1)
@@ -1243,9 +1291,9 @@ class Pool(unittest.TestCase):
         self.create(2)
         self.start(1, "executor", env)
         self.update(2, status="in_progress", owner="executor")
-        self.assertEqual(decision(self.pre("executor", env=env)), "deny")  # fresh: running
+        self.assertEqual(decision(self.pre("executor", env=env, tid=2)), "deny")  # pool of 1 is full: #1 running
         self.edit(lambda st: st["1"].update(dispatched_at=time.time() - 7200))  # past the 3600 s default
-        self.assertEqual(self.pre("executor", env=env).stdout, "")
+        self.assertEqual(self.pre("executor", env=env, tid=2).stdout, "")
 
     def test_pending_counted_within_120s_only(self):
         env = self.pool(1)
@@ -1254,9 +1302,9 @@ class Pool(unittest.TestCase):
         self.update(1, status="in_progress", owner="executor")
         self.assertEqual(self.pre("executor", env=env).stdout, "")  # allowed; no PostToolUse yet
         self.update(2, status="in_progress", owner="executor")
-        self.assertEqual(decision(self.pre("executor", env=env)), "deny")
+        self.assertEqual(decision(self.pre("executor", env=env, tid=2)), "deny")
         self.edit(lambda st: st["1"].update(dispatch_pending_at=time.time() - 200))
-        self.assertEqual(self.pre("executor", env=env).stdout, "")
+        self.assertEqual(self.pre("executor", env=env, tid=2).stdout, "")
 
     def test_reviewers_not_counted_or_capped(self):
         env = self.pool(1)
@@ -1265,8 +1313,9 @@ class Pool(unittest.TestCase):
         self.start(1, "executor", env)  # pool of 1 is full for executors
         self.update(2, status="in_progress", owner="reviewer")
         # #3 is ready, so a foreground executor call would be refused; a reviewer is not capped
-        self.assertEqual(self.pre("reviewer", env=env, ti_extra={"run_in_background": False}).stdout, "")
-        self.assertNotIn("dispatch_pending_at", self.sA_state()["2"])
+        self.assertEqual(self.pre("reviewer", env=env, tid=2, ti_extra={"run_in_background": False}).stdout, "")
+        # the reviewer launch is timed like an executor one, but it never counted against the executor pool
+        self.assertIsInstance(self.sA_state()["2"]["dispatch_pending_at"], float)
 
     def test_foreground_refused_only_while_other_tasks_ready(self):
         self.create(1)
@@ -1279,12 +1328,18 @@ class Pool(unittest.TestCase):
         self.assertIn("Dispatch executors with run_in_background: true while other tasks are ready: #2.",
                       self.reason(r))
         self.assertEqual(self.raw_state(), before)
-        self.assertEqual(self.pre("executor", ti_extra={"run_in_background": True}).stdout, "")
+        self.create(3)
+        self.update(3, status="in_progress", owner="executor")
+        self.assertEqual(self.pre("executor", tid=3, ti_extra={"run_in_background": True}).stdout, "")
         # the key omitted counts as background: allowed while #2 is ready
-        self.assertEqual(self.pre("executor", omit_bg=True).stdout, "")
+        self.create(4)
+        self.update(4, status="in_progress", owner="executor")
+        self.assertEqual(self.pre("executor", tid=4, omit_bg=True).stdout, "")
         # every explicit false spelling is refused while #2 is ready
-        for v in (False, 0, "false", "0"):
-            r = self.pre("executor", ti_extra={"run_in_background": v})
+        for n, v in enumerate((False, 0, "false", "0"), start=5):
+            self.create(n)
+            self.update(n, status="in_progress", owner="executor")
+            r = self.pre("executor", tid=n, ti_extra={"run_in_background": v})
             self.assertEqual(decision(r), "deny", v)
         self.update(2, metadata={"dispatch": False})  # no task is ready any more
         self.assertEqual(self.pre("executor", ti_extra=fg).stdout, "")
@@ -1306,20 +1361,19 @@ class Pool(unittest.TestCase):
         self.assertIsInstance(e["dispatched_at"], float)
         self.assertNotIn("finished_at", e)
         self.assertNotIn("dispatch_pending_at", e)
-        self.launch("reviewer")  # not an executor: no dispatched_at
-        self.assertNotIn("dispatched_at", self.sA_state()["2"])
+        self.launch("reviewer", tid=2)  # a reviewer launch is timed too (reviewer cap), not the executor pool
+        self.assertIsInstance(self.sA_state()["2"]["dispatched_at"], float)
 
     def test_subagent_stop_sets_finished_at_for_owner_only_once(self):
         self.create(1)
         self.create(2)
         self.start(1, "executor")
-        self.start(2, "executor")
         self.assertEqual(self.stop("executor").stdout, "")
         st = self.sA_state()
         self.assertIsInstance(st["1"]["finished_at"], float)
         self.assertNotIn("finished_at", st["2"])
         first = st["1"]["finished_at"]
-        self.stop("executor")
+        self.stop("executor")  # nothing running now: no entry matches, so task 1 keeps its finish
         self.assertEqual(self.sA_state()["1"]["finished_at"], first)
         self.assertEqual(self.stop("nobody").stdout, "")  # no matching entries: nothing, no error
 
@@ -1329,9 +1383,9 @@ class Pool(unittest.TestCase):
         self.create(2)
         self.start(1, "executor", env)
         self.update(2, status="in_progress", owner="executor")
-        self.assertEqual(decision(self.pre("executor", env=env)), "deny")  # the one slot is running
+        self.assertEqual(decision(self.pre("executor", env=env, tid=2)), "deny")  # the one slot is running
         self.stop("executor")
-        self.assertEqual(self.pre("executor", env=env).stdout, "")  # SubagentStop freed it
+        self.assertEqual(self.pre("executor", env=env, tid=2).stdout, "")  # SubagentStop freed it
 
     def test_foreground_order_leaves_task_not_running(self):
         # Pre (allowed, foreground) -> SubagentStop -> PostToolUse Agent: the finished run is not running
@@ -1402,12 +1456,10 @@ class Pool(unittest.TestCase):
         self.start(1, "executor", env)
         # R=1, N=3, P=3: K = min(3, 1 + 3) - 1 = 2; free are the executors other than qorvax-tel
         text = self.ctx(self.launch("executor", env))
-        self.assertIn("Pool: 1/3 executors running; 3 ready; dispatch 2 now: #2, #3 "
-                      "(free: zyrene-vosk, thal-ummir)", text)
+        self.assertIn("Pool: 1/3 executors running; 3 ready; dispatch 2 now: #2, #3", text)
         # completing #1: R=0, K = 3 with the first three executors free
         text = self.ctx(self.complete(1, env))
-        self.assertIn("Pool: 0/3 executors running; 3 ready; dispatch 3 now: #2, #3, #4 "
-                      "(free: qorvax-tel, zyrene-vosk, thal-ummir)", text)
+        self.assertIn("Pool: 0/3 executors running; 3 ready; dispatch 3 now: #2, #3, #4", text)
 
     def test_pool_line_without_deficit(self):
         env = self.pool(1)
@@ -1417,18 +1469,18 @@ class Pool(unittest.TestCase):
         self.assertIn("Pool: 1/1 executors running; 1 ready.", self.ctx(self.launch("executor", env)))
 
     def test_executors_and_pool_size_read_from_config(self):
-        cenv = self.write_cfg("pool.json", {"executors": ["executor", "executor"], "pool_size": 1})
+        cenv = self.write_cfg("pool.json", {"pool_size": 1})
         self.create(1)
         self.create(2)
         self.create(3)
         self.start(1, "executor", cenv)
         self.update(2, status="in_progress", owner="executor")
-        r = self.pre("executor", env=cenv)
+        r = self.pre("executor", env=cenv, tid=2)
         self.assertEqual(decision(r), "deny")
         self.assertIn("Executor pool full: 1 of 1 running (#1).", self.reason(r))
-        # qorvax-tel is not in this config's executor list: a plain subagent, not capped
+        # the executors list is gone: every executor task counts against pool_size, whatever its name
         self.update(3, status="in_progress", owner="executor")
-        self.assertEqual(self.pre("executor", env=cenv).stdout, "")
+        self.assertEqual(decision(self.pre("executor", env=cenv, tid=3)), "deny")
 
     def test_malformed_settings_fall_back(self):
         bad = self.write_cfg("bad.json", {"executors": "nope", "pool_size": "lots", "running_stale_sec": -5})
@@ -1436,11 +1488,11 @@ class Pool(unittest.TestCase):
         self.create(2)
         self.start(1, "executor", bad)
         # defaults: pool 8, executors include qorvax-tel, stale 3600; K = min(8, 2) - 1 = 1
-        self.assertIn("Pool: 1/8 executors running; 1 ready; dispatch 1 now: #2 (free: zyrene-vosk)",
+        self.assertIn("Pool: 1/8 executors running; 1 ready; dispatch 1 now: #2",
                       self.ctx(self.launch("executor", bad)))
         # a malformed env value is skipped and the config value applies
         mid = self.write_cfg("mid.json", {"pool_size": 3})
-        self.assertIn("Pool: 1/3 executors running; 1 ready; dispatch 1 now: #2 (free: zyrene-vosk)",
+        self.assertIn("Pool: 1/3 executors running; 1 ready; dispatch 1 now: #2",
                       self.ctx(self.launch("executor", dict(mid, TASK_GATE_POOL_SIZE="x"))))
 
     def test_require_background_false_in_config_allows_foreground(self):
@@ -1466,7 +1518,7 @@ class Pool(unittest.TestCase):
         self.create(2)
         self.update(1, status="in_progress", owner="executor")
         self.assertEqual(self.pre("executor", env=env, ti_extra={"run_in_background": False}).stdout, "")
-        self.assertEqual(self.pre("executor", env=env, omit_bg=True).stdout, "")
+        self.assertEqual(self.pre("executor", tid=2, env=env, omit_bg=True).stdout, "")
 
     def test_local_dispatch_allows_foreground_while_ready(self):
         env = dict(self.write_cfg("lbg.json", {"require_background": True}), LOCAL_DISPATCH="1")
@@ -1474,7 +1526,7 @@ class Pool(unittest.TestCase):
         self.create(2)
         self.update(1, status="in_progress", owner="executor")
         self.assertEqual(self.pre("executor", env=env, ti_extra={"run_in_background": False}).stdout, "")
-        self.assertEqual(self.pre("executor", env=env, omit_bg=True).stdout, "")
+        self.assertEqual(self.pre("executor", tid=2, env=env, omit_bg=True).stdout, "")
 
     def test_local_dispatch_still_enforces_pool_cap(self):
         env = dict(self.pool(1), LOCAL_DISPATCH="1")
@@ -1482,9 +1534,36 @@ class Pool(unittest.TestCase):
         self.create(2)
         self.start(1, "executor", env)
         self.update(2, status="in_progress", owner="executor")
-        r = self.pre("executor", env=env, ti_extra={"run_in_background": False})
+        r = self.pre("executor", env=env, tid=2, ti_extra={"run_in_background": False})
         self.assertEqual(decision(r), "deny")
         self.assertIn("Executor pool full: 1 of 1 running (#1).", self.reason(r))
+
+    def test_ninth_executor_denied_at_eight_running_and_freed_by_completion(self):
+        env = self.pool(8)
+        for i in range(1, 10):
+            self.create(i)
+        for i in range(1, 9):
+            self.start(i, "executor", env)
+        r = self.pre("executor", env=env, tid=9)
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("Executor pool full: 8 of 8 running", self.reason(r))
+        self.complete(1, env)
+        self.assertEqual(self.pre("executor", env=env, tid=9).stdout, "")
+
+    def test_three_reviewers_allowed_fourth_denied(self):
+        for i in range(1, 5):
+            self.create(i)
+            self.update(i, status="in_progress", owner="reviewer")
+        for i in (1, 2, 3):
+            self.assertEqual(decision(self.pre("reviewer", tid=i, ti_extra={"model": "opus"})), "allow", i)
+        r = self.pre("reviewer", tid=4, ti_extra={"model": "opus"})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("Reviewer concurrency full: 3 of 3 reviewer tasks running", self.reason(r))
+
+    def test_exempt_set_is_exactly_four_types(self):
+        for sub in ("Explore", "Plan", "claude-code-guide", "web-fetch"):
+            self.assertEqual(self.pre(sub, ti_extra={"model": "haiku"}).stdout, "", sub)
+        self.assertEqual(decision(self.pre("general-purpose", ti_extra={"model": "haiku"})), "deny")
 
 
 class DiagnoserGate(unittest.TestCase):
@@ -1584,9 +1663,9 @@ class DiagnoserGate(unittest.TestCase):
         self.assertEqual(decision(r), "deny")
         self.assertIn("no valid escalate_class", self.reason(r))
 
-    def test_dg05_denied_without_diagnoses_metadata(self):
+    def test_dg05_denied_when_diagnoses_names_no_task(self):
         self.target(1)
-        self.create(2)
+        self.make_diag(2, 9)  # #9 does not exist
         r = self.dispatch_diag()
         self.assertEqual(decision(r), "deny")
         self.assertIn("metadata.diagnoses", self.reason(r))
@@ -1596,14 +1675,14 @@ class DiagnoserGate(unittest.TestCase):
         self.make_diag(2, 1)
         r = self.dispatch_diag(model="sonnet")
         self.assertEqual(decision(r), "deny")
-        self.assertIn("Diagnoser agents run on Opus", self.reason(r))
+        self.assertIn("Reviewer agents run on Opus", self.reason(r))
 
     def test_dg07_denied_effort_low(self):
         self.target(1)
         self.make_diag(2, 1)
         r = self.dispatch_diag(effort="low")
         self.assertEqual(decision(r), "deny")
-        self.assertIn("Diagnoser agents run on Opus", self.reason(r))
+        self.assertIn("Reviewer agents run on Opus", self.reason(r))
 
     def test_dg08_model_omitted_at_high_effort_allowed(self):
         self.target(1)
@@ -1643,23 +1722,30 @@ class DiagnoserGate(unittest.TestCase):
         self.make_diag(2, 1)
         self.assertEqual(decision(self.dispatch_diag(sub="reviewer", tid=2)), "allow")
         self.make_diag(4, 3)
-        r = self.dispatch_diag(sub="diagnoser-2", tid=4)
+        r = self.dispatch_diag(sub="reviewer", tid=4)
         self.assertEqual(decision(r), "deny")
-        self.assertIn("Another diagnoser is still running", self.reason(r))
+        self.assertIn("Another diagnosis is still running", self.reason(r))
 
     def test_dg12_ungated_mode_denies_diagnoser(self):
-        r = self.pre("reviewer", ti_extra={"model": "opus", "effort": "high"},
+        self.target(1)
+        self.make_diag(2, 1)
+        r = self.pre("reviewer", tid=2, ti_extra={"model": "opus", "effort": "high"},
                      env={"CLAUDE_REQUIRE_TASK": "0"})
         self.assertEqual(decision(r), "deny")
         self.assertIn("CLAUDE_REQUIRE_TASK=0", self.reason(r))
 
     def test_dg13_sendmessage_to_diagnoser_denied(self):
-        r = self.pre("X", tool="SendMessage", ti_extra={"to": "diagnoser-1", "message": "more"})
+        self.target(1)
+        self.make_diag(2, 1)
+        self.assertEqual(decision(self.dispatch_diag(tid=2)), "allow")
+        self.post("Agent", {"description": "task #2", "prompt": "p", "subagent_type": "reviewer"},
+                  {"agentId": "dg-run-1"})  # the diagnosis run's agentId, recorded on #2 at launch
+        r = self.pre(tool="SendMessage", omit_subagent=True, ti_extra={"to": "dg-run-1", "message": "more"})
         self.assertEqual(decision(r), "deny")
         self.assertIn("one-shot", self.reason(r))
 
     def test_dg14_sendmessage_to_executor_allowed(self):
-        r = self.pre("X", tool="SendMessage", ti_extra={"to": "qorvax-tel", "message": "hi"})
+        r = self.pre(tool="SendMessage", omit_subagent=True, ti_extra={"to": "qorvax-tel", "message": "hi"})
         self.assertEqual(decision(r), "allow")
 
     def test_dg15_sonnet_denied_by_default(self):
@@ -1706,7 +1792,7 @@ class DiagnoserGate(unittest.TestCase):
         self.escalate(1)
         r = self.dispatch_diag(tid=2)
         self.assertEqual(decision(r), "deny")
-        self.assertIn("already running under a diagnoser", self.reason(r))
+        self.assertIn("is already running", self.reason(r))
 
     def test_dg20_completed_target_denied(self):
         self.target(1)
@@ -1723,6 +1809,19 @@ class DiagnoserGate(unittest.TestCase):
         self.update("_diagnoses", metadata={"x": "y"})
         self.update("_diagnoses", status="completed")
         self.assertEqual(self.sA_state()["_diagnoses"], 1)
+
+    def test_dg22_default_session_cap_is_four(self):
+        # no diagnose_gate config: 2 per task, 4 per session; the fifth diagnosis of the session is denied
+        for k in range(1, 6):
+            self.target(k * 10)
+            self.make_diag(k * 10 + 1, k * 10)
+            r = self.dispatch_diag(tid=k * 10 + 1)
+            if k < 5:
+                self.assertEqual(decision(r), "allow", r.stdout)
+                self.complete(k * 10 + 1)
+            else:
+                self.assertEqual(decision(r), "deny")
+                self.assertIn("This session already ran 4 diagnoses (cap 4)", self.reason(r))
 
 
 class AdHoc(unittest.TestCase):
@@ -1787,13 +1886,14 @@ class AdHoc(unittest.TestCase):
         st = self.sA_state()
         self.assertEqual((st["adhoc-1"]["owner"], st["adhoc-2"]["owner"]), ("executor", "executor"))
 
-    def test_adhoc_03_executor_owning_in_progress_task_is_refused(self):
+    def test_adhoc_03_executor_owning_in_progress_task_can_still_run_adhoc(self):
+        # ownership is per task id: an in_progress executor task does not block an ad-hoc run (replaces the old
+        # one-in-progress-per-type refusal)
         self.create(1)
         self.update(1, status="in_progress", owner="executor")
-        r = self.pre("executor", ti_extra={"description": "· #new"})
-        self.assertEqual(decision(r), "deny")
-        self.assertIn("already owns in_progress #1", self.reason(r))
-        self.assertNotIn("adhoc-1", self.sA_state())
+        r = self.pre("executor", ti_extra={"description": "· #new", "run_in_background": True})
+        self.assertEqual(decision(r), "allow")
+        self.assertEqual(self.sA_state()["adhoc-1"]["owner"], "executor")
 
     def test_adhoc_04_completion_marks_completed_and_frees_pool_slot(self):
         env = self.pool(1)
@@ -1858,6 +1958,7 @@ class AdHoc(unittest.TestCase):
     def test_adhoc_10_orphan_new_is_pruned_by_the_next_numbered_dispatch(self):
         self.create(5)
         self.assertEqual(self.pre("executor", ti_extra={"description": "· #new"}).stdout, "")  # no PostToolUse
+        self.edit(lambda st: st["adhoc-1"].update(dispatch_pending_at=time.time() - 200))  # its pending window passed
         self.assertEqual(self.pre("executor", ti_extra={"description": "qorvax-tel · #5"}).stdout, "")
         st = self.sA_state()
         self.assertNotIn("adhoc-1", st)
@@ -1869,11 +1970,12 @@ class AdHoc(unittest.TestCase):
         self.assertEqual(self.pre("executor", ti_extra={"description": "· #new"}).stdout, "")
         self.launch("executor")  # the launch posted: the ad-hoc run is live
         before = self.sA_state()["adhoc-1"]
-        r = self.pre("executor", ti_extra={"description": "· #5"})
-        self.assertIn("already owns in_progress #adhoc-1", self.reason(r))
+        # ownership is per task id: a live ad-hoc run does not block a numbered dispatch (replaces the old refusal)
+        r = self.pre("executor", ti_extra={"description": "· #5", "run_in_background": True})
+        self.assertEqual(decision(r), "allow")
         st = self.sA_state()
         self.assertEqual(st["adhoc-1"], before)
-        self.assertEqual(st["5"]["status"], "pending")
+        self.assertEqual((st["5"]["status"], st["5"]["owner"]), ("in_progress", "executor"))
 
 
 def hook_module():
@@ -2033,7 +2135,7 @@ class ReportGate(unittest.TestCase):
 
     def test_non_executor_stop_leaves_tasks_alone(self):
         self.dispatch(1)
-        self.stop(report_block([("lint", "FAIL")]), agent_type="executor")
+        self.stop(report_block([("lint", "FAIL")]), agent_type="reviewer")
         self.assertNotIn("last_report", self.sA_state()["1"])
 
 
