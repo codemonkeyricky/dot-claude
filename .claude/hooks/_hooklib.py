@@ -460,3 +460,104 @@ def is_diagnose_run(p, text, state_dir):
     if task_gate_diagnose(p, state_dir) or is_diagnose_prompt(first_prompt(p)):
         return True
     return bool(DIAGNOSE_VERDICT_RE.search(text)) and not ANY_REVIEW_VERDICT_RE.search(text)
+
+
+# ---- task graph and executor pool ----------------------------------------
+# Shared by task-gate.py and dispatch-stop.py. The state is the session's task map (task id -> entry
+# dict, plus "_"-prefixed bookkeeping keys that are never tasks). Entries are expected normalised (a
+# dict "metadata" and a list "blockedBy"); both callers normalise before they call in here.
+
+EXECUTOR_OWNER = "executor"
+# Seconds a dispatch may stay pending (dispatch_pending_at newer than dispatched_at) before it stops
+# counting as running. task-gate and dispatch-stop both use 120.
+PENDING_WINDOW = 120.0
+# Read-only helper agent types, exempt from the task gates (they need an explicit haiku model there).
+# task-gate.py uses this set as is; plan-gate.py adds "reviewer" on top of it.
+READ_ONLY_HELPER_TYPES = frozenset({"web-fetch", "claude-code-guide", "Explore", "Plan"})
+
+
+def is_num(v):
+    """True for an int or float that is not a bool."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def task_key(t):
+    """Sort key for task ids: numeric ids first, in numeric order, then any other id as text."""
+    return (0, int(t), "") if t.isdigit() else (1, 0, t)
+
+
+def task_entries(state):
+    """(id, entry) pairs of the state's task entries: dict values whose key does not start with "_"."""
+    return [(k, v) for k, v in state.items() if isinstance(v, dict) and not k.startswith("_")]
+
+
+def open_among(state, ids):
+    """The ids, in order, whose entry is in state and not completed (the blockers still open)."""
+    out = []
+    for b in ids:
+        e = state.get(b)
+        if isinstance(e, dict) and e.get("status") != "completed":
+            out.append(b)
+    return out
+
+
+def is_held(e):
+    """True when metadata.hold is a non-empty string: the task is parked, so it is not ready."""
+    h = (e.get("metadata") or {}).get("hold")
+    return isinstance(h, str) and h.strip() != ""
+
+
+def is_ready(state, tid):
+    """True for a pending, unowned task whose blockers are all completed, with metadata.dispatch not
+    false, metadata.adhoc not true, and no hold. Ad-hoc tasks are never ready (they are claimed, not
+    dispatched from the queue)."""
+    e = state[tid]
+    meta = e.get("metadata") or {}
+    return (e.get("status") == "pending" and not e.get("owner")
+            and not open_among(state, e.get("blockedBy") or [])
+            and meta.get("dispatch") is not False and meta.get("adhoc") is not True and not is_held(e))
+
+
+def ready_ids(state):
+    """Sorted ids (task_key order) of the ready tasks in state."""
+    return sorted((k for k, _ in task_entries(state) if is_ready(state, k)), key=task_key)
+
+
+def start_of(e):
+    """start(e): the later of dispatched_at and dispatch_pending_at among those set; None if neither."""
+    vals = [e[k] for k in ("dispatched_at", "dispatch_pending_at") if is_num(e.get(k))]
+    return max(vals) if vals else None
+
+
+def is_finished(e):
+    """finished(e): finished_at set and at or after start(e)."""
+    s = start_of(e)
+    return s is not None and is_num(e.get("finished_at")) and e["finished_at"] >= s
+
+
+def is_running(e, now, stale, owner=EXECUTOR_OWNER, pending_window=PENDING_WINDOW):
+    """True for an in_progress task owned by owner whose start is not finished and is younger than its
+    window: pending_window when dispatch_pending_at is set and (dispatched_at unset or dispatch_pending_at
+    > dispatched_at), else stale. Both windows are in seconds."""
+    if e.get("status") != "in_progress" or e.get("owner") != owner:
+        return False
+    s = start_of(e)
+    if s is None or is_finished(e):
+        return False
+    d, p = e.get("dispatched_at"), e.get("dispatch_pending_at")
+    pending_newer = is_num(p) and (not is_num(d) or p > d)
+    return now - s < (pending_window if pending_newer else stale)
+
+
+def running_ids(state, now, stale, owner=EXECUTOR_OWNER, exclude=None):
+    """Sorted ids (task_key order) of the running tasks of owner, leaving out the task exclude."""
+    return sorted((k for k, e in task_entries(state)
+                   if k != exclude and is_running(e, now, stale, owner)), key=task_key)
+
+
+def pool_slots(state, pool, stale, now, owner=EXECUTOR_OWNER):
+    """(k, running, ready): running is the number of running tasks of owner, ready the sorted ready ids,
+    and k the executors to dispatch now: min(pool, running + ready) - running, never negative."""
+    ready = ready_ids(state)
+    running = len(running_ids(state, now, stale, owner))
+    return max(0, min(pool, running + len(ready)) - running), running, ready

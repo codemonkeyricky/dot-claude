@@ -506,5 +506,101 @@ class DiagnoseRunTest(unittest.TestCase):
                                                   self.d))
 
 
+class TaskGraphTests(unittest.TestCase):
+    """The readiness and executor-pool rules shared by task-gate.py and dispatch-stop.py."""
+
+    def _task(self, **kw):
+        e = {"status": "pending", "owner": None, "blockedBy": [], "metadata": {}}
+        e.update(kw)
+        return e
+
+    def test_is_num_rejects_bool(self):
+        self.assertTrue(_hooklib.is_num(1))
+        self.assertTrue(_hooklib.is_num(1.5))
+        self.assertFalse(_hooklib.is_num(True))
+        self.assertFalse(_hooklib.is_num("1"))
+        self.assertFalse(_hooklib.is_num(None))
+
+    def test_task_key_numeric_before_text(self):
+        self.assertEqual(sorted(["10", "x", "2"], key=_hooklib.task_key), ["2", "10", "x"])
+
+    def test_task_entries_skip_bookkeeping_and_non_dicts(self):
+        state = {"1": self._task(), "_autoclaims": {"a": 1}, "2": "not a dict"}
+        self.assertEqual([k for k, _ in _hooklib.task_entries(state)], ["1"])
+
+    def test_ready_needs_pending_unowned_and_no_open_blockers(self):
+        state = {"1": self._task(status="completed"), "2": self._task(blockedBy=["1"]),
+                 "3": self._task(blockedBy=["4"]), "4": self._task(status="in_progress", owner="executor"),
+                 "5": self._task(owner="executor")}
+        self.assertEqual(_hooklib.ready_ids(state), ["2"])
+
+    def test_ready_excludes_dispatch_false_adhoc_and_hold(self):
+        state = {"1": self._task(metadata={"dispatch": False}),
+                 "2": self._task(metadata={"adhoc": True}),
+                 "3": self._task(metadata={"hold": "wait for user"}),
+                 "4": self._task(metadata={"hold": "   "}),
+                 "5": self._task(metadata={"dispatch": True, "adhoc": False})}
+        self.assertEqual(_hooklib.ready_ids(state), ["4", "5"])
+
+    def test_is_held_needs_non_blank_string(self):
+        self.assertTrue(_hooklib.is_held(self._task(metadata={"hold": "x"})))
+        self.assertFalse(_hooklib.is_held(self._task(metadata={"hold": ""})))
+        self.assertFalse(_hooklib.is_held(self._task(metadata={"hold": True})))
+
+    def test_open_among_keeps_order_and_missing_ids_open(self):
+        state = {"1": self._task(status="completed"), "2": self._task(), "3": "not a dict"}
+        # a missing id or a non-dict entry is not a blocker, so it is not reported as open
+        self.assertEqual(_hooklib.open_among(state, ["2", "1", "9", "3"]), ["2"])
+
+    def test_is_running_plain_window(self):
+        now = 1000.0
+        recent = self._task(status="in_progress", owner="executor", dispatched_at=now - 10)
+        old = self._task(status="in_progress", owner="executor", dispatched_at=now - 200)
+        self.assertTrue(_hooklib.is_running(recent, now, 100.0))
+        self.assertFalse(_hooklib.is_running(old, now, 100.0))
+
+    def test_is_running_pending_window_and_finished(self):
+        now = 1000.0
+        pending = self._task(status="in_progress", owner="executor", dispatched_at=now - 60,
+                             dispatch_pending_at=now - 50)
+        self.assertTrue(_hooklib.is_running(pending, now, 3600.0, pending_window=120.0))
+        self.assertFalse(_hooklib.is_running(pending, now, 3600.0, pending_window=30.0))
+        done = dict(pending, finished_at=now - 5)
+        self.assertFalse(_hooklib.is_running(done, now, 3600.0))
+
+    def test_is_running_owner_and_status(self):
+        now = 1000.0
+        rev = self._task(status="in_progress", owner="reviewer", dispatched_at=now - 1)
+        self.assertFalse(_hooklib.is_running(rev, now, 100.0))
+        self.assertTrue(_hooklib.is_running(rev, now, 100.0, owner="reviewer"))
+        pending = self._task(status="pending", owner="executor", dispatched_at=now - 1)
+        self.assertFalse(_hooklib.is_running(pending, now, 100.0))
+
+    def test_pool_slots_fills_free_capacity_only(self):
+        now = 1000.0
+        run = {"owner": "executor", "status": "in_progress", "dispatched_at": now - 1}
+        state = {"1": dict(run), "2": dict(run), "3": self._task(), "4": self._task(), "5": self._task()}
+        k, running, ready = _hooklib.pool_slots(state, 3, 100.0, now)
+        self.assertEqual((k, running, ready), (1, 2, ["3", "4", "5"]))
+
+    def test_pool_slots_never_negative(self):
+        now = 1000.0
+        run = {"owner": "executor", "status": "in_progress", "dispatched_at": now - 1}
+        state = {"1": dict(run), "2": dict(run), "3": self._task()}
+        self.assertEqual(_hooklib.pool_slots(state, 1, 100.0, now)[0], 0)
+
+    def test_running_ids_exclude_and_sort(self):
+        now = 1000.0
+        run = {"owner": "executor", "status": "in_progress", "dispatched_at": now - 1}
+        state = {"10": dict(run), "2": dict(run), "7": dict(run)}
+        self.assertEqual(_hooklib.running_ids(state, now, 100.0), ["2", "7", "10"])
+        self.assertEqual(_hooklib.running_ids(state, now, 100.0, exclude="7"), ["2", "10"])
+
+    def test_read_only_helper_types(self):
+        self.assertEqual(_hooklib.READ_ONLY_HELPER_TYPES,
+                         frozenset({"web-fetch", "claude-code-guide", "Explore", "Plan"}))
+        self.assertNotIn("reviewer", _hooklib.READ_ONLY_HELPER_TYPES)
+
+
 if __name__ == "__main__":
     unittest.main()

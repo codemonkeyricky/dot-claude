@@ -55,7 +55,6 @@ does each ignored stop.
 Hooks run with python -I, so the helpers here are copies of task-gate.py's, not imports.
 """
 import datetime
-import fnmatch
 import json
 import math
 import os
@@ -64,6 +63,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _hooklib  # noqa: E402
+
 HOME = os.path.expanduser("~")
 STATE_DIR = (os.environ.get("TASK_GATE_STATE_DIR")
              or os.path.join(HOME, ".claude", "hooks", "state", "task-gate"))
@@ -71,43 +73,19 @@ LOG = (os.environ.get("DISPATCH_STOP_LOG")
        or os.path.join(HOME, ".claude", "hooks", "dispatch-stop.log"))
 HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
                   or os.path.join(HOME, ".claude", "hooks", "harness.local.json"))
-EXECUTOR_OWNER = "executor"
 DEFAULT_POOL = 8
 DEFAULT_STALE = 3600.0
 DEFAULT_STOP_MAX = 3
-PENDING_WINDOW = 120.0
 SUBJECT_MAX = 80
 
 
 def load_config():
     """Harness config dict; {} when missing, unreadable or not an object."""
-    try:
-        with open(HARNESS_CONFIG, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
+    return _hooklib.read_json_object(HARNESS_CONFIG)
 
 
-def load_exempt_env(config):
-    """{var: [glob, ...]} from the exempt_env key; a malformed entry is skipped."""
-    raw = config.get("exempt_env", {})
-    if not isinstance(raw, dict):
-        return {}
-    out = {}
-    for var, pats in raw.items():
-        if isinstance(var, str) and var and isinstance(pats, list) and all(isinstance(p, str) for p in pats):
-            out[var] = pats
-    return out
-
-
-def env_exempt(config):
-    """True when some exempt_env variable is non-empty and matches one of its globs."""
-    for var, pats in load_exempt_env(config).items():
-        val = os.environ.get(var, "")
-        if val and any(fnmatch.fnmatchcase(val, p) for p in pats):
-            return True
-    return False
+load_exempt_env = _hooklib.load_exempt_env
+env_exempt = _hooklib.env_exempt
 
 
 def safe_id(sid):
@@ -151,55 +129,10 @@ def load_state(sid):
     return tasks
 
 
-def tkey(t):
-    return (0, int(t), "") if t.isdigit() else (1, 0, t)
-
-
-def open_among(state, ids):
-    return [b for b in ids
-            if isinstance(state.get(b), dict) and state[b].get("status") != "completed"]
-
-
-def is_held(e):
-    """metadata.hold is a non-empty string: the task is parked, not ready."""
-    h = (e.get("metadata") or {}).get("hold")
-    return isinstance(h, str) and h.strip() != ""
-
-
-def is_ready(state, tid):
-    e = state[tid]
-    return (e.get("status") == "pending" and not e.get("owner")
-            and not open_among(state, e.get("blockedBy") or [])
-            and e["metadata"].get("dispatch") is not False
-            and e["metadata"].get("adhoc") is not True
-            and not is_held(e))
-
-
-def is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
-
-
-def start_of(e):
-    """start(e): the later of dispatched_at and dispatch_pending_at among those set; None if neither."""
-    vals = [e[k] for k in ("dispatched_at", "dispatch_pending_at") if is_num(e.get(k))]
-    return max(vals) if vals else None
-
-
-def is_finished(e):
-    """finished(e): finished_at set and at or after start(e)."""
-    s = start_of(e)
-    return s is not None and is_num(e.get("finished_at")) and e["finished_at"] >= s
-
-
-def is_running(e, now, stale):
-    if e.get("status") != "in_progress" or e.get("owner") != EXECUTOR_OWNER:
-        return False
-    s = start_of(e)
-    if s is None or is_finished(e):
-        return False
-    d, p = e.get("dispatched_at"), e.get("dispatch_pending_at")
-    pending_newer = is_num(p) and (not is_num(d) or p > d)
-    return now - s < (PENDING_WINDOW if pending_newer else stale)
+# Readiness, running and pool counting live in _hooklib (shared with task-gate.py).
+is_num = _hooklib.is_num
+start_of = _hooklib.start_of
+is_finished = _hooklib.is_finished
 
 
 def _as_int(x):
@@ -246,11 +179,8 @@ def stop_max(config):
 
 
 def compute(state, pool, stale, now):
-    """(K, R, ready ids sorted)."""
-    ready = sorted((k for k in state if is_ready(state, k)), key=tkey)
-    running = sum(1 for e in state.values() if is_running(e, now, stale))
-    k = min(pool, running + len(ready)) - running
-    return max(0, k), running, ready
+    """(K, R, ready ids sorted): the shared pool rule in _hooklib.pool_slots."""
+    return _hooklib.pool_slots(state, pool, stale, now)
 
 
 def last_start(state):
