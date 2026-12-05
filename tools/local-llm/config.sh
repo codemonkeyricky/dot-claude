@@ -1,10 +1,10 @@
 # Shared settings for the local Ollama setup and the Claude router (hybrid-proxy.py).
 # Sourced by the other scripts. Every value can be overridden from the environment.
 
-LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-qwen3.8:27b}"
-LOCAL_LLM_CTX="${LOCAL_LLM_CTX:-163840}"
+LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL}"
+LOCAL_LLM_CTX="${LOCAL_LLM_CTX:-307200}"
 OLLAMA_HOST="${OLLAMA_HOST:-127.0.0.1:11434}"
-LOCAL_LLM_COMPACT_WINDOW="${LOCAL_LLM_COMPACT_WINDOW:-130000}"
+LOCAL_LLM_COMPACT_WINDOW="${LOCAL_LLM_COMPACT_WINDOW:-270000}"
 # hybrid-proxy.py listens here; claude-route points ANTHROPIC_BASE_URL at HYBRID_URL.
 HYBRID_PORT="${HYBRID_PORT:-4000}"
 HYBRID_URL="http://127.0.0.1:$HYBRID_PORT"

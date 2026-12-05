@@ -12,7 +12,7 @@ After=network.target
 Type=simple
 WorkingDirectory=%h
 ExecStart=/usr/bin/python3 -I /REPLACE/WITH/CHECKOUT/tools/local-llm/hybrid-proxy.py
-Environment=LOCAL_LLM_MODEL=qwen3.8:27b
+Environment=LOCAL_LLM_MODEL=hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL
 Environment=OLLAMA_HOST=127.0.0.1:11434
 Environment=HYBRID_PORT=4000
 StandardOutput=append:%h/.local/state/claude-local/hybrid-proxy.log
