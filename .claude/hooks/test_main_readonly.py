@@ -262,9 +262,9 @@ class ReadOnlyShapes(unittest.TestCase):
             pl = lambda c: {"tool_name": "Bash", "tool_input": {"command": c}, "cwd": d}
             self.assertEqual(run(pl("gh pr view 12")), "allow")
             self.assertEqual(run(pl("awk '{print}' f")), "allow")
-            # main runs only origin's read-only gh and git: merge, api writes and branch -D are denied
+            # main may run gh api writes (only merges and DELETE are denied); git branch -D stays denied
             self.assertEqual(run(pl("gh pr merge 1")), "deny")
-            self.assertEqual(run(pl("gh api -f a=b repos/o/r")), "deny")
+            self.assertEqual(run(pl("gh api -f a=b repos/o/r")), "allow")
             self.assertEqual(run(pl("git branch -D x")), "deny")
             repo = _git_repo(d + "/repo")
             self.assertEqual(run(dict(pl("rm x"), cwd=repo)), "deny")
@@ -1071,7 +1071,7 @@ class MainShellPolicy(unittest.TestCase):
         self.check("allow", "netstat -ano | grep 80", self.root)
         self.check("allow", "gh pr view 5", R)
         self.check("allow", "gh pr checks 5", R)
-        self.check("deny", "gh pr comment 5 -b x", R)
+        self.check("allow", "gh pr comment 5 -b x", R)
         self.check("allow", "gh api repos/o/r/pulls/1", R)
         self.check("allow", "echo x > %s/notes.md" % os.path.join(self.job, "tmp"), self.root)
     def test_deny_reason_names_rule_and_executor(self):
@@ -1151,11 +1151,14 @@ class WrapperAndCodePathRules(unittest.TestCase):
 
 
 class MainNoLooserThanOrigin(unittest.TestCase):
-    """Main-session git and gh are origin's read-only validators (plus gh gist view|list); sed -n takes print ranges
-    only; repo writes, protected ~/.claude paths and rm scope are denied for main; reviewers stay read-only."""
+    """Main-session git and gh are decided by main's denylist (_git_main, _gh_main); sed -n takes print ranges only;
+    repo writes, protected ~/.claude paths and rm scope are denied for main; reviewers stay read-only."""
     def setUp(self):
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-nl-"))
         self.repo = _git_repo(os.path.join(self.root, "repo"))
+        # HEAD names main, so a bare git push from this repo is refused deterministically
+        subprocess.run(["git", "-C", self.repo, "symbolic-ref", "HEAD", "refs/heads/main"], check=True,
+                       capture_output=True)
         self.f = os.path.join(self.repo, "f.py")
         with open(self.f, "w", encoding="utf-8") as fh:
             fh.write("x = 1\n")
@@ -1180,12 +1183,12 @@ class MainNoLooserThanOrigin(unittest.TestCase):
 
     def test_main_git_and_gh_are_origin_read_only(self):
         for c in ["gh gist view abc", "gh gist list", "git -C %s log" % self.repo, "gh pr view 1", "git status",
-                  "git log -1 --oneline", "gh api repos/o/r/pulls"]:
+                  "git log -1 --oneline", "gh api repos/o/r/pulls", "gh pr ready 1", "gh pr create",
+                  "gh gist edit x", "gh api -X POST repos/o/r", "gh issue create -t x"]:
             self.bash(c, want="allow")
         for c in ["git push", "git commit -m x", "git reset --hard", "git checkout main", "git clean -fd",
                   "git branch -D x", "git stash pop", "git pull", "git merge x", "git fetch && git push",
-                  "git status | git push", "gh pr merge 1", "gh pr ready 1", "gh pr create", "gh gist edit x",
-                  "gh api -X POST repos/o/r", "gh issue create -t x", "bash -c 'git push'", "sudo git push",
+                  "git status | git push", "gh pr merge 1", "bash -c 'git push'", "sudo git push",
                   "env git push", "nohup git push", "xargs git push", "exec git push",
                   "eval 'git push'", "command git push", "find . -exec git push \\;",
                   "cd %s && git push" % self.repo]:
@@ -1332,10 +1335,11 @@ class GitGhScriptScan(unittest.TestCase):
     def setUp(self):
         self.d = os.path.realpath(tempfile.mkdtemp(prefix="mr-rule9-"))
         self.addCleanup(shutil.rmtree, self.d, True)
-        files = {"a.md": "Run git push and then gh pr ready 1 when the review passes.\n",
+        # gh pr merge (still denied for main) stands in for the gh call; gh pr ready is allowed for main now
+        files = {"a.md": "Run git push origin HEAD:master and then gh pr merge 1 when the review passes.\n",
                  "b.md": "notes\n",
-                 "x.sh": "#!/bin/sh\ngh pr ready 1\n",
-                 "x.py": "import os\nos.system('gh pr ready 1')\n"}
+                 "x.sh": "#!/bin/sh\ngh pr merge 1\n",
+                 "x.py": "import os\nos.system('gh pr merge 1')\n"}
         for name, text in files.items():
             with open(os.path.join(self.d, name), "w", encoding="utf-8") as fh:
                 fh.write(text)
@@ -1360,6 +1364,153 @@ class GitGhScriptScan(unittest.TestCase):
 
     def test_source_stays_denied(self):
         self.bash("source x.sh", "deny")
+
+
+def _branch_repo(path, branch):
+    """A git work tree whose HEAD names branch (symbolic-ref, so it works with no commits)."""
+    _git_repo(path)
+    subprocess.run(["git", "-C", path, "symbolic-ref", "HEAD", "refs/heads/" + branch], check=True,
+                   capture_output=True)
+    return path
+
+
+# Main's git/gh denylist, one row per decision: (command, decision, where). where is main (repo on main), feat
+# (repo on feat) or root (not a repository). @REPO@ in a command becomes the cwd.
+MAIN_GIT_GH_ROWS = [
+    # git reads and fetch
+    ("git status", "allow", "main"), ("git log -1 --oneline", "allow", "main"), ("git --no-pager log", "allow", "main"),
+    ("git -C @REPO@ status", "allow", "main"), ("git reflog show", "allow", "main"), ("git diff HEAD", "allow", "main"),
+    ("git -c core.pager=cat log", "deny", "main"), ("git --exec-path", "deny", "main"),
+    ("git diff --output=x", "deny", "main"), ("git log --ext-diff", "deny", "main"),
+    ("git fetch origin", "allow", "main"), ("git fetch origin feat:refs/remotes/origin/feat", "allow", "main"),
+    ("git fetch origin +feat:refs/remotes/origin/feat", "allow", "main"),
+    ("git fetch origin HEAD:main", "deny", "main"), ("git fetch origin refs/heads/main:refs/heads/main", "deny", "main"),
+    ("git fetch origin +feat:feat", "deny", "main"), ("git fetch origin refs/heads/*:refs/heads/*", "deny", "main"),
+    ("git fetch --upload-pack=x origin", "deny", "main"), ("git reflog expire --all", "deny", "main"),
+    # subcommands main may not run
+    ("git checkout feat", "deny", "main"), ("git switch feat", "deny", "main"), ("git restore f", "deny", "main"),
+    ("git reset --hard", "deny", "main"), ("git merge feat", "deny", "main"), ("git rebase main", "deny", "main"),
+    ("git cherry-pick abc", "deny", "main"), ("git commit -m x", "deny", "main"), ("git add f", "deny", "main"),
+    ("git rm f", "deny", "main"), ("git mv a b", "deny", "main"), ("git clean -fd", "deny", "main"),
+    ("git pull", "deny", "main"), ("git stash pop", "deny", "main"), ("git stash list", "allow", "main"),
+    ("git remote -v", "allow", "main"), ("git remote add x y", "deny", "main"), ("git bisect start", "deny", "main"),
+    ("git submodule update", "deny", "main"), ("git update-ref refs/heads/x HEAD", "deny", "main"),
+    ("git config user.name x", "deny", "main"), ("git frobnicate", "deny", "main"),
+    ("git -C @REPO@ commit -m x", "deny", "main"),
+    # worktree
+    ("git worktree list", "allow", "main"), ("git worktree list --porcelain", "allow", "main"),
+    ("git worktree add ../wt -b feat2", "allow", "main"), ("git worktree remove ../wt", "allow", "main"),
+    ("git worktree prune", "allow", "main"), ("git worktree add -f ../wt", "deny", "main"),
+    ("git worktree add -B feat2 ../wt", "deny", "main"), ("git worktree remove --force ../wt", "deny", "main"),
+    ("git worktree remove -f ../wt", "deny", "main"), ("git worktree move a b", "deny", "main"),
+    # branch
+    ("git branch", "allow", "main"), ("git branch -a", "allow", "main"), ("git branch feat2", "allow", "main"),
+    ("git branch -d feat", "allow", "main"), ("git branch -m feat feat3", "allow", "main"),
+    ("git branch -D feat", "deny", "main"), ("git branch -M feat x", "deny", "main"),
+    ("git branch --force feat2", "deny", "main"), ("git branch -d main", "deny", "main"),
+    ("git branch -m main x", "deny", "main"), ("git branch -m renamed", "allow", "feat"),
+    ("git branch -m renamed", "deny", "main"), ("git branch -m renamed", "deny", "root"),
+    # push
+    ("git push origin feat", "allow", "main"), ("git push", "allow", "feat"), ("git push", "deny", "main"),
+    ("git push", "deny", "root"), ("git push origin HEAD", "allow", "feat"), ("git push origin HEAD", "deny", "main"),
+    ("git push origin feat:feat", "allow", "feat"), ("git push origin HEAD:main", "deny", "feat"),
+    ("git push origin HEAD:master", "deny", "feat"), ("git push origin main", "deny", "feat"),
+    ("git push origin refs/heads/main", "deny", "feat"), ("git push origin feat:main", "deny", "feat"),
+    ("git push origin +feat", "deny", "feat"), ("git push origin :feat", "deny", "feat"),
+    ("git push origin 'feat*'", "deny", "feat"), ("git push --force origin feat", "deny", "feat"),
+    ("git push -f origin feat", "deny", "feat"), ("git push origin --delete feat", "deny", "feat"),
+    ("git push -d origin feat", "deny", "feat"), ("git push --mirror origin", "deny", "feat"),
+    ("git push --all", "deny", "feat"), ("git push --force-with-lease origin feat", "deny", "feat"),
+    ("git push --prune origin", "deny", "feat"), ("git push --repo=x origin feat", "deny", "feat"),
+    ("git push -o ci.skip origin feat", "allow", "feat"), ("git push --set-upstream origin feat", "allow", "feat"),
+    # gh
+    ("gh pr view 1", "allow", "main"), ("gh pr checks 1", "allow", "main"), ("gh pr diff 1", "allow", "main"),
+    ("gh pr create --draft -t x", "allow", "main"), ("gh pr ready 1", "allow", "main"),
+    ("gh pr comment 1 -b x", "allow", "main"), ("gh pr merge 1", "deny", "main"),
+    ("gh pr checkout 1", "deny", "main"), ("gh issue create -t x", "allow", "main"), ("gh run list", "allow", "main"),
+    ("gh release create v1", "allow", "main"), ("gh workflow run x", "allow", "main"),
+    ("gh repo view", "allow", "main"), ("gh repo delete o/r --yes", "deny", "main"), ("gh repo sync", "deny", "main"),
+    ("gh gist edit x", "allow", "main"), ("gh gist view abc", "allow", "main"),
+    ("gh api repos/o/r/pulls", "allow", "main"), ("gh api -X POST repos/o/r/issues", "allow", "main"),
+    ("gh api -f a=b repos/o/r", "allow", "main"), ("gh api -X DELETE repos/o/r/issues/1", "deny", "main"),
+    ("gh api --method DELETE repos/o/r/x", "deny", "main"), ("gh api -X PUT repos/o/r/pulls/1/merge", "deny", "main"),
+    ("gh api repos/o/r/pulls/1/merges -f x=1", "deny", "main"),
+    ("gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:1}){pullRequest{id}}}'", "deny", "main"),
+    ("gh alias list", "allow", "main"), ("gh alias set x y", "deny", "main"),
+    ("gh extension list", "allow", "main"), ("gh extension install x", "deny", "main"),
+    ("gh auth token", "deny", "main"), ("gh secret set X", "deny", "main"), ("gh frobnicate", "deny", "main"),
+]
+
+
+class MainGitGhDenylist(unittest.TestCase):
+    """Every ALLOW and DENY row of main's git and gh denylist (_git_main, _gh_main) is checked as a Bash command."""
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-table-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.dirs = {"main": _branch_repo(os.path.join(self.root, "main"), "main"),
+                     "feat": _branch_repo(os.path.join(self.root, "feat"), "feat"),
+                     "root": self.root}
+
+    def test_every_row(self):
+        for cmd, want, where in MAIN_GIT_GH_ROWS:
+            cwd = self.dirs[where]
+            with self.subTest(cmd=cmd, where=where):
+                got = run({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@REPO@", cwd)}, "cwd": cwd})
+                self.assertEqual(got, want, "Bash %r in %s" % (cmd, where))
+
+
+class MainProgramFlagScan(unittest.TestCase):
+    """rg --pre PROG and sort --compress-program PROG run PROG, so main's rule 9 scans PROG for git/gh calls."""
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="mr-prog-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        files = {"a.md": "notes\n", "bad.sh": "#!/bin/sh\ngit commit -m x\n", "good.sh": "#!/bin/sh\ngit worktree list\n"}
+        for name, text in files.items():
+            with open(os.path.join(self.d, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+    def bash(self, cmd, want):
+        got = run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.d})
+        self.assertEqual(got, want, "Bash %r" % cmd)
+
+    def test_rg_pre_program_is_scanned(self):
+        for cmd in ["rg --pre ./bad.sh pat a.md", "rg --pre=./bad.sh pat a.md", "rg --pre bad.sh pat a.md"]:
+            self.bash(cmd, "deny")
+        for cmd in ["rg --pre ./good.sh pat a.md", "rg --pre=./good.sh pat a.md"]:
+            self.bash(cmd, "allow")
+
+    def test_sort_compress_program_is_scanned(self):
+        for cmd in ["sort --compress-program ./bad.sh a.md", "sort --compress-program=./bad.sh a.md",
+                    "sort --compress-prog ./bad.sh a.md"]:
+            self.bash(cmd, "deny")
+        for cmd in ["sort --compress-program ./good.sh a.md", "sort --compress-program=./good.sh a.md"]:
+            self.bash(cmd, "allow")
+
+
+# Reviewer and diagnoser agents keep the read-only allowlist; main's denylist never reaches them.
+REVIEWER_ROWS = [
+    ("git fetch origin", "allow"), ("git log -1", "allow"), ("git -C @REPO@ status", "allow"),
+    ("git stash list", "allow"), ("git worktree list", "allow"), ("gh pr view 1", "allow"), ("gh pr diff 1", "allow"),
+    ("git push", "deny"), ("git commit -m x", "deny"), ("git checkout main", "deny"), ("git stash pop", "deny"),
+    ("git fetch origin HEAD:main", "deny"), ("git fetch origin +feat:feat", "deny"),
+    ("git worktree add ../wt", "deny"), ("gh pr ready 1", "deny"), ("gh pr merge 1", "deny"),
+    ("gh pr create --draft -t x", "deny"), ("gh api -X POST repos/o/r", "deny"), ("gh issue create -t x", "deny"),
+]
+
+
+class ReviewerRowsStayReadOnly(unittest.TestCase):
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="mr-rev-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.repo = _branch_repo(os.path.join(self.d, "repo"), "feat")
+
+    def test_reviewer_and_diagnoser_rows(self):
+        for agent_type in ("pr-reviewer-1", "diagnoser-1"):
+            for cmd, want in REVIEWER_ROWS:
+                with self.subTest(agent=agent_type, cmd=cmd):
+                    got = run({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@REPO@", self.repo)},
+                               "cwd": self.repo, "agent_id": "a1", "agent_type": agent_type})
+                    self.assertEqual(got, want, "%s: %r" % (agent_type, cmd))
 
 
 if __name__ == "__main__":
