@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Review record: remember the PR review verdict an Opus reviewer subagent prints.
+"""Review record: remember the PR review verdict a reviewer subagent prints.
 
-SubagentStop hook. Only a subagent whose agent_type is "opus-reviewer" or starts with
-"pr-reviewer-" is acted on; every other payload is ignored.
+SubagentStop hook. Only a subagent whose agent_type is "reviewer" is acted on, and only its
+review runs: a diagnose run (is_diagnose_run: the first brief line is MODE: diagnose, or the
+task-gate state holds a diagnose task for its agent_id, or the final text has a
+DIAGNOSIS-VERDICT line and no REVIEW-VERDICT line) belongs to diagnose-record.py and is
+ignored here. Every other payload is ignored.
 
 The reviewer's final text is payload["last_assistant_message"] when that is a non-empty
 string. Otherwise it is read from the JSONL at payload["agent_transcript_path"]: the last
@@ -35,6 +38,7 @@ kind appears last:
 Diagnostics: every run appends one JSON line to the hook log: ts, hook_event_name,
 agent_type, keys (sorted top-level key names of the payload, never values) and outcome:
   ignored    not a reviewer
+  diagnose   a diagnose run: nothing recorded here, diagnose-record.py enforces it
   recorded   APPROVE or CHANGES written to the PR reviews log
   blocked    block decision printed
   abstain    ABSTAIN verdict, nothing recorded
@@ -65,12 +69,18 @@ except ImportError:
 LOCK_TIMEOUT_SECONDS = 4.0
 
 HOME = os.path.expanduser("~")
-REVIEWER_TYPES = ("opus-reviewer",)
-REVIEWER_PREFIX = "pr-reviewer-"
+REVIEWER_TYPE = "reviewer"
 LOG = (os.environ.get("REVIEW_RECORD_LOG")
        or os.path.join(HOME, ".claude", "hooks", "review-record.log"))
 PR_REVIEWS = (os.environ.get("PR_REVIEWS_LOG")
               or os.path.join(HOME, ".claude", "hooks", "state", "pr-reviews.jsonl"))
+TASK_GATE_STATE = (os.environ.get("TASK_GATE_STATE_DIR")
+                   or os.path.join(HOME, ".claude", "hooks", "state", "task-gate"))
+# The naming intro agent-names.py puts before a brief; skipped when reading the brief's first line.
+NAMING_INTRO_RE = re.compile(r"\AYou are [^\n]*the engineer assigned to this task[^\n]*\n\n")
+MODE_DIAGNOSE_RE = re.compile(r"MODE:\s*diagnose\b")
+DIAGNOSE_VERDICT_RE = re.compile(r"^\s*DIAGNOSIS-VERDICT:", re.MULTILINE)
+ANY_REVIEW_VERDICT_RE = re.compile(r"^\s*REVIEW-VERDICT:", re.MULTILINE)
 VERDICT_RE = re.compile(
     r"^REVIEW-VERDICT:\s+(APPROVE|CHANGES)\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)@([0-9a-fA-F]{40})\s*$",
     re.MULTILINE)
@@ -89,7 +99,75 @@ def short(v):
 
 
 def is_reviewer(agent_type):
-    return agent_type in REVIEWER_TYPES or agent_type.startswith(REVIEWER_PREFIX)
+    return agent_type == REVIEWER_TYPE
+
+
+def user_text(entry):
+    """The text of a user transcript entry ('' when it has none)."""
+    msg = entry.get("message") if isinstance(entry, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b["text"] for b in content
+                         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    return ""
+
+
+def first_prompt(p):
+    """Text of the first user entry in the agent transcript, or ''."""
+    path = p.get("agent_transcript_path")
+    if not isinstance(path, str) or not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("type") == "user":
+                    return user_text(entry)
+    except OSError:
+        return ""
+    return ""
+
+
+def is_diagnose_prompt(text):
+    """True when the brief's first line is MODE: diagnose (the naming intro is skipped)."""
+    body = NAMING_INTRO_RE.sub("", text, count=1).lstrip()
+    return MODE_DIAGNOSE_RE.match(body.split("\n", 1)[0].strip()) is not None
+
+
+def task_gate_diagnose(p):
+    """True when the task-gate state has a task whose agent_id is this run's and whose metadata.diagnoses is set."""
+    agent_id = p.get("agent_id")
+    if not isinstance(agent_id, str) or not agent_id:
+        return False
+    sid = p.get("session_id")
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid if isinstance(sid, str) else "") or "unknown"
+    try:
+        with open(os.path.join(TASK_GATE_STATE, safe + ".json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    for k, e in data.items():
+        if k.startswith("_") or not isinstance(e, dict):
+            continue
+        md = e.get("metadata")
+        if e.get("agent_id") == agent_id and isinstance(md, dict) and md.get("diagnoses"):
+            return True
+    return False
+
+
+def is_diagnose_run(p, text):
+    """True for a diagnosis run of a reviewer: by the task-gate diagnose task, by the first brief
+    line MODE: diagnose, or by a DIAGNOSIS-VERDICT line in the final text with no REVIEW-VERDICT line."""
+    if task_gate_diagnose(p) or is_diagnose_prompt(first_prompt(p)):
+        return True
+    return bool(DIAGNOSE_VERDICT_RE.search(text)) and not ANY_REVIEW_VERDICT_RE.search(text)
 
 
 def text_of_entry(entry):
@@ -251,7 +329,10 @@ def handle(p):
     agent_type = agent_type if isinstance(agent_type, str) else ""
     if not is_reviewer(agent_type):
         return "ignored", None
-    found = find_verdict(final_text(p))
+    text = final_text(p)
+    if is_diagnose_run(p, text):
+        return "diagnose", None
+    found = find_verdict(text)
     if found is None:
         if p.get("stop_hook_active") is True:
             return "none", None
