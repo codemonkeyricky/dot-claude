@@ -347,3 +347,49 @@ test("a snapshot session carries a branches graph: main trunk and one branch per
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// One assistant message at time t with an explicit model (10 output tokens, as usageOf).
+function lineAt(msgId: string, model: string, t: number): string {
+  return (
+    JSON.stringify({
+      type: "assistant",
+      timestamp: new Date(t).toISOString(),
+      uuid: `uuid-${msgId}`,
+      message: { id: msgId, model, usage: usageOf(0) },
+    }) + "\n"
+  );
+}
+
+test("outSeries sums main and subagent output per 5-minute bucket, skips synthetic models, and drops messages more than 8 h before the latest", () => {
+  const { root, dir, file } = fixture();
+  const subDir = join(dir, SID, "subagents");
+  mkdirSync(subDir, { recursive: true });
+  const M = 60_000;
+  const B = Math.floor((Date.now() - 3_600_000) / 300_000) * 300_000; // a 5-minute-aligned bucket start
+  const latest = B + 10 * M + 1;
+  writeFileSync(
+    file,
+    lineAt("o-main1", MODEL, B + 10_000) + // bucket B
+      lineAt("o-main2", MODEL, B + 5 * M + 1) + // bucket B+5m
+      lineAt("o-syn", "<synthetic>", B + 5 * M + 10_000) + // bucket B+5m, a synthetic placeholder: skipped
+      lineAt("o-main3", MODEL, latest) + // bucket B+10m, the latest message
+      lineAt("o-old", MODEL, latest - 9 * 3_600_000), // more than 8 h before the latest: dropped
+  );
+  writeFileSync(join(subDir, "agent-sub6.jsonl"), lineAt("o-sub1", MODEL, B + M)); // subagent, bucket B
+  const idx = new LiveIndex(root);
+  try {
+    const s = sessionOf(idx);
+    const series = s.outSeries ?? [];
+    assert.deepEqual(
+      series.map((x) => x.t),
+      [B, B + 5 * M, B + 10 * M],
+      "buckets ascending, each starting on a 5-minute boundary",
+    );
+    assert.ok(series.every((x) => x.t % (5 * M) === 0), "every bucket start is 5-minute aligned");
+    assert.deepEqual(series.map((x) => x.out), [20, 10, 10], "main and subagent share bucket B; the synthetic is not counted");
+    assert.ok(series.every((x) => x.usd > 0), "each bucket carries its list-price dollars");
+  } finally {
+    idx.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

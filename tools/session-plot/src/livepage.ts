@@ -2,7 +2,7 @@
 import { isTokenKind, minuteTokens, minuteTokenTotal, TOKEN_KIND_LABELS, tokensOf, type TokenKind } from "./tokens";
 import type { BashCall, LiveBashStats, LiveBranches, LiveMinute, LiveSession, LiveSnapshot, LiveTask } from "./types";
 import { fmtBashMs } from "./bashprompt";
-import { AXIS_W, compressAxis } from "./livebranches";
+import { AXIS_W, compressAxis, type AxisMap } from "./livebranches";
 import { fmtOutPerUsd, outPerUsd, priceFor } from "./cost";
 import { legacyClaudeTier, modelPaletteToken, modelPaletteTokenForTier, modelProvider } from "./modelpalette";
 import { stableOrder } from "./order";
@@ -257,6 +257,7 @@ function registerModels(s: LiveSnapshot): void {
   add(s.sessions.flatMap((x) => x.byModel.map((b) => b.model)));
   add(s.sessions.flatMap((x) => x.activeSubagents.map((a) => a.model)));
   add(s.sessions.flatMap((x) => (x.mainModel ? [x.mainModel] : [])));
+  add(s.sessions.flatMap((x) => (x.branches.trunkRuns ?? []).map((r) => r.model)));
   add(s.sessions.flatMap((x) => x.branches.branches.map((b) => b.model)));
   models.sort((a, b) => familyRank(a) - familyRank(b) || (a < b ? -1 : a > b ? 1 : 0));
 }
@@ -684,23 +685,33 @@ function branchRatio(x: LiveSession): string {
   );
 }
 
-function branchesSvg(x: LiveSession, now: number): string {
-  const b = x.branches;
-  const mid = BR_H / 2;
-  // The clock is rounded down to the minute before it reaches the row HTML, so an unchanged session
-  // rebuilds at most once a minute and keeps its focus and tooltips between snapshots.
+// The time window and axis of a row, shared by its two plots (the fork graph and the out/$ plot) so
+// they line up vertically. The clock is rounded down to the minute before it reaches the row HTML, so
+// an unchanged session rebuilds at most once a minute and keeps its focus and tooltips between snapshots.
+interface RowAxis {
+  x0: number; // left edge, epoch ms
+  x1: number; // right edge, epoch ms
+  clipped: boolean; // the window starts after the session's first message
+  axis: AxisMap; // time to viewBox x, every x below goes through this mapper
+}
+
+function rowAxis(b: LiveBranches, now: number): RowAxis {
   const axisNow = Math.floor(now / 60_000) * 60_000;
   // The axis runs to now while the session is recent, and to its last message once it is older.
   // The rounded clock can trail the last message by up to a minute, so the end never precedes it.
   const x1 = axisNow - b.end < 3_600_000 ? Math.max(axisNow, b.end) : b.end;
   // Only the last 8 h are drawn; an older start is clipped to the left edge (x0 > b.start).
   const x0 = Math.max(b.start, x1 - BR_WINDOW_MS);
-  const clipped = x0 > b.start;
-  // Long idle gaps are compressed to a fixed-width break; every x below goes through this mapper.
-  const axis = compressAxis(b, x1, undefined, x0);
+  // Long idle gaps are compressed to a fixed-width break.
+  return { x0, x1, clipped: x0 > b.start, axis: compressAxis(b, x1, undefined, x0) };
+}
+
+function branchesSvg(x: LiveSession, ax: RowAxis): string {
+  const b = x.branches;
+  const mid = BR_H / 2;
+  const { x0, clipped, axis } = ax;
   const X = axis.x;
   const f = (n: number): string => n.toFixed(2);
-  const trunkColor = x.mainModel ? colorOf(x.mainModel) : "var(--muted)";
   const out: string[] = [];
   out.push(
     `<line class="br-idle" x1="0" y1="${f(mid)}" x2="${BR_W}" y2="${f(mid)}" style="stroke:var(--grid)" ` +
@@ -722,17 +733,27 @@ function branchesSvg(x: LiveSession, now: number): string {
         `fill="none" stroke-width="1" style="stroke:var(--muted)" vector-effect="non-scaling-stroke"/>`,
     );
   }
-  for (const [a, c] of b.trunk) {
-    if (c < x0) continue;
-    let xa = X(a);
-    let xc = X(c);
+  // The trunk is drawn in model runs, one colour each. Without runs, the whole trunk is the main model's.
+  const pieces: { from: number; to: number; model?: string }[] =
+    b.trunkRuns ?? b.trunk.map(([from, to]) => ({ from, to, model: x.mainModel }));
+  let prevXc = -Infinity;
+  for (const r of pieces) {
+    if (r.to < x0) continue;
+    let xa = X(r.from);
+    let xc = X(r.to);
     if (xc - xa < 1.5) {
-      xa = Math.min(xa, BR_W - 1.5);
+      // Minimum width 1.5: widen to the right, but never start before the previous run's drawn end, so
+      // the widening does not paint over a neighbouring run; stay inside the axis.
+      xa = Math.min(Math.max(xa, prevXc), BR_W - 1.5);
       xc = xa + 1.5;
     }
+    prevXc = xc;
+    const color = r.model ? colorOf(r.model) : "var(--muted)";
+    const title = `main · ${r.model ?? "—"}`;
     out.push(
       `<line class="br-trunk" x1="${f(xa)}" y1="${f(mid)}" x2="${f(xc)}" y2="${f(mid)}" ` +
-        `style="stroke:${trunkColor}" stroke-width="2.5" vector-effect="non-scaling-stroke"/>`,
+        `style="stroke:${color}" stroke-width="2.5" vector-effect="non-scaling-stroke">` +
+        `<title>${esc(title)}</title></line>`,
     );
   }
   for (const br of b.branches) {
@@ -776,12 +797,80 @@ function branchesSvg(x: LiveSession, now: number): string {
   );
 }
 
+// out/$ over time: a step line of the 5-minute buckets, on the fork graph's axis (see rowAxis).
+const OPD_H = 32; // viewBox height
+const OPD_BUCKET_MS = 5 * 60_000; // bucket width, as OUT_BUCKET_MS in live.ts
+
+function opdBlock(x: LiveSession, ax: RowAxis): string {
+  const { x0, x1, axis } = ax;
+  const X = axis.x;
+  const f = (n: number): string => n.toFixed(2);
+  const mid = OPD_H / 2;
+  // Buckets wholly before the window are not drawn.
+  const buckets = (x.outSeries ?? []).filter((s) => s.t + OPD_BUCKET_MS > x0);
+  const ratios = buckets.map((s) => outPerUsd(s.out, s.usd));
+  let peak: number | null = null;
+  for (const v of ratios) if (v !== null && (peak === null || v > peak)) peak = v;
+  const scale = peak !== null && peak > 0 ? peak : 1;
+  const Y = (v: number): number => OPD_H - 1 - (v / scale) * (OPD_H - 2);
+  const head = peak === null ? "out/$ over time · —" : `out/$ over time · peak ${fmtOutPerUsd(peak)}`;
+  const parts: string[] = [
+    `<line class="opd-base" x1="0" y1="${f(OPD_H - 1)}" x2="${BR_W}" y2="${f(OPD_H - 1)}" style="stroke:var(--grid)" ` +
+      `stroke-width="1" vector-effect="non-scaling-stroke"/>`,
+  ];
+  for (const bx of axis.breaks) {
+    parts.push(
+      `<path class="opd-break" d="M${f(bx - 3)} ${f(mid + 4)}L${f(bx - 1)} ${f(mid - 4)}M${f(bx + 1)} ${f(mid + 4)}L${f(bx + 3)} ${f(mid - 4)}" ` +
+        `fill="none" stroke-width="1" style="stroke:var(--muted)" vector-effect="non-scaling-stroke"/>`,
+    );
+  }
+  // The step line: each bucket is a horizontal run; adjacent buckets join with a vertical segment, and
+  // a missing bucket (or one with no ratio) breaks the path.
+  const path: string[] = [];
+  const rects: string[] = [];
+  let prev: { t: number; y: number } | null = null;
+  buckets.forEach((s, i) => {
+    const v = ratios[i];
+    const xs = X(Math.max(s.t, x0));
+    const xe = X(Math.min(s.t + OPD_BUCKET_MS, x1));
+    // Transparent full-height hit area with the bucket's figures, at least 1.5 units wide.
+    const rw = Math.max(xe - xs, 1.5);
+    const rx = Math.min(xs, BR_W - rw);
+    const tip = `${hhmm(s.t)} · out/$ ${fmtOutPerUsd(v)} · ${tokShort(s.out)} out · ${usd(s.usd)}`;
+    rects.push(
+      `<rect x="${f(rx)}" y="0" width="${f(rw)}" height="${OPD_H}" fill="transparent"><title>${esc(tip)}</title></rect>`,
+    );
+    if (v === null) {
+      prev = null;
+      return;
+    }
+    const y = Y(v);
+    if (prev && prev.t + OPD_BUCKET_MS === s.t) path.push(`L${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
+    else path.push(`M${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
+    prev = { t: s.t, y };
+  });
+  if (path.length > 0) {
+    parts.push(
+      `<path class="opd-line" d="${path.join("")}" fill="none" stroke-width="1.5" style="stroke:var(--fg)" ` +
+        `vector-effect="non-scaling-stroke"/>`,
+    );
+  }
+  parts.push(...rects);
+  const label = peak === null ? "out/$ over time, no data" : `out/$ over time, peak ${fmtOutPerUsd(peak)}`;
+  return (
+    `<div class="opd-head br-head muted small"><span class="br-text" title="${esc(head)}">${esc(head)}</span></div>` +
+    `<svg class="opd" viewBox="0 0 ${BR_W} ${OPD_H}" preserveAspectRatio="none" role="img" ` +
+    `aria-label="${esc(label)}">${parts.join("")}</svg>`
+  );
+}
+
 function branchesBlock(x: LiveSession, now: number): string {
   const head = branchHeader(x);
+  const ax = rowAxis(x.branches, now);
   return (
     `<div class="card-branches"><div class="br-head muted small">${branchRatio(x)}` +
     `<span class="br-text" title="${esc(`Branches · ${head}`)}">${esc(head)}</span></div>` +
-    `${branchesSvg(x, now)}</div>`
+    `${branchesSvg(x, ax)}${opdBlock(x, ax)}</div>`
   );
 }
 

@@ -105,6 +105,9 @@ export interface LiveSession {
   subagentCount: number;
   activeSubagents: LiveSubagent[];
   branches: LiveBranches; // main session as trunk, each subagent as a branch (see livebranches.ts)
+  // out/$ over time: 5-minute buckets (epoch-aligned, t = bucket start) of output tokens and list-price
+  // dollars over main and subagent messages, non-empty buckets only, within the 8 h before branches.end.
+  outSeries?: { t: number; out: number; usd: number }[];
 }
 
 // One subagent drawn as a branch: it forks off the trunk at `fork` and merges back at `merge`.
@@ -129,6 +132,8 @@ export interface LiveBranches {
   maxLane: number; // largest |lane| before clamping
   mainTurns: number; // main-session messages (the trunk's turns)
   agenticTurns: number; // main turns that ran while at least one subagent was working
+  // Model runs along the trunk (see trunkRunsOf in livebranches.ts). Absent when no main messages were given.
+  trunkRuns?: { from: number; to: number; model?: string }[];
 }
 
 export interface LiveSnapshot {

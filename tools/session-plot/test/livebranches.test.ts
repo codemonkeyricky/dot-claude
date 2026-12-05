@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { AXIS_W, buildLiveBranches, compressAxis, mergeSpans, spanTotal, type BranchSource } from "../src/livebranches";
+import { AXIS_W, buildLiveBranches, compressAxis, mergeSpans, spanTotal, trunkRunsOf, type BranchSource } from "../src/livebranches";
 
 const MIN = 60_000;
 const NOW = 1_000_000_000;
@@ -196,4 +196,49 @@ test("a gap longer than breakMs is drawn at a fixed width and gets one break mar
   assert.ok(Math.abs(gapPx - 0.03 * AXIS_W) < 1e-9, `gap is ${gapPx} px`);
   // The break mark sits in the middle of the gap.
   assert.ok(Math.abs(axis.breaks[0] - (axis.x(MIN) + gapPx / 2)) < 1e-9);
+});
+
+test("trunkRunsOf: a single model over the whole trunk is one run", () => {
+  const runs = trunkRunsOf([{ t: 0, model: "a" }, { t: MIN, model: "a" }, { t: 2 * MIN, model: "a" }], 10 * MIN);
+  assert.deepEqual(runs, [{ from: 0, to: 2 * MIN, model: "a" }]);
+});
+
+test("trunkRunsOf: a model switch gives continuity, the previous run ends where the next begins", () => {
+  const runs = trunkRunsOf(
+    [{ t: 0, model: "a" }, { t: 5 * MIN, model: "a" }, { t: 10 * MIN, model: "b" }, { t: 15 * MIN, model: "b" }],
+    10 * MIN,
+  );
+  assert.equal(runs.length, 2);
+  assert.deepEqual(runs[0], { from: 0, to: 10 * MIN, model: "a" });
+  assert.deepEqual(runs[1], { from: 10 * MIN, to: 15 * MIN, model: "b" });
+  assert.equal(runs[0].to, runs[1].from, "the runs meet with no hole");
+});
+
+test("trunkRunsOf: an idle gap longer than idleGapMs splits a run of the same model", () => {
+  const runs = trunkRunsOf([{ t: 0, model: "a" }, { t: 10 * MIN + 1, model: "a" }], 10 * MIN);
+  assert.deepEqual(runs, [
+    { from: 0, to: 0, model: "a" },
+    { from: 10 * MIN + 1, to: 10 * MIN + 1, model: "a" },
+  ]);
+});
+
+test("trunkRunsOf: a gap exactly equal to idleGapMs keeps a same-model run together", () => {
+  const runs = trunkRunsOf([{ t: 0, model: "a" }, { t: 10 * MIN, model: "a" }], 10 * MIN);
+  assert.deepEqual(runs, [{ from: 0, to: 10 * MIN, model: "a" }]);
+});
+
+test("trunkRunsOf: unsorted input gives the same runs as sorted input", () => {
+  const sorted = [{ t: 0, model: "a" }, { t: 5 * MIN, model: "a" }, { t: 10 * MIN, model: "b" }, { t: 15 * MIN, model: "b" }];
+  const shuffled = [sorted[2], sorted[0], sorted[3], sorted[1]];
+  assert.deepEqual(trunkRunsOf(shuffled, 10 * MIN), trunkRunsOf(sorted, 10 * MIN));
+  assert.equal(trunkRunsOf(shuffled, 10 * MIN).length, 2);
+});
+
+test("trunkRuns is present only when mainMsgs is given, and matches trunkRunsOf", () => {
+  const without = buildLiveBranches([0, MIN], [], NOW);
+  assert.equal("trunkRuns" in without, false, "no mainMsgs, no trunkRuns");
+  const msgs = [{ t: 0, model: "a" }, { t: MIN, model: "b" }];
+  const withMsgs = buildLiveBranches([0, MIN], [], NOW, { mainMsgs: msgs });
+  assert.deepEqual(withMsgs.trunkRuns, trunkRunsOf(msgs, 10 * MIN));
+  assert.equal(withMsgs.trunkRuns?.length, 2);
 });
