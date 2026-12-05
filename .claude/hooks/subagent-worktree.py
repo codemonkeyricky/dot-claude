@@ -23,8 +23,9 @@ same path: the MSYS forms are read as <LETTER>:\rest wherever a path is resolved
 Write tools (Write, Edit, MultiEdit: file_path; NotebookEdit: notebook_path)
 must target an allowed location.
 
-Shell tools (Bash, PowerShell) are split into statements on &&, ||, ;, newline,
-& and pipes. Before a statement is judged:
+Shell tools (Bash, PowerShell, Monitor) are split into statements on &&, ||, ;, newline,
+& and pipes. Monitor's `command` input is judged exactly like Bash; a Monitor input with
+no string `command` is allowed. Before a statement is judged:
   - a simple literal assignment (NAME=value, NAME="value", NAME='value' in Bash;
     $name = 'value' or "value" in PowerShell) is recorded and is itself read-only;
     later statements have NAME, ${NAME} and quoted forms expanded. A reference to an
@@ -77,7 +78,7 @@ LOG = os.path.join(os.environ.get("CLAUDE_HOOK_LOG_DIR")
 MSYS_DRIVE = re.compile(r"/(?:cygdrive/)?([A-Za-z])(/.*)?\Z", re.S)
 WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path",
                "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
-SHELL_TOOLS = {"Bash", "PowerShell"}
+SHELL_TOOLS = {"Bash", "PowerShell", "Monitor"}
 EXEMPT_AGENT_TYPES = {"Explore", "Plan", "claude-code-guide",
                       "statusline-setup", "opus-reviewer"}
 NAV_CMDS = {"cd", "set-location", "sl", "pushd", "popd"}
@@ -922,7 +923,7 @@ def decide(p):
         cmd = ti.get("command")
         if not isinstance(cmd, str):
             return None
-        blocked = check_shell(cmd, "bash" if tool == "Bash" else "powershell", cwd)
+        blocked = check_shell(cmd, "powershell" if tool == "PowerShell" else "bash", cwd)
         if blocked is not None:
             return ("shell command in %s" % blocked, tool, cmd)
     return None
