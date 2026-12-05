@@ -24,7 +24,7 @@ fi
 usage() {
   cat <<'EOF'
 usage: claude-hybrid [SPEC] [--direct] [--main X] [--plan Y] [--exec Z] [--] [claude args...]
-  SPEC      MAIN/PLAN/EXEC (three non-empty ids) or a preset: default, gpt, exec-local, local
+  SPEC      MAIN/PLAN/EXEC (three non-empty ids) or a preset: default, gpt, gpt-haiku, exec-local, local
   --main    id for the main session (Sonnet slot)
   --plan    id for plan mode (Opus slot)
   --exec    id for executors and background calls (Haiku slot)
@@ -82,7 +82,7 @@ spec_triple() {
   elif lookup HYBRID_PRESETS "$1"; then
     split_triple "$REPLY"
   else
-    die "unknown preset: $1 (presets: default, gpt, exec-local, local, or your own in models.conf)"
+    die "unknown preset: $1 (presets: default, gpt, gpt-haiku, exec-local, local, or your own in models.conf)"
   fi
 }
 
@@ -302,7 +302,6 @@ else
   esac
 fi
 
-SETTINGS="$LOCAL_LLM_STATE_DIR/claude-hybrid.settings.json"
 if [[ $STOCK -eq 0 ]]; then
   env_body=""
   n=${#PIN_KEYS[@]}
@@ -332,7 +331,7 @@ if [[ $STOCK -eq 0 ]]; then
     ms_body+="    \"${ms_ids[i]}\": {\"effortLevel\": \"${ms_eff[i]}\"}$sep"$'\n'
   done
 
-  SETTINGS_TMP="$SETTINGS.tmp.$$"
+  SETTINGS_TMP="$LOCAL_LLM_STATE_DIR/claude-hybrid.tmp.$$"
   {
     printf '{\n  "env": {\n%s  },\n' "$env_body"
     printf '  "model": "opusplan",\n'
@@ -344,6 +343,10 @@ if [[ $STOCK -eq 0 ]]; then
   else
     python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$SETTINGS_TMP" || { echo "generated settings are not valid JSON: $SETTINGS_TMP" >&2; rm -f "$SETTINGS_TMP"; exit 1; }
   fi
+  # Content-addressed name: identical configs share one file, different configs never overwrite each other.
+  settings_sum="$(cksum <"$SETTINGS_TMP")"
+  settings_sum="${settings_sum%% *}"
+  SETTINGS="$LOCAL_LLM_STATE_DIR/claude-hybrid.$settings_sum.settings.json"
   mv -f "$SETTINGS_TMP" "$SETTINGS"
 fi
 

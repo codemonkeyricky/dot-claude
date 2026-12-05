@@ -29,9 +29,10 @@ RECORDER = r'''
 import json, os, sys
 name = sys.argv[1]
 args = sys.argv[2:]
-rec = {"name": name, "argv": args, "env": dict(os.environ), "settings": None}
+rec = {"name": name, "argv": args, "env": dict(os.environ), "settings": None, "settings_path": None}
 if "--settings" in args:
-    with open(args[args.index("--settings") + 1], encoding="utf-8") as fh:
+    rec["settings_path"] = args[args.index("--settings") + 1]
+    with open(rec["settings_path"], encoding="utf-8") as fh:
         rec["settings"] = json.load(fh)
 with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps(rec) + "\n")
@@ -441,6 +442,41 @@ class ClaudeHybridTest(unittest.TestCase):
         self.ok(run)
         self.assertIn(["--stale-for", "hybrid", "--count"], self.stale_args(run))
         self.assertEqual(self.mode(), "hybrid")
+
+    def test_distinct_specs_write_distinct_settings_files(self):
+        first = self.run_launcher("sol/sol/haiku")
+        self.ok(first)
+        first_path = first.claude()["settings_path"]
+        with open(first_path, encoding="utf-8") as fh:
+            first_content = fh.read()
+        second = self.run_launcher("qwen/qwen/qwen")
+        self.ok(second)
+        second_path = second.claude()["settings_path"]
+        self.assertNotEqual(first_path, second_path)
+        self.assertTrue(os.path.isfile(first_path))
+        self.assertTrue(os.path.isfile(second_path))
+        with open(first_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), first_content)
+        self.assertIn(GPT_ID, first_content)
+        self.assertNotIn("qwen3.8:27b", first_content)
+
+    def test_same_spec_twice_reuses_settings_path(self):
+        first = self.run_launcher("gpt")
+        self.ok(first)
+        second = self.run_launcher("gpt")
+        self.ok(second)
+        self.assertEqual(first.claude()["settings_path"], second.claude()["settings_path"])
+        self.assertRegex(os.path.basename(first.claude()["settings_path"]),
+                         r"^claude-hybrid\.[0-9]+\.settings\.json$")
+        self.assertEqual(os.path.dirname(first.claude()["settings_path"]), self.state)
+
+    def test_gpt_haiku_listed_in_usage_and_unknown_preset(self):
+        run = self.run_launcher("--help")
+        self.assertEqual(run.rc, 0, run.err)
+        self.assertIn("gpt-haiku", run.out)
+        run = self.run_launcher(env={"CLAUDE_HYBRID_SPEC": "nosuch"})
+        self.rejected(run, "unknown preset")
+        self.assertIn("gpt-haiku", run.err)
 
 
 if __name__ == "__main__":
