@@ -19,7 +19,8 @@ Runs this harness (Claude Code with the dot-claude config) on local Ollama model
 - `claude-kill-bg.sh`: lists and stops stale Claude Code daemon processes.
 - `ollama-up.sh`, `ollama-down.sh`: start and stop `ollama serve` with the local settings.
 - `setup.sh`: one-time Ollama setup.
-- `test_claude_hybrid.py`, `test_hybrid_proxy.py`: unit tests for the launcher and the router.
+- `install.sh`: one-shot install or update from a checkout of main (harness, launcher, router service). See Install.
+- `test_claude_hybrid.py`, `test_hybrid_proxy.py`, `test_install.py`: unit tests for the launcher, the router and the installer.
 - [`../gpt-backend/claude-code-proxy.service`](../gpt-backend/claude-code-proxy.service): optional systemd user unit template for the GPT proxy. The launcher starts it on demand.
 - [`../gpt-backend/GPT-BACKEND.md`](../gpt-backend/GPT-BACKEND.md): agent-followable setup guide for the GPT backend.
 
@@ -39,6 +40,15 @@ ln -sfn "$PWD/tools/local-llm/claude-hybrid" ~/.local/bin/claude-hybrid
 ```
 
 Make sure `~/.local/bin` is on your PATH.
+
+To install or update everything in one step (harness via `deploy.sh`, launcher via `setup.sh`, and the router's systemd user unit), keep a checkout of `main` and run this from it:
+
+```
+tools/local-llm/install.sh            # asks once, then installs
+tools/local-llm/install.sh --dry-run  # print the steps, change nothing
+```
+
+Run it only from `main`: it pulls `main` with `--ff-only`, and running it from another branch would roll the installed harness back to that branch. It refuses a checkout with uncommitted tracked changes. The script is safe to re-run; an old service file is kept as `hybrid-proxy.service.bak-<time>` when it differs.
 
 ## claude-hybrid
 

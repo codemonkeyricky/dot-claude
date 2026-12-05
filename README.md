@@ -78,7 +78,7 @@ This section is the reference for every hook's enforcement and kill switch. `.cl
 
 ## Tools
 
-- **Local model (`tools/local-llm/`)**: runs this harness on a local Ollama model when the Claude plan quota is short. Launch it with `claude-hybrid` (role slots for main, plan and executors, each on Anthropic, GPT or a local model); `tools/local-llm/setup.sh` prepares Ollama and the local model. See [tools/local-llm/README.md](tools/local-llm/README.md). GPT slots are covered in [tools/gpt-backend/GPT-BACKEND.md](tools/gpt-backend/GPT-BACKEND.md).
+- **Local model (`tools/local-llm/`)**: runs this harness on a local Ollama model when the Claude plan quota is short. Launch it with `claude-hybrid` (role slots for main, plan and executors, each on Anthropic, GPT or a local model); `tools/local-llm/setup.sh` prepares Ollama and the local model; `tools/local-llm/install.sh` installs or updates the whole setup from a checkout of `main`. See [tools/local-llm/README.md](tools/local-llm/README.md). GPT slots are covered in [tools/gpt-backend/GPT-BACKEND.md](tools/gpt-backend/GPT-BACKEND.md).
 - **`tools/session-plot/`** plots main-session and subagent context and fork timelines from Claude Code and Codex transcripts. It runs as a separate Node project. See [the session-plot README](tools/session-plot/README.md) for usage.
 
 ## Local config
