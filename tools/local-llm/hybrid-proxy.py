@@ -5,8 +5,8 @@ Family routing, no fallbacks:
 - GPT family (starts with "gpt-", no ":" or "/", not "gpt-oss*"): HYBRID_GPT_URL (default
   http://127.0.0.1:18765) on POST /v1/messages and /v1/messages/count_tokens only. "metadata" is
   dropped, the model string keeps any [1m] suffix, "-sol" models get output_config.effort "high" on
-  /v1/messages, only accept/content-type/anthropic-version/anthropic-beta are sent, and no
-  Authorization header is sent. Other routes or malformed GPT model names are refused locally.
+  /v1/messages, only accept/content-type/anthropic-version/anthropic-beta and
+  x-claude-code-session-id (for GPT prompt caching) are sent, and no Authorization header is sent. Other routes or malformed GPT model names are refused locally.
 - model starts with "claude-", or the request has no string model (e.g. GET): HYBRID_ANTHROPIC_URL
   (default https://api.anthropic.com), headers and body unchanged so OAuth passes through.
 - any other string model (including gpt-oss:20b): Ollama (OLLAMA_HOST), model name kept with a
@@ -35,7 +35,7 @@ HOP_BY_HOP = {"host", "connection", "keep-alive", "transfer-encoding", "te", "tr
 STRIP_BODY_FIELDS = ()
 STRIP_TOOL_TYPES = ()
 STRIP_HEADERS = ("x-api-key", "authorization")
-GPT_ALLOWED_HEADERS = {"accept", "content-type", "anthropic-version", "anthropic-beta"}
+GPT_ALLOWED_HEADERS = {"accept", "content-type", "anthropic-version", "anthropic-beta", "x-claude-code-session-id"}
 TIMEOUT = 600
 MODEL_HINT = re.compile(r"\[1m\]$")
 GPT_MODEL_PATTERN = re.compile(r"^gpt-[A-Za-z0-9][A-Za-z0-9._:/-]*(?:\[1m\])?$", re.IGNORECASE)
