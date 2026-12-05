@@ -43,7 +43,7 @@ if name == "ollama" and args[:1] == ["list"]:
             if line.strip():
                 print(line.strip() + " abc123 4.7GB now")
 if name == "claude-kill-bg.sh" and "--count" in args:
-    print(0)
+    print(os.environ.get("STUB_STALE_COUNT", "0"))
 '''
 
 
@@ -173,7 +173,7 @@ class ClaudeHybridTest(unittest.TestCase):
         proxy = run.named("hybrid-proxy.sh")
         self.assertEqual(proxy[0]["argv"], ["up", "--quiet"])
         self.assertEqual(proxy[0]["env"]["HYBRID_GPT_URL"], "http://127.0.0.1:18765")
-        self.assertIn(["--stale-for", "hybrid", "--count"], self.stale_args(run))
+        self.assertIn(["--stale-for", "hybrid", "--match-config", "--count"], self.stale_args(run))
         self.assertEqual(self.mode(), "hybrid")
 
     def test_gpt_haiku_preset_matches_sol_sol_haiku(self):
@@ -255,7 +255,7 @@ class ClaudeHybridTest(unittest.TestCase):
                     "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_LOCAL"):
             self.assertNotIn(key, env)
         self.assertEqual(run.named("hybrid-proxy.sh"), [])
-        self.assertIn(["--stale-for", "anthropic", "--count"], self.stale_args(run))
+        self.assertIn(["--stale-for", "anthropic", "--match-config", "--count"], self.stale_args(run))
         self.assertEqual(env["CLAUDE_HYBRID"],
                          "main=claude-sonnet-5-5 plan=claude-opus-5-5 exec=claude-haiku-5-5")
         self.assertIn("claude-hybrid: main=claude-sonnet-5-5 plan=claude-opus-5-5 exec=claude-haiku-5-5 (anthropic)",
@@ -285,7 +285,7 @@ class ClaudeHybridTest(unittest.TestCase):
         self.assertEqual(settings["modelSettings"], {})
         self.assertNotIn("autoCompactWindow", settings)
         self.assertEqual(run.named("hybrid-proxy.sh"), [])
-        self.assertIn(["--stale-for", "anthropic", "--count"], self.stale_args(run))
+        self.assertIn(["--stale-for", "anthropic", "--match-config", "--count"], self.stale_args(run))
 
     def test_plan_override_to_local_tag_and_missing_pull_warning(self):
         self.set_tags([])
@@ -440,8 +440,81 @@ class ClaudeHybridTest(unittest.TestCase):
     def test_stale_cleanup_and_mode_marker_for_hybrid(self):
         run = self.run_launcher("qwen/qwen/qwen")
         self.ok(run)
-        self.assertIn(["--stale-for", "hybrid", "--count"], self.stale_args(run))
+        self.assertIn(["--stale-for", "hybrid", "--match-config", "--count"], self.stale_args(run))
         self.assertEqual(self.mode(), "hybrid")
+
+    def test_stale_calls_pass_match_config_and_configuration(self):
+        run = self.run_launcher("--direct", "local", env={"STUB_STALE_COUNT": "2", "CLAUDE_LOCAL_KILL": "yes"})
+        self.ok(run)
+        expected = "main=qwen3.8:27b plan=qwen3.8:27b exec=qwen3.8:27b"
+        count, kill = run.named("claude-kill-bg.sh")
+        self.assertEqual(count["argv"], ["--stale-for", "hybrid", "--match-config", "--count"])
+        self.assertEqual(kill["argv"], ["--stale-for", "hybrid", "--match-config", "--yes"])
+        for rec in (count, kill):
+            self.assertEqual(rec["env"]["CLAUDE_HYBRID"], expected)
+            self.assertEqual(rec["env"]["CLAUDE_LOCAL"], "1")
+        self.assertIn("found 2 stale daemon-tree", run.err)
+        run = self.run_launcher("sol/sol/haiku", env={"CLAUDE_LOCAL": "1", "CLAUDE_HYBRID": "stale"})
+        self.ok(run)
+        count = run.named("claude-kill-bg.sh")[0]
+        self.assertEqual(count["argv"], ["--stale-for", "hybrid", "--match-config", "--count"])
+        self.assertNotIn("CLAUDE_LOCAL", count["env"])
+        self.assertEqual(count["env"]["CLAUDE_HYBRID"], "main=%s plan=%s exec=claude-haiku-5-5" % (GPT_ID, GPT_ID))
+        run = self.run_launcher(env={"CLAUDE_LOCAL_KILL": "yes", "STUB_STALE_COUNT": "1"})
+        self.ok(run)
+        self.assertEqual(run.named("claude-kill-bg.sh")[1]["argv"],
+                         ["--stale-for", "anthropic", "--match-config", "--yes"])
+        self.assertEqual(run.named("claude-kill-bg.sh")[1]["env"]["CLAUDE_HYBRID"],
+                         "main=claude-sonnet-5-5 plan=claude-opus-5-5 exec=claude-haiku-5-5")
+
+    def test_spec_may_follow_options(self):
+        # --direct local: the preset after an option is SPEC, not a prompt for claude.
+        run = self.run_launcher("--direct", "local")
+        self.ok(run)
+        rec = run.claude()
+        self.assertEqual(rec["env"]["CLAUDE_LOCAL"], "1")
+        self.assertEqual(rec["env"]["CLAUDE_HYBRID"], "main=qwen3.8:27b plan=qwen3.8:27b exec=qwen3.8:27b")
+        self.assertEqual(rec["argv"][2:], [])  # non-stock: argv starts with --settings <path>
+        self.assertEqual(rec["settings"]["modelSettings"], {"qwen3.8:27b": {"effortLevel": "high"}})
+        self.assertIn("(local via :4000)", run.err)
+        # --direct gpt: all GPT slots of the gpt preset, same rule.
+        run = self.run_launcher("--direct", "gpt")
+        self.ok(run)
+        rec = run.claude()
+        self.assertEqual(rec["env"]["CLAUDE_LOCAL"], "1")
+        self.assertEqual(rec["env"]["CLAUDE_HYBRID"], "main=%s plan=%s exec=%s" % (GPT_ID, GPT_ID, LUNA_ID))
+        self.assertEqual(rec["argv"][2:], [])
+        # --main <id> <preset>: the override applies to the preset that follows.
+        run = self.run_launcher("--main", "sonnet", "local")
+        self.ok(run)
+        rec = run.claude()
+        self.assertEqual(rec["env"]["CLAUDE_HYBRID"], "main=claude-sonnet-5-5 plan=qwen3.8:27b exec=qwen3.8:27b")
+        self.assertEqual(rec["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "claude-sonnet-5-5")
+        self.assertNotIn("CLAUDE_LOCAL", rec["env"])
+        self.assertEqual(rec["argv"][2:], [])
+        # After --, the spec-like word is a prompt for claude.
+        run = self.run_launcher("--direct", "--", "local")
+        self.ok(run)
+        rec = run.claude()
+        self.assertEqual(rec["argv"], ["local"])
+        self.assertEqual(rec["env"]["CLAUDE_HYBRID"], "main=claude-sonnet-5-5 plan=claude-opus-5-5 exec=claude-haiku-5-5")
+        self.assertEqual(rec["env"]["CLAUDE_LOCAL"], "1")
+        # A non-spec word is a prompt with the default preset.
+        run = self.run_launcher("--direct", "fix the bug")
+        self.ok(run)
+        rec = run.claude()
+        self.assertEqual(rec["argv"], ["fix the bug"])
+        self.assertEqual(rec["env"]["CLAUDE_HYBRID"], "main=claude-sonnet-5-5 plan=claude-opus-5-5 exec=claude-haiku-5-5")
+        self.assertEqual(rec["env"]["CLAUDE_LOCAL"], "1")
+        self.assertIsNone(rec["settings"])
+        # Only the first spec-like word is SPEC; a second one goes to claude.
+        run = self.run_launcher("local", "gpt")
+        self.ok(run)
+        self.assertEqual(run.claude()["argv"][2:], ["gpt"])
+        self.assertEqual(run.claude()["env"]["CLAUDE_HYBRID"], "main=qwen3.8:27b plan=qwen3.8:27b exec=qwen3.8:27b")
+        run = self.run_launcher("--direct", "local", "-p", "hi")
+        self.ok(run)
+        self.assertEqual(run.claude()["argv"][2:], ["-p", "hi"])
 
     def test_distinct_specs_write_distinct_settings_files(self):
         first = self.run_launcher("sol/sol/haiku")

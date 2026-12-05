@@ -7,6 +7,7 @@
 # anything else is a local Ollama tag. Any non-Anthropic slot sends requests through the router (hybrid-proxy.sh).
 # Usage: claude-hybrid [SPEC] [--direct] [--main X] [--plan Y] [--exec Z] [--] [claude args...]
 #   SPEC       MAIN/PLAN/EXEC, or a preset name from hybrid-models.conf. Without SPEC: $CLAUDE_HYBRID_SPEC, else default.
+#              SPEC may come before or after the options (first spec-like word only; later ones go to claude).
 #   --direct   also exports CLAUDE_LOCAL=1 (work directly, no harness rules), with any spec.
 set -euo pipefail
 
@@ -29,6 +30,7 @@ usage: claude-hybrid [SPEC] [--direct] [--main X] [--plan Y] [--exec Z] [--] [cl
   --plan    id for plan mode (Opus slot)
   --exec    id for executors and background calls (Haiku slot)
   --direct  also exports CLAUDE_LOCAL=1 (work directly, no harness rules), with any spec
+  SPEC may also follow the options (e.g. --direct local). Use -- before a prompt that looks like a spec.
   An id is an alias, a claude-* id (Anthropic), a gpt-* id (GPT via claude-code-proxy) or an Ollama tag.
   Without SPEC: $CLAUDE_HYBRID_SPEC, else preset default. Other arguments go to claude.
 EOF
@@ -138,22 +140,18 @@ pin() {
   PIN_VALS+=("$2")
 }
 
-# Options. Parsing stops at the first unknown argument, which and everything after it go to claude.
+# A spec-like word is a MAIN/PLAN/EXEC triple or a preset name.
+is_spec_word() {
+  [[ "$1" == */* ]] || lookup HYBRID_PRESETS "$1"
+}
+
+# Options and SPEC may come in any order. The first spec-like word (before any other non-option word) is SPEC.
+# Parsing stops at the first other non-option word or unknown argument, which and everything after it go to claude.
 DIRECT=0
 OV_MAIN=""; OV_PLAN=""; OV_EXEC=""
 OV_MAIN_SET=0; OV_PLAN_SET=0; OV_EXEC_SET=0
 
 SPEC_WORD=""
-if [[ $# -gt 0 && "$1" != -* ]]; then
-  if [[ "$1" == */* ]]; then
-    SPEC_WORD="$1"
-    shift
-  elif lookup HYBRID_PRESETS "$1"; then
-    SPEC_WORD="$1"
-    shift
-  fi
-fi
-
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --direct) DIRECT=1 ;;
@@ -170,7 +168,13 @@ while [[ $# -gt 0 ]]; do
     --plan=*) OV_PLAN="${1#--plan=}"; OV_PLAN_SET=1 ;;
     --exec=*) OV_EXEC="${1#--exec=}"; OV_EXEC_SET=1 ;;
     --) shift; break ;;
-    *) break ;;
+    *)
+      if [[ -z "$SPEC_WORD" ]] && is_spec_word "$1"; then
+        SPEC_WORD="$1"
+      else
+        break
+      fi
+      ;;
   esac
   shift
 done
@@ -357,17 +361,19 @@ if [[ "$EXEC_F" == local ]]; then
 fi
 if [[ $DIRECT -eq 1 ]]; then export CLAUDE_LOCAL=1; fi
 
-# Background Claude processes keep their settings, so stop daemon-tree processes started in another mode.
+# Background Claude processes keep their settings, so stop daemon-tree processes started in another mode
+# or with another configuration. CLAUDE_HYBRID and CLAUDE_LOCAL are exported above, before this check.
+# --match-config also compares the daemon's CLAUDE_HYBRID map and CLAUDE_LOCAL flag with this launch.
 # CLAUDE_LOCAL_KILL=yes kills without asking, =no skips the cleanup, unset asks (refuses without a terminal).
 if [[ $NON_ANTHROPIC -eq 1 ]]; then MODE=hybrid; else MODE=anthropic; fi
 KILL="$DIR/claude-kill-bg.sh"
-n="$("$KILL" --stale-for "$MODE" --count)"
+n="$("$KILL" --stale-for "$MODE" --match-config --count)"
 if [[ "$n" -gt 0 ]]; then
-  echo "found $n stale daemon-tree Claude process(es) (daemon not in $MODE mode)" >&2
+  echo "found $n stale daemon-tree Claude process(es) (daemon not in $MODE mode or started with another configuration)" >&2
   case "${CLAUDE_LOCAL_KILL:-ask}" in
-    yes) "$KILL" --stale-for "$MODE" --yes || true ;;
+    yes) "$KILL" --stale-for "$MODE" --match-config --yes || true ;;
     no) echo "skipping background-process cleanup (CLAUDE_LOCAL_KILL=no)" >&2 ;;
-    *) "$KILL" --stale-for "$MODE" || echo "background Claude processes left running" >&2 ;;
+    *) "$KILL" --stale-for "$MODE" --match-config || echo "background Claude processes left running" >&2 ;;
   esac
 fi
 mkdir -p "$LOCAL_LLM_STATE_DIR"

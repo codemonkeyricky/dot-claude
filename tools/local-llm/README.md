@@ -60,7 +60,7 @@ claude-hybrid --help
 claude-hybrid [SPEC] [--direct] [--main X] [--plan Y] [--exec Z] [--] [claude args...]
 ```
 
-- `SPEC`: a preset name, or a `MAIN/PLAN/EXEC` triple with three non-empty parts. A word that contains `/` is always read as a triple, so an id that contains `/` (for example `hf.co/...`) must be given with `--main`, `--plan` or `--exec`. Without `SPEC`, `$CLAUDE_HYBRID_SPEC` is used, else `default`.
+- `SPEC`: a preset name, or a `MAIN/PLAN/EXEC` triple with three non-empty parts. A word that contains `/` is always read as a triple, so an id that contains `/` (for example `hf.co/...`) must be given with `--main`, `--plan` or `--exec`. Without `SPEC`, `$CLAUDE_HYBRID_SPEC` is used, else `default`. `SPEC` may also follow the options, as in `claude-hybrid --direct local`: the first preset or triple word is `SPEC`, while any other word, and anything after `--`, goes to claude (`claude-hybrid --direct -- local` passes `local` as a prompt).
 - `--main`, `--plan`, `--exec`: replace one slot. The `--main=X` form also works.
 - `--direct`: also exports `CLAUDE_LOCAL=1`, so the session works directly without the harness rules. It works with any spec.
 - `--`: ends the launcher's options. The first unknown argument and everything after it go to `claude`.
@@ -207,9 +207,10 @@ Runtime state goes to `LOCAL_LLM_STATE_DIR`, never into the script directory: `o
 
 ## Sticky daemon and background jobs
 
-Claude Code background jobs keep the settings they started with, and those settings come from the Claude Code daemon (`claude daemon run`). Stock `claude` does not check the daemon. `claude-hybrid` does: before it starts, it runs `claude-kill-bg.sh --stale-for hybrid` (or `anthropic` for an all-Anthropic spec). If the daemon tree runs in another mode, it reports how many processes are stale and applies `CLAUDE_LOCAL_KILL`. Running `claude-hybrid` therefore cleans up stale daemons from another mode; running stock `claude` does not.
+Claude Code background jobs keep the settings they started with, and those settings come from the Claude Code daemon (`claude daemon run`). Stock `claude` does not check the daemon. `claude-hybrid` does: before it starts, it runs `claude-kill-bg.sh --stale-for hybrid --match-config` (or `anthropic` for an all-Anthropic spec). If a daemon tree runs in another mode, or was started with another configuration, it reports how many processes are stale and applies `CLAUDE_LOCAL_KILL`. Running `claude-hybrid` therefore cleans up stale daemons from another mode; running stock `claude` does not.
 
 - A daemon's mode is read from `ANTHROPIC_BASE_URL` in `/proc/<pid>/environ`: `hybrid` when it points at the router (`127.0.0.1:$HYBRID_PORT`, or `localhost` on that port, with no path), `gpt` when it points at the GPT proxy (`127.0.0.1:$GPT_PROXY_PORT`), `local` when it points at the Ollama host, otherwise `anthropic`. An unreadable environment counts as stale.
+- With `--match-config` (which `claude-hybrid` always passes together with `--stale-for`) a daemon is current only if its mode matches and its configuration matches this launch: the same `CLAUDE_HYBRID` map (compared literally, with an unset value meaning the stock map) and the same `CLAUDE_LOCAL` flag (`1` or not). So a daemon started by `claude-hybrid gpt` is stale for `claude-hybrid local`, and a daemon started with `--direct` is stale for a launch without it. The listing says `configuration differs` for such daemons. Without `--match-config` only the mode is compared.
 - The target set is the daemon plus all of its descendants. Interactive sessions, the chrome native host and other processes outside the daemon tree are not touched.
 - The cleanup script, its ancestors and anything marked with `CLAUDE_LOCAL_KEEP` are always excluded.
 
@@ -223,7 +224,7 @@ tools/local-llm/claude-kill-bg.sh --dry-run --stale-for local
 tools/local-llm/claude-kill-bg.sh --dry-run --all
 ```
 
-The script's options are `--dry-run` (list only), `--yes` (no prompt), `--count` (print the number), `--all` (every claude process, not just the daemon tree) and `--stale-for local|hybrid|anthropic|gpt|gpt-hybrid`. `gpt-hybrid` matches the legacy port 18766; no router listens there now.
+The script's options are `--dry-run` (list only), `--yes` (no prompt), `--count` (print the number), `--all` (every claude process, not just the daemon tree) and `--stale-for local|hybrid|anthropic|gpt|gpt-hybrid` and `--match-config` (valid only with `--stale-for`; also compares the daemon's `CLAUDE_HYBRID` and `CLAUDE_LOCAL` with the script's own environment). `gpt-hybrid` matches the legacy port 18766; no router listens there now.
 
 ## Migration
 
