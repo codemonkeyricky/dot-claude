@@ -75,8 +75,6 @@ Per-hook detail moved here from `.claude/CLAUDE.md`, which keeps one or two line
 
 ## Tools
 
-- [Codex CLI harness](tools/codex-harness/README.md) installs native hooks for plan approval, task dispatch, worktree verification, and the PR-ready gate.
-
 - **Local model (`tools/local-llm/`)**: runs this harness on a local Ollama model when the Claude plan quota is short. `tools/local-llm/setup.sh` installs the `claude-local` wrapper; see [tools/local-llm/README.md](tools/local-llm/README.md).
 - **`tools/session-plot/`** plots main-session and subagent context and fork timelines from Claude Code and Codex transcripts. It runs as a separate Node project. See [the session-plot README](tools/session-plot/README.md) for usage.
 
