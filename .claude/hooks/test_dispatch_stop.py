@@ -83,31 +83,50 @@ def test_blocks_when_ready_and_free_slots(env):
 def test_no_block_when_pool_full(env):
     env.write_config({"pool_size": 2})
     env.write_state({
-        "1": task("in_progress", "qorvax-tel", dispatched_at=fresh()),
-        "2": task("in_progress", "zyrene-vosk", dispatched_at=fresh()),
+        "1": task("in_progress", "executor", dispatched_at=fresh()),
+        "2": task("in_progress", "executor", dispatched_at=fresh()),
         "3": task(subject="waiting"),
     })
     assert env.run() == ""
 
 
-def test_k_limited_by_free_executors(env):
-    env.write_config({"executors": ["alpha", "beta"]})
+def test_k_limited_by_pool_headroom(env):
+    # replaces test_k_limited_by_free_executors: the executors name list is gone, so the cap is P - R
+    env.write_config({"pool_size": 2})
     env.write_state({
-        "1": task("in_progress", "alpha", dispatched_at=fresh()),
+        "1": task("in_progress", "executor", dispatched_at=fresh()),
         "2": task(subject="a"), "3": task(subject="b"), "4": task(subject="c"),
     })
     out = blocked(env.run())
     assert out["decision"] == "block"
-    assert "1 free slot(s) (1/8 running)" in out["reason"]
-    assert "(free: beta)" in out["reason"]
+    assert "1 free slot(s) (1/2 running)" in out["reason"]
     assert "#2 a" in out["reason"]
     assert "#3" not in out["reason"]
+
+
+def test_reviewer_owned_task_does_not_use_executor_slot(env):
+    env.write_config({"pool_size": 1})
+    env.write_state({"1": task("in_progress", "reviewer", dispatched_at=fresh(60)),
+                     "2": task(subject="waiting")})
+    out = blocked(env.run())
+    assert out["decision"] == "block"
+    assert "1 free slot(s) (0/1 running)" in out["reason"]
+    assert "#2 waiting" in out["reason"]
+
+
+def test_reason_names_executor_subagent_type(env):
+    env.write_state({"1": task(subject="ready")})
+    out = blocked(env.run())
+    assert "one Agent call per ready task" in out["reason"]
+    assert 'subagent_type "executor"' in out["reason"]
+    assert "· #<id>" in out["reason"]
+    assert "free:" not in out["reason"]
 
 
 def test_stale_running_not_counted(env):
     env.write_config({"pool_size": 1})
     env.write_state({
-        "1": task("in_progress", "qorvax-tel", dispatched_at=fresh(7200)),
+        "1": task("in_progress", "executor", dispatched_at=fresh(7200)),
         "2": task(subject="waiting"),
     })
     out = blocked(env.run())
@@ -118,7 +137,7 @@ def test_stale_running_not_counted(env):
 def test_fresh_running_counted(env):
     env.write_config({"pool_size": 1})
     env.write_state({
-        "1": task("in_progress", "qorvax-tel", dispatched_at=fresh(60)),
+        "1": task("in_progress", "executor", dispatched_at=fresh(60)),
         "2": task(subject="waiting"),
     })
     assert env.run() == ""
@@ -127,7 +146,7 @@ def test_fresh_running_counted(env):
 def test_finished_running_not_counted(env):
     env.write_config({"pool_size": 1})
     env.write_state({
-        "1": task("in_progress", "qorvax-tel", dispatched_at=fresh(60), finished_at=fresh(5)),
+        "1": task("in_progress", "executor", dispatched_at=fresh(60), finished_at=fresh(5)),
         "2": task(subject="waiting"),
     })
     out = blocked(env.run())
@@ -137,7 +156,7 @@ def test_finished_running_not_counted(env):
 def test_dispatch_pending_counted(env):
     env.write_config({"pool_size": 1})
     env.write_state({
-        "1": task("in_progress", "qorvax-tel", dispatch_pending_at=fresh(10)),
+        "1": task("in_progress", "executor", dispatch_pending_at=fresh(10)),
         "2": task(subject="waiting"),
     })
     assert env.run() == ""
@@ -146,7 +165,7 @@ def test_dispatch_pending_counted(env):
 def test_stale_dispatch_pending_not_counted(env):
     env.write_config({"pool_size": 1})
     env.write_state({
-        "1": task("in_progress", "qorvax-tel", dispatch_pending_at=fresh(600)),
+        "1": task("in_progress", "executor", dispatch_pending_at=fresh(600)),
         "2": task(subject="waiting"),
     })
     out = blocked(env.run())
@@ -224,7 +243,7 @@ def test_unparseable_stdin_silent(env):
 
 def test_pool_size_from_config(env):
     env.write_config({"pool_size": 1})
-    env.write_state({"1": task("in_progress", "qorvax-tel", dispatched_at=fresh()),
+    env.write_state({"1": task("in_progress", "executor", dispatched_at=fresh()),
                      "2": task(subject="waiting")})
     assert env.run() == ""
     env.write_config({"pool_size": 4})
@@ -235,14 +254,14 @@ def test_pool_size_from_config(env):
 
 def test_pool_size_from_env_overrides_config(env):
     env.write_config({"pool_size": 1})
-    env.write_state({"1": task("in_progress", "qorvax-tel", dispatched_at=fresh()),
+    env.write_state({"1": task("in_progress", "executor", dispatched_at=fresh()),
                      "2": task(subject="waiting")})
     out = blocked(env.run(extra={"TASK_GATE_POOL_SIZE": "4"}))
     assert "(1/4 running)" in out["reason"]
 
 
 def test_stale_sec_from_env(env):
-    env.write_state({"1": task("in_progress", "qorvax-tel", dispatched_at=fresh(120)),
+    env.write_state({"1": task("in_progress", "executor", dispatched_at=fresh(120)),
                      "2": task(subject="waiting")})
     env.write_config({"pool_size": 1})
     assert env.run(extra={"TASK_GATE_RUNNING_STALE_SEC": "60"}) != ""
@@ -275,12 +294,14 @@ def test_pool_size_zero_falls_back_to_default(env):
     assert "(0/8 running)" in out["reason"]
 
 
-def test_empty_executors_list_falls_back_to_defaults(env):
-    env.write_config({"executors": []})
-    env.write_state({"1": task(subject="ready")})
+def test_executors_config_key_is_ignored(env):
+    # replaces test_empty_executors_list_falls_back_to_defaults: the executors key no longer exists
+    env.write_config({"executors": ["alpha", "beta"]})
+    env.write_state({"1": task(subject="ready"), "2": task(subject="other")})
     out = blocked(env.run())
     assert out["decision"] == "block"
-    assert "(free: qorvax-tel, zyrene-vosk, thal-ummir" in out["reason"]
+    assert "2 free slot(s) (0/8 running)" in out["reason"]
+    assert "(free:" not in out["reason"]
 
 
 @pytest.mark.parametrize("cfg", [
@@ -300,7 +321,7 @@ def test_malformed_config_values_fall_back_like_task_gate(env, cfg):
     out = blocked(env.run())
     assert out["decision"] == "block"
     assert "(0/8 running)" in out["reason"]
-    assert "(free: qorvax-tel, zyrene-vosk, thal-ummir" in out["reason"]
+    assert "(free:" not in out["reason"]
 
 
 def test_string_pool_size_from_config_is_read(env):
@@ -313,7 +334,7 @@ def test_string_pool_size_from_config_is_read(env):
 def test_foreground_finish_after_dispatch_not_running(env):
     # Pre -> SubagentStop -> PostToolUse: dispatched_at at the launch, finished_at after it
     env.write_config({"pool_size": 1})
-    env.write_state({"1": task("in_progress", "qorvax-tel", dispatched_at=fresh(30), finished_at=fresh(20)),
+    env.write_state({"1": task("in_progress", "executor", dispatched_at=fresh(30), finished_at=fresh(20)),
                      "2": task(subject="waiting")})
     out = blocked(env.run())
     assert out["decision"] == "block"
@@ -322,7 +343,7 @@ def test_foreground_finish_after_dispatch_not_running(env):
 
 def test_redispatch_pending_newer_than_old_finish_running(env):
     env.write_config({"pool_size": 1})
-    env.write_state({"1": task("in_progress", "qorvax-tel", dispatched_at=fresh(600), finished_at=fresh(500),
+    env.write_state({"1": task("in_progress", "executor", dispatched_at=fresh(600), finished_at=fresh(500),
                                dispatch_pending_at=fresh(5)),
                      "2": task(subject="waiting")})
     assert env.run() == ""
@@ -330,18 +351,18 @@ def test_redispatch_pending_newer_than_old_finish_running(env):
 
 def test_pending_newer_than_dispatch_uses_120_window(env):
     env.write_config({"pool_size": 1})
-    env.write_state({"1": task("in_progress", "qorvax-tel", dispatched_at=fresh(300), dispatch_pending_at=fresh(150)),
+    env.write_state({"1": task("in_progress", "executor", dispatched_at=fresh(300), dispatch_pending_at=fresh(150)),
                      "2": task(subject="waiting")})
     out = blocked(env.run())
     assert out["decision"] == "block"
     assert "(0/1 running)" in out["reason"]
-    env.write_state({"1": task("in_progress", "qorvax-tel", dispatched_at=fresh(300), dispatch_pending_at=fresh(60)),
+    env.write_state({"1": task("in_progress", "executor", dispatched_at=fresh(300), dispatch_pending_at=fresh(60)),
                      "2": task(subject="waiting")})
     assert env.run() == ""
 
 
 def test_pending_older_than_dispatch_uses_stale_window(env):
     env.write_config({"pool_size": 1})
-    env.write_state({"1": task("in_progress", "qorvax-tel", dispatched_at=fresh(300), dispatch_pending_at=fresh(400)),
+    env.write_state({"1": task("in_progress", "executor", dispatched_at=fresh(300), dispatch_pending_at=fresh(400)),
                      "2": task(subject="waiting")})
     assert env.run() == ""

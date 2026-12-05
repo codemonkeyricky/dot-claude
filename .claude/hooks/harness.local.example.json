@@ -1,26 +1,14 @@
 {
   "pool_size": 8,
+  "reviewer_max_concurrent": 3,
   "running_stale_sec": 3600,
-  "executors": [
-    "qorvax-tel",
-    "zyrene-vosk",
-    "thal-ummir",
-    "kreeva-osh",
-    "vexlor-ain",
-    "nyxa-prell",
-    "oomrak-zhee",
-    "xilth-varo",
-    "juun-ketrax",
-    "plimm-oraxi"
-  ],
   "plan_max_writes": 8,
   "plan_ttl_sec": 86400,
   "require_background": true,
   "agent_budget": {
     "default": {"soft": 150, "hard": 200},
     "types": {
-      "pr-reviewer-*": {"soft": 80, "hard": 110},
-      "opus-reviewer": {"soft": 80, "hard": 110}
+      "reviewer": {"soft": 80, "hard": 110}
     }
   },
   "model_gate": {
