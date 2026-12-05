@@ -7,7 +7,8 @@ main-readonly.py's job; this file never restricts it.
 Exempt (allowed everything): env CLAUDE_SUBAGENT_ANYWHERE=1, env CLAUDE_MAIN_WRITE=1,
 a session matched by `exempt_env` in the local harness config (harness.local.json, the
 same mapping main-readonly.py and task-gate.py read), and agent types Explore, Plan,
-claude-code-guide, statusline-setup, opus-reviewer, or any starting with pr-reviewer- or diagnoser-.
+claude-code-guide, statusline-setup, or the reviewer type (exactly `reviewer`, which also diagnoses failures).
+The executor type is not exempt.
 
 Allowed location for a write target, a shell working directory or a file-operation path:
   - a scratch root: $CLAUDE_JOB_DIR/tmp, or tempfile.gettempdir();
@@ -23,8 +24,9 @@ same path: the MSYS forms are read as <LETTER>:\rest wherever a path is resolved
 Write tools (Write, Edit, MultiEdit: file_path; NotebookEdit: notebook_path)
 must target an allowed location.
 
-Shell tools (Bash, PowerShell) are split into statements on &&, ||, ;, newline,
-& and pipes. Before a statement is judged:
+Shell tools (Bash, PowerShell, Monitor) are split into statements on &&, ||, ;, newline,
+& and pipes. Monitor's `command` input is judged exactly like Bash; a Monitor input with
+no string `command` is allowed. Before a statement is judged:
   - a simple literal assignment (NAME=value, NAME="value", NAME='value' in Bash;
     $name = 'value' or "value" in PowerShell) is recorded and is itself read-only;
     later statements have NAME, ${NAME} and quoted forms expanded. A reference to an
@@ -77,9 +79,9 @@ LOG = os.path.join(os.environ.get("CLAUDE_HOOK_LOG_DIR")
 MSYS_DRIVE = re.compile(r"/(?:cygdrive/)?([A-Za-z])(/.*)?\Z", re.S)
 WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path",
                "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
-SHELL_TOOLS = {"Bash", "PowerShell"}
+SHELL_TOOLS = {"Bash", "PowerShell", "Monitor"}
 EXEMPT_AGENT_TYPES = {"Explore", "Plan", "claude-code-guide",
-                      "statusline-setup", "opus-reviewer"}
+                      "statusline-setup", "reviewer"}
 NAV_CMDS = {"cd", "set-location", "sl", "pushd", "popd"}
 GENERIC_READ = {"ls", "dir", "cat", "type", "head", "tail", "wc", "grep", "egrep",
                 "rg", "find", "pwd", "echo", "printf", "which", "where", "file",
@@ -922,7 +924,7 @@ def decide(p):
         cmd = ti.get("command")
         if not isinstance(cmd, str):
             return None
-        blocked = check_shell(cmd, "bash" if tool == "Bash" else "powershell", cwd)
+        blocked = check_shell(cmd, "powershell" if tool == "PowerShell" else "bash", cwd)
         if blocked is not None:
             return ("shell command in %s" % blocked, tool, cmd)
     return None
@@ -954,7 +956,7 @@ def main():
     if env_exempt():
         return  # session matched by exempt_env in the local harness config: not restricted
     agent_type = str(p.get("agent_type") or "")
-    if agent_type in EXEMPT_AGENT_TYPES or agent_type.startswith(("pr-reviewer-", "diagnoser-")):
+    if agent_type in EXEMPT_AGENT_TYPES:
         return
     try:
         verdict = decide(p)

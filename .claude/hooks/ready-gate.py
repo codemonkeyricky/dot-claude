@@ -19,8 +19,8 @@ Rules (first denial wins):
      B1 `gh pr ready` without --undo: the PR is resolved with `gh pr view` (ref = first
          non-flag token: a number or a full PR URL; repo from -R/--repo/--repo=). The LAST
          record in the records file for that repo, pr and head sha must have verdict APPROVE.
-         Otherwise the call is denied with the instruction to dispatch a pr-reviewer-<n>
-         subagent. The denial counts n = CHANGES records for that repo and PR (any sha;
+         Otherwise the call is denied with the instruction to TaskCreate the review task and
+         dispatch a reviewer subagent (subagent_type "reviewer"). The denial counts n = CHANGES records for that repo and PR (any sha;
          malformed lines skipped). While n < REVIEW_ROUND_CAP (3) it adds "This would be
          review round n+1 of 3."; at n >= 3 the reason says the review/fix loop is capped and
          to ask the user instead. A failed resolve is denied ("could not resolve the PR ...").
@@ -206,11 +206,11 @@ def gate_pr(ref, repo, cwd):
                 '(merge as is, take over by hand, or allow more rounds). If you are a subagent, '
                 'stop and report this to the main session.' % (pr_name, n, REVIEW_ROUND_CAP))
     reason = ('PR %s head %s has no Opus APPROVE for this commit (latest verdict: %s). Before marking '
-              'it ready: TaskCreate "Opus review %s", set it in_progress with owner pr-reviewer-<1-3>, '
-              'and dispatch Agent(subagent_type="pr-reviewer-<n>", model omitted or "opus", '
-              'prompt="Review %s at %s; checkout %s"). A push after the review needs a new review. '
+              'it ready: TaskCreate "Opus review %s", then dispatch Agent(subagent_type="reviewer", '
+              'description="Opus review %s · #<id>", model and effort omitted, prompt="MODE: review. '
+              'Review %s at %s; checkout %s"). A push after the review needs a new review. '
               'If you are a subagent, stop and report this to the main session.'
-              % (pr_name, sha[:12], verdict or "none", pr_name, url, sha, cwd or os.getcwd()))
+              % (pr_name, sha[:12], verdict or "none", pr_name, pr_name, url, sha, cwd or os.getcwd()))
     return reason + (" This would be review round %d of %d." % (n + 1, REVIEW_ROUND_CAP))
 
 

@@ -8,7 +8,7 @@
 
 # Inside .claude/: ignore everything, then un-ignore the shareable harness config only
 /.claude/*
-!/.claude/CLAUDE.md
+!/.claude/CLAUDE.harness.md
 !/.claude/settings.harness.json
 !/.claude/keybindings.json
 !/.claude/agents/

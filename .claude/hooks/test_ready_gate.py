@@ -70,7 +70,7 @@ class T(unittest.TestCase):
 
     def rec(self, verdict, sha=HEAD, pr=12, repo="owner/repo"):
         return {"ts": "2026-11-15T10:00:00Z", "repo": repo, "pr": pr, "sha": sha,
-                "verdict": verdict, "agent_type": "pr-reviewer-1", "agent_id": "a1", "session_id": "sR"}
+                "verdict": verdict, "agent_type": "reviewer", "agent_id": "a1", "session_id": "sR"}
 
     def write_records(self, *items):
         with open(self.records, "w", encoding="utf-8") as f:
@@ -102,7 +102,7 @@ class T(unittest.TestCase):
         self.write_records()
         r = self.bash("gh pr ready 12")
         self.assertEqual(decision(r), "deny")
-        self.assertIn("pr-reviewer", reason(r))
+        self.assertIn('subagent_type="reviewer"', reason(r))
         self.assertIn("owner/repo#12", reason(r))
         self.assertIn("latest verdict: none", reason(r))
 

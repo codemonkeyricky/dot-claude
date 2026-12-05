@@ -6,11 +6,11 @@ Denies Bash/Monitor/PowerShell and file-mutating tools for the main agent, excep
 writes to paths that are not code. Code is anything inside a git work tree (a .git
 directory or a linked worktree's .git file). Fails open on unparseable input.
 Disable for the main session with CLAUDE_MAIN_WRITE=1 (this does not lift reviewer rules).
-Reviewer and diagnoser subagents (payload `agent_id` set and `agent_type` matching REVIEWER_GLOBS:
-opus-reviewer, pr-reviewer-*, diagnoser-*) get the same read-only rules as main, and may start a shell command with `cd <path> &&`
-(or a plain `cd <path>`).
+Reviewer subagents (payload `agent_id` set and `agent_type` exactly `reviewer`, which also does failure
+diagnosis) get the read-only rules of the reviewer kind (is_reviewer), and may start a shell command with `cd <path> &&`
+(or a plain `cd <path>`). Reviewers never get main's git/gh allowances (rules 6, 7 and 9 below).
 Reviewer writes are limited to temp roots (the job tmp dir and /tmp/claude-UID): no plans dirs, no memory dir.
-Other subagents are unrestricted.
+Other subagents, including `executor`, are unrestricted.
 Machine-local settings come from one config file (not committed): the path in
 CLAUDE_HARNESS_CONFIG, or ~/.claude/hooks/harness.local.json. See README.md, "Local config".
   readonly_scripts  extra read-only scripts (e.g. a project status check) are allowed:
@@ -42,6 +42,17 @@ option starts with it (GNU prefixes), and a short cluster when it holds a banned
 print/delete/substitute only, with no -i, -f, -s or extra scripts. git --output and --ext-diff
 are refused on every subcommand. rg --pre and --hostname-bin are refused.
 
+Main's git and gh (rules 6, 7 and 9) use a denylist, not the read-only allowlist. Rule 6 (_git_main): reads, fetch
+(a refspec may not write refs/heads/main or master, and a forced refspec may write only refs/remotes or refs/tags),
+git worktree add, list, prune and remove (never forced), git branch (never forced; main and master are never deleted or
+renamed), non-forced git push (never to main or master, never deleting, mirror or --all), stash list and remote [-v] are
+allowed. checkout, switch, reset, merge, rebase, commit, add, pull and the other GIT_MAIN_DENY subcommands, and any
+unrecognised subcommand, are refused. Rule 7 (_gh_main): gh is allowed except for an unrecognised top-level command
+(it may be an alias or extension), pr merge and pr checkout, repo delete and sync, alias set and import, extension
+install and exec, and the api forms refused by _gh_api_main. Rule 9: a script that main runs (its file operands, see
+_run_targets) has its text scanned for git and gh calls, and each call gets the same decision as a command line.
+Reviewers get neither rule: their git is the read-only allowlist and their gh is limited to REVIEWER_GH.
+
 Write rules: the main session may write any path that is not code. A path is code when it lies inside
 a git work tree, checked as typed and as its realpath (code_root). Protected paths (_protected) are never
 writable by the main session: ~/.claude/hooks, ~/.claude/agents, ~/.claude/CLAUDE.md, ~/.claude/settings.json and ~/.claude/settings.local.json,
@@ -49,31 +60,26 @@ checked as typed and by realpath, through the Write tools and shell writes alike
 root (cwd/.claude/plans, ~/.claude/plans, the job tmp dir, /tmp/claude-UID, or the memory dir) is allowed
 when it is not protected, as long as the lexical path and the realpath are both under the root and no root
 guard path is a symlink. Other code outside those roots is denied for the main session. Reviewer and
-diagnoser writes stay limited to the temp roots (tmp_only). Delete rules (main session only, rule 5): rm -r/-R
+reviewer writes stay limited to the temp roots (tmp_only). Delete rules (main session only, rule 5): rm -r/-R
 (and long-option prefixes of --recursive) and find -delete or find -exec rm are allowed only when every target
 is strictly under a scratch root (the job tmp dir or /tmp/claude-UID), checked lexically and by realpath; a
 variable, an unmatched glob, an xargs-supplied target or a relative target after a cd in the same command is
 denied. mv of a directory that is a git work tree, or holds .git within 3 levels, is denied unless it is
 strictly under scratch.
 """
-import fnmatch, json, os, posixpath, random, re, shlex, sys, time
+import fnmatch, json, os, posixpath, re, shlex, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path",
                "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 SHELL_TOOLS = {"Bash", "Monitor", "PowerShell"}  # Monitor runs a free-form shell command too
-EXECUTOR_SLUGS = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexlor-ain",
-                  "nyxa-prell", "oomrak-zhee", "xilth-varo", "juun-ketrax", "plimm-oraxi"]
-
-
 def hint():
-    slug = random.choice(EXECUTOR_SLUGS)
     return ('Main agent is read-only for code: delegate this to a subagent, e.g. '
-            'Agent(subagent_type="%s", isolation="worktree", prompt=<self-contained task + short report format>); '
-            'the task must be in_progress with owner equal to that executor name (pool: %s). '
+            'Agent(subagent_type="executor", isolation="worktree", description="<short name> · #<id>", '
+            'prompt=<self-contained task + short report format>); '
+            'the task must be in_progress with owner equal to "executor". '
             'Main may write any file that is not inside a git repo or worktree (plans, memory, scratch and job tmp dirs). '
-            '~/.claude/hooks, settings.json and settings.local.json are never writable by main.'
-            % (slug, ", ".join(EXECUTOR_SLUGS)))
+            '~/.claude/hooks, settings.json and settings.local.json are never writable by main.')
 
 
 def _real(path):
@@ -233,7 +239,7 @@ EXPANSION_CHARS = "$`{"  # refused outside single quotes (see _unquoted_hit)
 REDIRECT_OK = re.compile(r"\d?>&1|&>/dev/null|\d?>/dev/null")  # the only redirects allowed (when unquoted)
 SIMPLE_CMDS = {"cat", "head", "tail", "wc", "ls", "stat", "readlink", "realpath", "file", "du", "df",
                "ps", "ss", "pgrep", "date", "pwd", "whoami", "which", "jq", "grep", "rg", "sort", "uniq",
-               "cut", "tr", "column", "basename", "dirname", "nproc", "free", "uptime"}
+               "cut", "tr", "column", "basename", "dirname", "nproc", "free", "uptime", "diff", "cmp", "tree"}
 # per-command flags that write files, run programs or follow forever
 SIMPLE_BAD_FLAGS = {
     "tail": {"-f", "-F", "--follow", "--retry"},
@@ -242,6 +248,7 @@ SIMPLE_BAD_FLAGS = {
     "date": {"-s", "--set"},
     "file": {"-C", "--compile"},
     "ss": {"-K", "--kill"},
+    "tree": {"-o", "-R"},  # -o writes the listing to a file; -R writes 00Tree.html files
 }
 GIT_ALWAYS = {"fetch", "log", "status", "rev-parse", "merge-base", "show", "diff", "ls-remote", "cat-file",
               "for-each-ref", "rev-list", "describe", "shortlog", "blame", "ls-files", "ls-tree", "reflog"}
@@ -325,27 +332,84 @@ def _git_branch(args):
     return True, ""
 
 
-def _git(args):
+MAIN_BRANCHES = ("main", "master")
+
+
+def _is_main_ref(ref):
+    """True when git would resolve ref to main or master: refs/ and then heads/ are stripped first, so heads/main
+    and refs/heads/main name the same branch as main."""
+    name = ref[len("refs/"):] if ref.startswith("refs/") else ref
+    name = name[len("heads/"):] if name.startswith("heads/") else name
+    return name in MAIN_BRANCHES
+
+
+GIT_MAIN_DENY = {"checkout", "switch", "restore", "reset", "merge", "rebase", "cherry-pick", "revert", "am", "apply",
+                 "commit", "add", "rm", "mv", "clean", "pull", "checkout-index", "read-tree", "update-index",
+                 "update-ref", "filter-branch", "sparse-checkout", "bisect", "submodule"}  # stash is handled apart
+
+
+def _git_split(args):
+    """(subcommand, its arguments, -C directory or None), or (None, reason) when a global option or an argument
+    is refused. Only -C <dir>, --no-pager and -P come before the subcommand. ext::, --exec, --upload-pack,
+    --output and --ext-diff (prefixes count) are refused for every subcommand."""
+    cdir = None
     i = 0
     while i < len(args) and args[i].startswith("-"):
         if args[i] == "-C" and i + 1 < len(args) and not args[i + 1].startswith("-"):
+            cdir = args[i + 1] if cdir is None else os.path.join(cdir, args[i + 1])
             i += 2
         elif args[i] in ("--no-pager", "-P"):
             i += 1
         else:
-            return False, "git global option %s not allowed" % args[i]
+            return None, "git global option %s not allowed" % args[i]
     if i >= len(args):
-        return False, "git needs a subcommand"
+        return None, "git needs a subcommand"
     sub, rest = args[i], args[i + 1:]
     for a in rest:
         if "ext::" in a or a.startswith("--exec") or _prefix_flag(a, "--upload-pack", 4):
-            return False, "git argument %s not allowed" % a
+            return None, "git argument %s not allowed" % a
         # every subcommand: --output writes a file, --ext-diff runs a program (prefixes count)
         if _prefix_flag(a, "--output", 3) or _prefix_flag(a, "--ext-diff", 5):
-            return False, "git %s %s not allowed" % (sub, a)
+            return None, "git %s %s not allowed" % (sub, a)
+    return (sub, rest, cdir), ""
+
+
+def _fetch_refspecs(rest):
+    """git fetch: a refspec may not write refs/heads/main or master, and a forced (+) refspec may write only
+    refs/remotes/ or refs/tags/. A wildcard destination outside those two is refused too. --update-head-ok (-u)
+    and --refmap (prefixes count) can write the current branch or remap refs, so they are refused."""
+    for a in rest:
+        if _prefix_flag(a, "--update-head-ok", 3) or _prefix_flag(a, "--refmap", 3):
+            return False, "git fetch %s is not allowed" % a
+        if a.startswith("-") and not a.startswith("--") and "u" in a[1:]:
+            return False, "git fetch %s (update-head-ok, -u) is not allowed" % a
+    for r in [a for a in rest if not a.startswith("-")][1:]:
+        force = r.startswith("+")
+        body = r[1:] if force else r
+        if ":" not in body:
+            continue
+        dst = body.split(":", 1)[1]
+        if _is_main_ref(dst):
+            return False, "git fetch %s would write %s" % (r, dst)
+        if "*" in dst and not dst.startswith(("refs/remotes/", "refs/tags/")):
+            return False, "git fetch %s has a wildcard destination outside refs/remotes or refs/tags" % r
+        if force and not dst.startswith(("refs/remotes/", "refs/tags/")):
+            return False, "git fetch %s forces a write to %s" % (r, dst)
+    return True, ""
+
+
+def _git(args):
+    """Read-only git: the allowlist for the read-only shell rules (reviewers, and the first pass for main).
+    fetch is a read here except for its refspec checks (_fetch_refspecs)."""
+    parsed, why = _git_split(args)
+    if parsed is None:
+        return False, why
+    sub, rest, _ = parsed
     if sub in GIT_ALWAYS:
         if sub == "reflog" and any(a in ("expire", "delete") for a in rest):
             return False, "git reflog expire/delete not allowed"
+        if sub == "fetch":
+            return _fetch_refspecs(rest)
         return True, ""
     if sub == "worktree":
         if rest[:1] == ["list"] and all(a in ("--porcelain", "-v", "--verbose", "-z") for a in rest[1:]):
@@ -358,6 +422,152 @@ def _git(args):
     if sub == "remote":
         return (True, "") if rest in ([], ["-v"]) else (False, "only git remote [-v] is allowed")
     return False, "git %s is not read-only" % sub
+
+
+def _current_branch(directory):
+    """The branch HEAD names in directory, or None when HEAD is detached, the directory is missing or it is not a
+    repository. symbolic-ref works on an unborn branch too."""
+    if not directory or not os.path.isdir(directory):
+        return None
+    try:
+        r = subprocess.run(["git", "-C", directory, "symbolic-ref", "--short", "-q", "HEAD"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return r.stdout.strip() or None
+
+
+def _short_letters(a):
+    return a[1:] if a.startswith("-") and not a.startswith("--") else ""
+
+
+def _main_worktree(rest):
+    """Main may add, remove and prune worktrees and list them. -f and --force (and -B on add) are refused."""
+    op, wt = (rest[0], rest[1:]) if rest else ("", [])
+    if op == "list":
+        return (True, "") if all(a in ("--porcelain", "-v", "--verbose", "-z") for a in wt) else (False, "git worktree list flag not allowed")
+    if op == "prune":
+        return True, ""
+    if op in ("add", "remove"):
+        letters = "fB" if op == "add" else "f"
+        for a in wt:
+            if _prefix_flag(a, "--force", 3) or any(ch in _short_letters(a) for ch in letters):
+                return False, "git worktree %s with force (-f, --force%s) is not allowed" % (op, ", -B" if op == "add" else "")
+        return True, ""
+    return False, "only git worktree add, list, prune and remove are allowed"
+
+
+def _main_branch(rest, where):
+    """Main may list and create branches and delete them with -d. -D, -f, -M, -C and --force are refused. A rename
+    (-m) or a delete (-d) may not name main or master, and renaming the current branch needs it to be known and not main."""
+    delete = rename = False
+    names = []
+    for a in rest:
+        if a == "--":
+            continue
+        if a.startswith("--"):
+            if _prefix_flag(a, "--force", 3):
+                return False, "git branch --force is not allowed"
+            if _prefix_flag(a, "--delete", 3):
+                delete = True
+            elif _prefix_flag(a, "--move", 3):
+                rename = True
+            continue
+        if a.startswith("-") and a != "-":
+            if any(ch in "fDMC" for ch in a[1:]):
+                return False, "git branch %s (force, -D, -M or -C) is not allowed" % a
+            delete = delete or "d" in a[1:]
+            rename = rename or "m" in a[1:]
+            continue
+        names.append(a)
+    if delete or rename:
+        for n in names:
+            if n.rsplit("/", 1)[-1] in MAIN_BRANCHES:
+                return False, "git branch -d or -m may not touch %s" % n
+        if rename and len(names) < 2:
+            current = _current_branch(where)
+            if current is None or current in MAIN_BRANCHES:
+                return False, "git branch -m of the current branch (%s) may not rename main or master" % (current or "unknown")
+    return True, ""
+
+
+PUSH_DENY_LONG = ("--all", "--mirror", "--delete", "--prune", "--force", "--force-with-lease", "--force-if-includes",
+                  "--repo", "--receive-pack")
+
+
+def _main_push(rest, where):
+    """Main's push: never forced, deleting, mirror, all, prune or --repo, and never to main or master. With no
+    refspec git pushes the current branch, so that branch must be known and not main or master. Ref names are
+    compared after refs/ and heads/ are stripped (_is_main_ref)."""
+    pos = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-o", "--push-option"):  # takes a value
+            i += 2
+            continue
+        if a.startswith("--"):
+            if any(_prefix_flag(a, full, 3) for full in PUSH_DENY_LONG):
+                return False, "git push %s is not allowed (forced, deleting, mirror, all, prune or --repo)" % a
+        elif a.startswith("-") and a != "-":
+            if any(ch in "fd" for ch in a[1:]):
+                return False, "git push %s (force or delete) is not allowed" % a
+        else:
+            pos.append(a)
+        i += 1
+    refspecs = pos[1:]
+    if not refspecs:
+        current = _current_branch(where)
+        if current is None or current in MAIN_BRANCHES:
+            return False, "git push with no refspec pushes the current branch, which is %s" % (current or "unknown")
+        return True, ""
+    for r in refspecs:
+        if r == "" or r.startswith(("+", ":")):
+            return False, "git push refspec %s is forced, deletes or matches branches" % r
+        if ":" in r:
+            src, dst = r.split(":", 1)
+            if dst == "":
+                return False, "git push refspec %s has an empty destination" % r
+        else:
+            src, dst = r, r
+            if src in ("HEAD", "@"):
+                dst = _current_branch(where)
+                if dst is None:
+                    return False, "git push HEAD with an unknown branch"
+        if "*" in dst:
+            return False, "git push refspec %s has a wildcard destination" % r
+        if _is_main_ref(dst) or dst in ("HEAD", "@"):
+            return False, "git push to %s is not allowed (main and master are never pushed)" % dst
+    return True, ""
+
+
+def _git_main(args, cwd=None):
+    """Main's git, decided by a denylist. Reads, fetch (with its refspec checks), worktree add/list/prune/remove
+    (no force), branch (no force; no delete or rename of main/master), push (never forced, deleting or to
+    main/master), stash list and remote [-v] are allowed. The GIT_MAIN_DENY subcommands and any unrecognised
+    subcommand (it may be an alias) are refused. Global option tricks are refused as for every git call."""
+    parsed, why = _git_split(args)
+    if parsed is None:
+        return False, why
+    sub, rest, cdir = parsed
+    where = os.path.join(cwd or os.getcwd(), cdir) if cdir else (cwd or os.getcwd())
+    if sub in GIT_MAIN_DENY:
+        return False, "git %s changes files, the index or refs, which main may not run" % sub
+    if sub in GIT_ALWAYS:
+        return _git(args)
+    if sub == "worktree":
+        return _main_worktree(rest)
+    if sub == "branch":
+        return _main_branch(rest, where)
+    if sub == "push":
+        return _main_push(rest, where)
+    if sub == "stash":
+        return (True, "") if rest[:1] == ["list"] else (False, "only git stash list is allowed for main")
+    if sub == "remote":
+        return (True, "") if rest in ([], ["-v"]) else (False, "only git remote [-v] is allowed for main")
+    return False, "git %s is not on main's list (an unrecognised subcommand may be an alias)" % sub
 
 
 def _curl(args):
@@ -914,10 +1124,10 @@ def env_exempt():
     return False
 
 
-# Subagents whose payload agent_type matches one of these globs are reviewers: they get the main
-# agent's read-only rules (plus `cd <path> &&`). Same globs as REVIEWER_GLOBS in agent-budget.py.
-REVIEWER_GLOBS = ("pr-reviewer-*", "opus-reviewer", "diagnoser-*")
-REVIEWER_READ_ONLY = "Reviewer and diagnoser agents are read-only: report findings, never edit/commit/push."
+# The subagent type `reviewer` (PR review and failure diagnosis) gets the read-only reviewer rules
+# (plus `cd <path> &&`). Every other agent_type, including `executor`, is not a reviewer.
+REVIEWER_TYPE = "reviewer"
+REVIEWER_READ_ONLY = "The reviewer agent is read-only: report findings, never edit/commit/push."
 # A leading `cd <path>` (plain, or followed by `&&`). The path is one bare word or one quoted
 # word; quotes, $, backticks, braces and shell operators are excluded so the match stays simple.
 # Reviewers only: plain `gh pr view|diff|checks` with bare words and options (no quotes, pipes or redirects).
@@ -926,8 +1136,8 @@ _CD_PREFIX = re.compile(r"""\s*cd\s+('[^']*'|"[^"$`]*"|[^\s;&|<>$`{}'"\\]+)\s*(?
 
 
 def is_reviewer(agent_type):
-    """True when a subagent's agent_type names a PR reviewer or diagnoser ('opus-reviewer', 'pr-reviewer-*', 'diagnoser-*')."""
-    return isinstance(agent_type, str) and any(fnmatch.fnmatchcase(agent_type, g) for g in REVIEWER_GLOBS)
+    """True only when a subagent's agent_type is exactly 'reviewer' (the reviewer also diagnoses failures)."""
+    return agent_type == REVIEWER_TYPE
 
 
 def strip_reviewer_cd(cmd):
@@ -1413,55 +1623,208 @@ def _ps_targets(name, args):
 
 
 def _git_denial(args, cwd, shown):
-    """Main's git is origin's read-only git (_git): every other subcommand, option or --output is denied."""
-    ok, why = _git(args)
+    """Main's git: the denylist in _git_main (reads, fetch, worktree add/remove/prune, branch, push and more are
+    allowed; checkout, commit, forced or main-targeted pushes and unrecognised subcommands are denied)."""
+    ok, why = _git_main(args, cwd)
     if ok:
         return None
-    return "rule 6 (git): %s. Main may run only read-only git (%s)" % (why, shown)
+    return "rule 6 (git): %s (%s)" % (why, shown)
 
 
-GIST_READ = ("view", "list")  # gh gist view / list: the only gh addition for main
+GH_MAIN_TOP = {"pr", "issue", "run", "repo", "release", "workflow", "gist", "api", "search", "status", "label",
+               "browse", "alias", "extension", "cache", "project", "ruleset", "variable", "help", "version"}
+GH_MAIN_DENY_WORDS = {"pr": {"merge", "checkout", "co"}, "repo": {"delete", "sync"}, "alias": {"set", "import"},
+                      "extension": {"install", "exec"}}
+
+
+GH_API_SHORT_VALUE = {"F": "--field", "f": "--raw-field", "H": "--header", "X": "--method", "q": "--jq",
+                      "t": "--template", "p": "--preview"}  # pflag short flags that take a value
+GH_API_LONG_VALUE = {"--method", "--field", "--raw-field", "--input", "--header", "--jq", "--template", "--preview",
+                     "--hostname", "--cache"}
+GH_API_LONG_BOOL = {"--include", "--paginate", "--slurp", "--silent", "--verbose"}
+
+
+def _gh_api_parse(args):
+    """Parse the argv after `gh api` like pflag: (positionals, options), options a list of (long name, value or
+    None). A value flag takes the rest of a short token (a leading = is stripped) or else the next token. -i is
+    --include. Returns None for any option it does not know (the caller denies)."""
+    pos, opts = [], []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            pos += args[i:]
+            break
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if name in GH_API_LONG_VALUE:
+                if not eq:
+                    if i >= len(args):
+                        return None
+                    val = args[i]
+                    i += 1
+                opts.append((name, val))
+            elif name in GH_API_LONG_BOOL and not eq:
+                opts.append((name, None))
+            else:
+                return None
+        elif a.startswith("-") and a != "-":
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch in GH_API_SHORT_VALUE:
+                    rest = a[j + 1:]
+                    if rest.startswith("="):
+                        val = rest[1:]
+                    elif rest:
+                        val = rest
+                    else:
+                        if i >= len(args):
+                            return None
+                        val = args[i]
+                        i += 1
+                    opts.append((GH_API_SHORT_VALUE[ch], val))
+                    break
+                if ch == "i":
+                    opts.append(("--include", None))
+                    j += 1
+                    continue
+                return None
+        else:
+            pos.append(a)
+    return pos, opts
+
+
+def _gh_graphql_main(opts):
+    """gh api graphql for main: an inline query= field only, no body file (--input, or @file in -F), GET or POST,
+    and a query that is not a mutation (no `mutation` word, no leading $, no backtick, no $( )."""
+    if any(n == "--input" for n, _ in opts):
+        return False, "gh api graphql --input (a body file) is not allowed for main"
+    queries = []
+    for n, v in opts:
+        if n in ("--field", "--raw-field"):
+            key, _, part = v.partition("=")
+            if n == "--field" and part.startswith("@"):
+                return False, "gh api graphql reads a file (-F @file) and is not allowed for main"
+            if key == "query" and "=" in v:
+                queries.append(part)
+        elif n == "--method" and v.upper() not in ("GET", "POST"):
+            return False, "gh api graphql %s is not allowed for main (GET or POST only)" % v
+    if not queries:
+        return False, "gh api graphql needs an inline query= field"
+    for q in queries:
+        if "mutation" in q.lower() or q.lstrip().startswith("$") or "`" in q or "$(" in q:
+            return False, "gh api graphql query is a mutation or dynamic, not allowed for main"
+    return True, ""
+
+
+def _gh_api_main(args):
+    """gh api is read-only for main: GET and HEAD, and graphql only as an inline query (_gh_graphql_main). Any
+    option the parser does not know is refused, and so is a method-override header. Fields or --input with no
+    explicit method make gh POST, so they are refused too."""
+    if any("mergepullrequest" in a.lower() for a in args):
+        return False, "gh api graphql mergePullRequest is not allowed"
+    parsed = _gh_api_parse(args[1:])
+    if parsed is None:
+        return False, "gh api option not recognised (main's gh api is read-only)"
+    pos, opts = parsed
+    if len(pos) != 1:
+        return False, "gh api needs exactly one endpoint"
+    for n, v in opts:
+        if n == "--header" and "method-override" in (v or "").lower():
+            return False, "gh api method-override header is not allowed"
+    if pos[0].lstrip("/") == "graphql":
+        return _gh_graphql_main(opts)
+    methods = [(v or "") for n, v in opts if n == "--method"]
+    for m in methods:
+        if m.upper() not in ("GET", "HEAD"):
+            return False, "gh api %s is not allowed for main (GET and HEAD only)" % m
+    body = any(n in ("--field", "--raw-field", "--input") for n, _ in opts)
+    if body and not methods:
+        return False, "gh api with fields or --input sends a POST, which main may not run"
+    return True, ""
+
+
+def _gh_main(args):
+    """Main's gh, decided by a denylist: unrecognised top-level commands (they may be aliases or extensions) are
+    refused, and so are the api forms in _gh_api_main. Any later word that is a GH_MAIN_DENY_WORDS entry for the
+    top command is refused wherever it sits, so flag values cannot push the subcommand out of the check."""
+    if args in (["--version"], ["--help"], ["-h"]):
+        return True, ""
+    if not args:
+        return False, "gh needs a command"
+    top = args[0]
+    if top.startswith("-"):
+        return False, "gh %s: the command must come first (no global flags for main)" % top
+    if top not in GH_MAIN_TOP:
+        return False, "gh %s is not a known main-session command (it may be an alias or extension)" % top
+    if top == "api":
+        return _gh_api_main(args)
+    deny_words = GH_MAIN_DENY_WORDS.get(top, set())
+    for a in args[1:]:
+        if not a.startswith("-") and a in deny_words:
+            return False, "gh %s %s is not allowed for main" % (top, a)
+    return True, ""
 
 
 def _gh_denial(args, shown):
-    """Main's gh is origin's read-only gh (_gh) plus gh gist view|list."""
-    ok, why = _gh(args)
-    if ok or (len(args) >= 2 and args[0] == "gist" and args[1] in GIST_READ):
+    """Main's gh: the denylist in _gh_main."""
+    ok, why = _gh_main(args)
+    if ok:
         return None
-    return "rule 7 (gh): %s. Main may run only read-only gh (%s)" % (why, shown)
+    return "rule 7 (gh): %s (%s)" % (why, shown)
 
 
 GITGH_CALL = re.compile(r"""(?:^|["'`(\[;&|]|\b(?:then|do|exec|sudo|env|xargs)\s)\s*(?:[\w./-]*/)?(git|gh)\b([^\n;&|`]*)""",
                         re.M)
 
 
-def _gitgh_text_denial(text):
-    """A script's git/gh calls, found where a command can start, must pass the same validators as a command line."""
+def _gitgh_text_denial(text, cwd=None):
+    """A script's git/gh calls, found where a command can start, get the same main-session decision as a command
+    line (_git_main, _gh_main), judged in the cwd the script runs in."""
     for m in GITGH_CALL.finditer(text):
         toks = [t for t in re.split(r"[\s\"',\[\]()]+", m.group(2)) if t]
         if not toks:
             continue
-        ok, why = _git(toks) if m.group(1) == "git" else _gh_denial_ok(toks)
+        ok, why = _git_main(toks, cwd) if m.group(1) == "git" else _gh_main(toks)
         if not ok:
             return "rule 9 (script): %s %s. A script run by main may not run it (%s)" % (m.group(1), " ".join(toks), why)
     return None
 
 
-def _gh_denial_ok(args):
-    return (True, "") if _gh_denial(args, "") is None else (False, "not a read-only gh call")
+PROGRAM_FLAGS = ("--pre", "--compress-program")  # rg --pre PROG and sort --compress-program PROG execute PROG
+
+
+def _run_targets(name, words, args):
+    """The file operands a command may run, whose text main scans for git/gh calls: words[0] when it is a path
+    (./x.sh, /abs/x.sh), and every non-option operand unless the command is a pure reader (SIMPLE_CMDS: cat, diff,
+    grep, cmp, tree, ...) that runs nothing. Interpreters and other runners (bash -x x.sh, python3 -I x.py, node a.js,
+    bun x.ts) keep their operands in scope: their option words can hide which operand is the script. A program
+    named by rg --pre or sort --compress-program (also as --flag=PROG or an unambiguous prefix) is a target too."""
+    targets = [words[0]] if "/" in words[0] or "\\" in words[0] else []
+    if name not in SIMPLE_CMDS:
+        targets += [a for a in args if a and not a.startswith("-")]
+    for i, a in enumerate(args):
+        name_part, eq, value = a.partition("=")
+        if any(_prefix_flag(name_part, full, 5) for full in PROGRAM_FLAGS):
+            if eq:
+                targets.append(value)
+            elif i + 1 < len(args):
+                targets.append(args[i + 1])
+    return targets
 
 
 def _gitgh_in_run(name, words, args, body, cwd):
     """Scans inline code, heredoc bodies and small script files that main runs for git/gh calls."""
     texts = [t for t in (body, _flag_arg(args, INLINE_FLAGS)) if t]
-    targets = [words[0]] + list(args)
-    for t in targets:
-        p = _resolve(t, cwd) if t and not t.startswith("-") else None
-        if p and os.path.isfile(p) and os.path.getsize(p) <= 262144:
+    for t in _run_targets(name, words, args):
+        p = _resolve(t, cwd)
+        if os.path.isfile(p) and os.path.getsize(p) <= 262144:
             with open(p, "rb") as fh:
                 texts.append(fh.read().decode("utf-8", "replace"))
     for text in texts:
-        why = _gitgh_text_denial(text)
+        why = _gitgh_text_denial(text, cwd)
         if why:
             return why
     return None
@@ -1747,6 +2110,8 @@ def _rule_denial(words, cwd, c, depth, fed=False, moved=False):
             if hit:
                 return _why2(shown, t, hit)
         return None
+    if name == "tree" and any(_bad_option(name, a) for a in args):  # tree -o and -R write files; the policy has no target
+        return "rule 2 (banned flag): %s writes a file (tree -o, -R)" % shown
     body = c.get("heredoc")
     why = _gitgh_in_run(name, words, args, body, cwd)
     if why:

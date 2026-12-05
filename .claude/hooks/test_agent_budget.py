@@ -30,7 +30,7 @@ class T(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
-    def pre(self, agent_id="a1", agent_type="kreeva-osh", tool="Bash", sid="sA", env=None, omit_agent_id=False):
+    def pre(self, agent_id="a1", agent_type="executor", tool="Bash", sid="sA", env=None, omit_agent_id=False):
         p = {"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": tool,
              "tool_input": {"command": "ls"}, "tool_use_id": "toolu_x", "cwd": self.root,
              "agent_type": agent_type}
@@ -38,7 +38,7 @@ class T(unittest.TestCase):
             p["agent_id"] = agent_id
         return self._run(json.dumps(p), env)
 
-    def seed(self, agent_id, count, agent_type="kreeva-osh", sid="sA", warned=False):
+    def seed(self, agent_id, count, agent_type="executor", sid="sA", warned=False):
         os.makedirs(self.state, exist_ok=True)
         with open(os.path.join(self.state, sid + ".json"), "w", encoding="utf-8") as f:
             json.dump({agent_id: {"agent_type": agent_type, "count": count, "first_ts": 1.0,
@@ -70,7 +70,7 @@ class T(unittest.TestCase):
         st = self.state_of()
         self.assertEqual(st["A"]["count"], 2)
         self.assertEqual(st["B"]["count"], 1)
-        self.assertEqual(st["A"]["agent_type"], "kreeva-osh")
+        self.assertEqual(st["A"]["agent_type"], "executor")
         self.assertEqual(st["B"]["agent_type"], "other")
         self.assertEqual(st["A"]["last_tool"], "Read")
         self.assertIs(st["A"]["warned"], False)
@@ -120,27 +120,32 @@ class T(unittest.TestCase):
         self.assertTrue(reason(r4).startswith("Tool-call budget exhausted"))
         self.assertEqual(self.state_of()["a1"]["count"], 4)
 
-    # 6
-    def test_06_reviewer_types_get_lower_limits(self):
-        for agent_type in ("pr-reviewer-1", "opus-reviewer"):
-            self.seed("R", 79, agent_type=agent_type, sid="s-" + agent_type)
-            r = self.pre("R", agent_type=agent_type, sid="s-" + agent_type)
-            self.assertEqual(reason(r), "Tool-call budget: 80 of 110 calls used. Wrap up now: commit what works, "
-                                        "then send your final report (what is done, what is not, blockers). "
-                                        "Further calls are allowed until 110.", agent_type)
+    # 6: the reviewer type (review and diagnose runs alike) gets 80/110
+    def test_06_reviewer_type_gets_lower_limits(self):
+        self.seed("R", 79, agent_type="reviewer", sid="s-reviewer")
+        r = self.pre("R", agent_type="reviewer", sid="s-reviewer")
+        self.assertEqual(reason(r), "Tool-call budget: 80 of 110 calls used. Wrap up now: commit what works, "
+                                    "then send your final report (what is done, what is not, blockers). "
+                                    "Further calls are allowed until 110.")
+        self.seed("R", 110, agent_type="reviewer", sid="s-reviewer", warned=True)
+        self.assertTrue(reason(self.pre("R", agent_type="reviewer", sid="s-reviewer"))
+                        .startswith("Tool-call budget exhausted (110 calls)"))
 
-    def test_06c_diagnoser_types_get_40_and_60(self):
-        self.seed("D", 39, agent_type="diagnoser-1", sid="sD")
-        self.assertEqual(reason(self.pre("D", agent_type="diagnoser-1", sid="sD")),
-                         "Tool-call budget: 40 of 60 calls used. Wrap up now: commit what works, "
-                         "then send your final report (what is done, what is not, blockers). "
-                         "Further calls are allowed until 60.")
-        self.assertEqual(self.pre("D", agent_type="diagnoser-1", sid="sD").stdout, "")  # 41: allowed after the soft warning
-        self.seed("D", 60, agent_type="diagnoser-1", sid="sD", warned=True)
-        self.assertTrue(reason(self.pre("D", agent_type="diagnoser-1", sid="sD"))
-                        .startswith("Tool-call budget exhausted (60 calls)"))
+    # 6b: the executor type keeps the default limits
+    def test_06b_executor_type_gets_default_limits(self):
+        self.seed("X", 79, agent_type="executor", sid="sX")
+        self.assertEqual(self.pre("X", agent_type="executor", sid="sX").stdout, "")  # 80: no warning
+        self.seed("X", 149, agent_type="executor", sid="sX")
+        self.assertIn("Tool-call budget: 150 of 200", reason(self.pre("X", agent_type="executor", sid="sX")))
 
-    def test_06b_other_types_keep_default_limits(self):
+    # 6c: the retired per-agent type names no longer have their own limits
+    def test_06c_retired_type_names_get_default_limits(self):
+        self.seed("P", 79, agent_type="pr-reviewer-1", sid="sP")
+        self.assertEqual(self.pre("P", agent_type="pr-reviewer-1", sid="sP").stdout, "")  # 80: no warning
+        self.seed("Q", 149, agent_type="diagnoser-1", sid="sQ")
+        self.assertIn("Tool-call budget: 150 of 200", reason(self.pre("Q", agent_type="diagnoser-1", sid="sQ")))
+
+    def test_06d_other_types_keep_default_limits(self):
         self.seed("G", 79, agent_type="general-purpose")
         self.assertEqual(self.pre("G", agent_type="general-purpose").stdout, "")  # 80: no warning
         self.seed("H", 149, agent_type="general-purpose", sid="sB")
@@ -152,7 +157,7 @@ class T(unittest.TestCase):
         self.assertEqual(self.pre(env=env).stdout, "")
         self.assertIn("Tool-call budget: 2 of 3", reason(self.pre(env=env)))
         # env also beats the reviewer defaults
-        r = self.pre("R", agent_type="pr-reviewer-1", sid="sR", env={"AGENT_BUDGET_SOFT": "1", "AGENT_BUDGET_HARD": "2"})
+        r = self.pre("R", agent_type="reviewer", sid="sR", env={"AGENT_BUDGET_SOFT": "1", "AGENT_BUDGET_HARD": "2"})
         self.assertIn("Tool-call budget: 1 of 2", reason(r))
 
     def test_07b_env_beats_harness_config(self):
@@ -170,8 +175,8 @@ class T(unittest.TestCase):
             json.dump({"agent_budget": {"default": {"soft": 4, "hard": 6},
                                         "types": {"exec-*": {"soft": 2, "hard": 3}}}}, f)
         env = {"CLAUDE_HARNESS_CONFIG": cfg}
-        self.assertEqual(self.pre("E", agent_type="exec-kreeva", env=env).stdout, "")
-        self.assertIn("Tool-call budget: 2 of 3", reason(self.pre("E", agent_type="exec-kreeva", env=env)))
+        self.assertEqual(self.pre("E", agent_type="exec-alpha", env=env).stdout, "")
+        self.assertIn("Tool-call budget: 2 of 3", reason(self.pre("E", agent_type="exec-alpha", env=env)))
         for _ in range(3):
             self.assertEqual(self.pre("O", agent_type="other", env=env).stdout, "")
         self.assertIn("Tool-call budget: 4 of 6", reason(self.pre("O", agent_type="other", env=env)))
@@ -179,11 +184,11 @@ class T(unittest.TestCase):
     def test_08b_harness_config_types_beat_builtin_reviewer_limits(self):
         cfg = os.path.join(self.root, "h.json")
         with open(cfg, "w", encoding="utf-8") as f:
-            json.dump({"agent_budget": {"types": {"pr-reviewer-*": {"soft": 3, "hard": 5}}}}, f)
+            json.dump({"agent_budget": {"types": {"rev*": {"soft": 3, "hard": 5}}}}, f)
         env = {"CLAUDE_HARNESS_CONFIG": cfg}
-        self.pre("R", agent_type="pr-reviewer-2", env=env)
-        self.pre("R", agent_type="pr-reviewer-2", env=env)
-        self.assertIn("Tool-call budget: 3 of 5", reason(self.pre("R", agent_type="pr-reviewer-2", env=env)))
+        self.pre("R", agent_type="reviewer", env=env)
+        self.pre("R", agent_type="reviewer", env=env)
+        self.assertIn("Tool-call budget: 3 of 5", reason(self.pre("R", agent_type="reviewer", env=env)))
 
     def test_08c_malformed_harness_config_ignored(self):
         cfg = os.path.join(self.root, "h.json")

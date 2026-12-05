@@ -3,6 +3,10 @@ from pathlib import Path
 
 HOOK = str(Path(__file__).resolve().parent / "diagnose-record.py")  # the worktree copy
 TS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+DIAGNOSE_PROMPT = "MODE: diagnose\n\nFind the root cause of the failing parser test."
+REVIEW_PROMPT = "MODE: review\n\nReview PR acme/widget#42 at the given head."
+INTRO = ('You are Priya Sharma, the engineer assigned to this task. Start your final report with '
+         '"Priya Sharma here:".\n\n')
 
 
 def good_spec(verdict="DIAGNOSIS-VERDICT: SPEC"):
@@ -25,6 +29,10 @@ def assistant_text(text):
                                              "content": [{"type": "text", "text": text}]}}
 
 
+def user_text(text):
+    return {"type": "user", "message": {"role": "user", "content": text}}
+
+
 def code_block(n):
     return "```python\n" + "\n".join("x = %d" % i for i in range(n)) + "\n```"
 
@@ -34,6 +42,7 @@ class T(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.log = os.path.join(self.root, "diagnose-record.log")
         self.diagnoses = os.path.join(self.root, "state", "diagnoses.jsonl")
+        self.tg_dir = os.path.join(self.root, "task-gate")  # empty unless a test writes state
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -45,13 +54,34 @@ class T(unittest.TestCase):
         e = dict(os.environ)
         e["DIAGNOSE_RECORD_LOG"] = self.log
         e["DIAGNOSES_LOG"] = self.diagnoses
+        e["TASK_GATE_STATE_DIR"] = self.tg_dir  # isolated from the live task-gate state
         r = subprocess.run([sys.executable, "-I", HOOK], input=raw, capture_output=True, env=e)
         self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
         return r.stdout.decode("utf-8")
 
+    def transcript(self, prompt, reply=None):
+        """Agent transcript with one user prompt and, when given, one assistant reply."""
+        path = os.path.join(self.root, "agent.jsonl")
+        entries = [user_text(prompt)] + ([assistant_text(reply)] if reply is not None else [])
+        with open(path, "w", encoding="utf-8") as f:
+            for e in entries:
+                f.write(json.dumps(e) + "\n")
+        return path
+
+    def task_gate_state(self, agent_id, metadata, sid="sess-1"):
+        """A task-gate state file whose one task carries agent_id and metadata."""
+        os.makedirs(self.tg_dir, exist_ok=True)
+        with open(os.path.join(self.tg_dir, sid + ".json"), "w", encoding="utf-8") as f:
+            json.dump({"_agents": {}, "3": {"status": "in_progress", "agent_id": agent_id,
+                                            "metadata": metadata}}, f)
+
     def hook(self, **fields):
-        p = {"hook_event_name": "SubagentStop", "agent_type": "diagnoser-1",
+        """A reviewer SubagentStop payload. Unless given, its transcript opens with MODE: diagnose
+        (a diagnose run by the brief route)."""
+        p = {"hook_event_name": "SubagentStop", "agent_type": "reviewer",
              "agent_id": "agent-1", "session_id": "sess-1", "stop_hook_active": False}
+        if "agent_transcript_path" not in fields:
+            p["agent_transcript_path"] = self.transcript(DIAGNOSE_PROMPT)
         p.update(fields)
         return self._run(json.dumps(p))
 
@@ -72,9 +102,9 @@ class T(unittest.TestCase):
         self.assertEqual(decision["decision"], "block")
         return decision["reason"]
 
-    # non-diagnoser is ignored, even with a bad report
-    def test_01_non_diagnoser_ignored(self):
-        out = self.hook(agent_type="pr-reviewer-2", last_assistant_message="no headings at all")
+    # non-reviewer is ignored, even with a bad report
+    def test_01_non_reviewer_ignored(self):
+        out = self.hook(agent_type="executor", last_assistant_message="no headings at all")
         self.assertEqual(out, "")
         self.assertEqual(self.records(), [])
         self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
@@ -85,6 +115,15 @@ class T(unittest.TestCase):
         self.assertEqual(self.records(), [])
         self.assertFalse(os.path.exists(self.log) and any(
             x["outcome"] != "ignored" for x in self.log_lines()))
+
+    # a reviewer's review run is not a diagnosis, even when its report would fail the format
+    def test_01c_reviewer_review_run_ignored(self):
+        p = {"agent_transcript_path": self.transcript(REVIEW_PROMPT),
+             "last_assistant_message": "Looks fine.\nREVIEW-VERDICT: APPROVE acme/widget#42@"
+                                       + "a" * 40}
+        self.assertEqual(self.hook(**p), "")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
 
     # good spec passes and logs one line
     def test_02_good_spec_passes_and_logs(self):
@@ -99,7 +138,7 @@ class T(unittest.TestCase):
         self.assertRegex(rec["ts"], TS)
         self.assertEqual(rec["session_id"], "sess-1")
         self.assertEqual(rec["agent_id"], "agent-1")
-        self.assertEqual(rec["agent_type"], "diagnoser-1")
+        self.assertEqual(rec["agent_type"], "reviewer")
         self.assertEqual(rec["verdict"], "SPEC")
         self.assertEqual(rec["chars"], len(good_spec()))
         self.assertEqual(self.log_lines()[-1]["outcome"], "recorded")
@@ -109,13 +148,50 @@ class T(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertEqual(self.records()[0]["verdict"], "NEEDS-USER")
 
-    def test_02c_transcript_fallback(self):
-        path = os.path.join(self.root, "agent.jsonl")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "diagnose"}}) + "\n")
-            f.write(json.dumps(assistant_text(good_spec())) + "\n")
+    # the three detection routes: each makes a reviewer run a diagnose run that this hook enforces
+    def test_02c_route_brief_transcript_fallback(self):
+        path = self.transcript(DIAGNOSE_PROMPT, reply=good_spec())
         self.assertEqual(self.hook(agent_transcript_path=path), "")
         self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.log_lines()[-1]["outcome"], "recorded")
+
+    def test_02d_route_brief_after_naming_intro(self):
+        path = self.transcript(INTRO + DIAGNOSE_PROMPT, reply=good_spec())
+        self.assertEqual(self.hook(agent_transcript_path=path), "")
+        self.assertEqual(len(self.records()), 1)
+
+    def test_02e_route_task_gate_diagnose_task(self):
+        self.task_gate_state("agent-1", {"diagnoses": "2"})
+        path = self.transcript("Check the parser.")  # no MODE line: only the task-gate route applies
+        out = self.hook(agent_transcript_path=path, last_assistant_message="## Root cause\nno verdict")
+        reason = self.block_reason(out)
+        self.assertIn("last non-empty line", reason)
+        self.assertEqual(self.log_lines()[-1]["outcome"], "blocked")
+
+    def test_02f_route_verdict_line_in_output(self):
+        path = self.transcript("Check the parser.")
+        self.assertEqual(self.hook(agent_transcript_path=path, last_assistant_message=good_spec()), "")
+        self.assertEqual(len(self.records()), 1)
+
+    def test_02g_task_gate_entry_for_another_agent_is_not_a_diagnosis(self):
+        self.task_gate_state("agent-other", {"diagnoses": "2"})
+        path = self.transcript("Check the parser.")
+        out = self.hook(agent_transcript_path=path, last_assistant_message="## Root cause\nno verdict")
+        self.assertEqual(out, "")
+        self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
+
+    def test_02h_task_gate_entry_without_diagnoses_is_not_a_diagnosis(self):
+        self.task_gate_state("agent-1", {"escalate_reason": "x"})
+        path = self.transcript("Check the parser.")
+        self.assertEqual(self.hook(agent_transcript_path=path, last_assistant_message="## Root cause\nno verdict"), "")
+        self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
+
+    def test_02i_review_verdict_with_diagnose_text_stays_a_review_run(self):
+        path = self.transcript("Check the parser.")
+        text = good_spec() + "\nREVIEW-VERDICT: APPROVE acme/widget#42@" + "a" * 40
+        self.assertEqual(self.hook(agent_transcript_path=path, last_assistant_message=text), "")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
 
     # missing heading blocks
     def test_03_missing_heading_blocks(self):

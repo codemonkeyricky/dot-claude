@@ -13,6 +13,10 @@ def verdict_text(verdict="APPROVE", repo="Acme/Widget", pr=42, sha=SHA):
     return "Looks fine.\nREVIEW-VERDICT: %s %s#%d@%s" % (verdict, repo, pr, sha)
 
 
+DIAG_SPEC = "\n".join(["## Root cause", "Drops a token.", "", "## Fix spec", "Keep it.", "",
+                       "## Checks", "- pytest -q", "", "DIAGNOSIS-VERDICT: SPEC"])
+
+
 def assistant_text(text):
     return {"type": "assistant", "message": {"role": "assistant",
                                              "content": [{"type": "text", "text": text}]}}
@@ -23,6 +27,7 @@ class T(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.log = os.path.join(self.root, "review-record.log")
         self.prlog = os.path.join(self.root, "state", "pr-reviews.jsonl")
+        self.tg_dir = os.path.join(self.root, "task-gate")  # empty unless a test writes state
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -34,15 +39,23 @@ class T(unittest.TestCase):
         e = dict(os.environ)
         e["REVIEW_RECORD_LOG"] = self.log
         e["PR_REVIEWS_LOG"] = self.prlog
+        e["TASK_GATE_STATE_DIR"] = self.tg_dir  # isolated from the live task-gate state
         r = subprocess.run([sys.executable, "-I", HOOK], input=raw, capture_output=True, env=e)
         self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
         return r.stdout.decode("utf-8")
 
     def hook(self, **fields):
-        p = {"hook_event_name": "SubagentStop", "agent_type": "pr-reviewer-2",
+        p = {"hook_event_name": "SubagentStop", "agent_type": "reviewer",
              "agent_id": "agent-1", "session_id": "sess-1", "stop_hook_active": False}
         p.update(fields)
         return self._run(json.dumps(p))
+
+    def task_gate_state(self, agent_id, metadata, sid="sess-1"):
+        """A task-gate state file whose one task carries agent_id and metadata."""
+        os.makedirs(self.tg_dir, exist_ok=True)
+        with open(os.path.join(self.tg_dir, sid + ".json"), "w", encoding="utf-8") as f:
+            json.dump({"_agents": {}, "3": {"status": "in_progress", "agent_id": agent_id,
+                                            "metadata": metadata}}, f)
 
     def records(self):
         if not os.path.exists(self.prlog):
@@ -75,7 +88,7 @@ class T(unittest.TestCase):
         self.assertEqual(rec["pr"], 42)
         self.assertEqual(rec["sha"], SHA_LOWER)
         self.assertEqual(rec["verdict"], "APPROVE")
-        self.assertEqual(rec["agent_type"], "pr-reviewer-2")
+        self.assertEqual(rec["agent_type"], "reviewer")
         self.assertEqual(rec["agent_id"], "agent-1")
         self.assertEqual(rec["session_id"], "sess-1")
         self.assertRegex(rec["ts"], TS)
@@ -115,7 +128,7 @@ class T(unittest.TestCase):
 
     # 4
     def test_04_non_reviewer_ignored(self):
-        out = self.hook(agent_type="kreeva-osh", last_assistant_message=verdict_text("APPROVE"))
+        out = self.hook(agent_type="executor", last_assistant_message=verdict_text("APPROVE"))
         self.assertEqual(out, "")
         self.assertEqual(self.records(), [])
         self.assertEqual(self.log_lines()[-1]["outcome"], "ignored")
@@ -126,12 +139,60 @@ class T(unittest.TestCase):
         self.assertEqual(self.records(), [])
 
     # 5
-    def test_05_opus_reviewer_and_pr_reviewer_both_accepted(self):
-        self.assertEqual(self.hook(agent_type="opus-reviewer", last_assistant_message=verdict_text("APPROVE", pr=1)), "")
-        self.assertEqual(self.hook(agent_type="pr-reviewer-2", last_assistant_message=verdict_text("APPROVE", pr=2)), "")
+    def test_05_reviewer_type_records_each_review_run(self):
+        self.assertEqual(self.hook(agent_type="reviewer", last_assistant_message=verdict_text("APPROVE", pr=1)), "")
+        self.assertEqual(self.hook(agent_type="reviewer", last_assistant_message=verdict_text("APPROVE", pr=2)), "")
         recs = self.records()
-        self.assertEqual([r["agent_type"] for r in recs], ["opus-reviewer", "pr-reviewer-2"])
+        self.assertEqual([r["agent_type"] for r in recs], ["reviewer", "reviewer"])
         self.assertEqual([r["pr"] for r in recs], [1, 2])
+
+    # the old per-agent type names are not reviewers any more
+    def test_05a_retired_type_names_ignored(self):
+        for t in ("pr-reviewer-2", "opus-reviewer", "diagnoser-1"):
+            self.assertEqual(self.hook(agent_type=t, last_assistant_message=verdict_text("APPROVE")), "", t)
+        self.assertEqual(self.records(), [])
+
+    def test_05b_review_run_by_brief_is_reviewed(self):
+        path = self.transcript([{"type": "user", "message": {"role": "user", "content": "MODE: review\n\nReview it."}}])
+        out = self.hook(agent_transcript_path=path, last_assistant_message=verdict_text("APPROVE"))
+        self.assertEqual(out, "")
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.log_lines()[-1]["outcome"], "recorded")
+
+    # a diagnose run is ignored here (diagnose-record.py enforces it), by each detection route
+    def test_05c_diagnose_run_by_brief_ignored(self):
+        path = self.transcript([{"type": "user", "message": {"role": "user", "content": "MODE: diagnose\n\nWhy?"}}])
+        out = self.hook(agent_transcript_path=path, last_assistant_message=DIAG_SPEC)
+        self.assertEqual(out, "")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "diagnose")
+
+    def test_05d_diagnose_run_by_naming_intro_ignored(self):
+        intro = ('You are Priya Sharma, the engineer assigned to this task. Start your final report with '
+                 '"Priya Sharma here:".\n\n')
+        path = self.transcript([{"type": "user", "message": {"role": "user", "content": intro + "MODE: diagnose\n\nWhy?"}}])
+        self.assertEqual(self.hook(agent_transcript_path=path, last_assistant_message="No verdict here."), "")
+        self.assertEqual(self.log_lines()[-1]["outcome"], "diagnose")
+
+    def test_05e_diagnose_run_by_task_gate_ignored_with_no_block(self):
+        self.task_gate_state("agent-1", {"diagnoses": "2"})
+        self.assertEqual(self.hook(last_assistant_message="No verdict here."), "")
+        self.assertEqual(self.log_lines()[-1]["outcome"], "diagnose")
+
+    def test_05f_diagnose_run_by_verdict_line_ignored(self):
+        self.assertEqual(self.hook(last_assistant_message=DIAG_SPEC), "")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.log_lines()[-1]["outcome"], "diagnose")
+
+    def test_05g_review_run_without_verdict_still_blocked(self):
+        path = self.transcript([{"type": "user", "message": {"role": "user", "content": "MODE: review\n\nGo."}}])
+        out = self.hook(agent_transcript_path=path, last_assistant_message="No verdict here.")
+        self.assertIn("REVIEW-VERDICT", json.loads(out)["reason"])
+
+    def test_05h_task_gate_entry_for_other_agent_is_not_diagnose(self):
+        self.task_gate_state("agent-other", {"diagnoses": "2"})
+        out = self.hook(last_assistant_message="No verdict here.")
+        self.assertIn("REVIEW-VERDICT", json.loads(out)["reason"])
 
     # 6
     def test_06_last_verdict_line_wins(self):
@@ -176,7 +237,7 @@ class T(unittest.TestCase):
         self.assertEqual(self.records(), [])
 
     def test_10b_utf8_bom_payload_accepted(self):
-        p = {"hook_event_name": "SubagentStop", "agent_type": "pr-reviewer-2",
+        p = {"hook_event_name": "SubagentStop", "agent_type": "reviewer",
              "last_assistant_message": verdict_text("APPROVE")}
         self.assertEqual(self._run(b"\xef\xbb\xbf" + json.dumps(p).encode("utf-8")), "")
         self.assertEqual(len(self.records()), 1)
@@ -192,7 +253,7 @@ class T(unittest.TestCase):
         line = self.log_lines()[-1]
         self.assertIn("last_assistant_message", line["keys"])
         self.assertEqual(line["keys"], sorted(line["keys"]))
-        self.assertEqual(line["agent_type"], "pr-reviewer-2")
+        self.assertEqual(line["agent_type"], "reviewer")
         self.assertEqual(line["hook_event_name"], "SubagentStop")
         self.assertEqual(line["outcome"], "recorded")
         self.assertRegex(line["ts"], TS)
@@ -266,7 +327,7 @@ class T(unittest.TestCase):
         self.assertEqual([r["sha"] for r in recs], [SHA_LOWER, new_sha])
 
     def test_14c_missing_agent_id_still_appends(self):
-        p = {"hook_event_name": "SubagentStop", "agent_type": "pr-reviewer-1",
+        p = {"hook_event_name": "SubagentStop", "agent_type": "reviewer",
              "last_assistant_message": verdict_text("CHANGES")}
         self._run(json.dumps(p))
         self._run(json.dumps(p))
@@ -300,7 +361,7 @@ class LockAndOrderTests(unittest.TestCase):
 
     def record(self, agent_id, verdict, pr=42, sha=SHA):
         p = {"agent_id": agent_id, "session_id": "sess-L"}
-        self.mod.record_verdict(p, verdict, self.match(verdict, pr=pr, sha=sha), "pr-reviewer-1")
+        self.mod.record_verdict(p, verdict, self.match(verdict, pr=pr, sha=sha), "reviewer")
 
     def lines(self):
         with open(self.prlog, encoding="utf-8") as f:

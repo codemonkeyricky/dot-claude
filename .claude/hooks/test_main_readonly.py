@@ -130,17 +130,15 @@ class T(unittest.TestCase):
         self.assertEqual(run("not json"), "allow")
         self.assertEqual(run(""), "allow")
         self.assertEqual(run(self.p("Bash", command="rm x"), {"CLAUDE_MAIN_WRITE": "1"}), "allow")
-    def test_deny_reason_names_new_pool(self):
-        pool = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexlor-ain",
-                "nyxa-prell", "oomrak-zhee", "xilth-varo", "juun-ketrax", "plimm-oraxi"]
+    def test_deny_reason_names_executor(self):
+        old_names = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexlor-ain",
+                     "nyxa-prell", "oomrak-zhee", "xilth-varo", "juun-ketrax", "plimm-oraxi"]
         repo = _git_repo(self.d + "/repo")
         for pl in [dict(self.p("Bash", command="rm x"), cwd=repo), self.p("Write", file_path=repo + "/src/a.ts")]:
             msg = reason(pl)
-            named = [s for s in pool if 'subagent_type="%s"' % s in msg]
-            self.assertEqual(len(named), 1, msg)
-            self.assertIn("qorvax-tel", msg)
-            self.assertIn("plimm-oraxi", msg)
-            self.assertNotIn("old-executor-name", msg)  # retired executor name
+            self.assertIn('subagent_type="executor"', msg)
+            for old in old_names:
+                self.assertNotIn(old, msg)  # retired executor names
 
 
 # Import the hook in-process with the test config active; the module reads it at import time.
@@ -262,7 +260,7 @@ class ReadOnlyShapes(unittest.TestCase):
             pl = lambda c: {"tool_name": "Bash", "tool_input": {"command": c}, "cwd": d}
             self.assertEqual(run(pl("gh pr view 12")), "allow")
             self.assertEqual(run(pl("awk '{print}' f")), "allow")
-            # main runs only origin's read-only gh and git: merge, api writes and branch -D are denied
+            # main's gh api is read-only (GET and HEAD, inline graphql queries); git branch -D stays denied
             self.assertEqual(run(pl("gh pr merge 1")), "deny")
             self.assertEqual(run(pl("gh api -f a=b repos/o/r")), "deny")
             self.assertEqual(run(pl("git branch -D x")), "deny")
@@ -688,9 +686,9 @@ class CodePathWrites(unittest.TestCase):
         self.assertEqual(run(self.write(job + "/tmp/a.txt", repo), self.env(CLAUDE_JOB_DIR=job)), "allow")
     def test_reviewer_non_temp_non_repo_path_denied(self):
         for f in [self.cwd + "/notes.md", self.home + "/.claude/notes/x.md"]:
-            self.assertEqual(run(self.write(f, self.cwd, agent="pr-reviewer-2"), self.env()), "deny", f)
+            self.assertEqual(run(self.write(f, self.cwd, agent="reviewer"), self.env()), "deny", f)
         job = os.path.join(self.root, "job")
-        self.assertEqual(run(self.write(job + "/tmp/a.txt", self.cwd, agent="pr-reviewer-2"),
+        self.assertEqual(run(self.write(job + "/tmp/a.txt", self.cwd, agent="reviewer"),
                              self.env(CLAUDE_JOB_DIR=job)), "allow")
     def test_deny_log_has_reason_and_long_detail(self):
         repo = _git_repo(os.path.join(self.root, "logrepo"))
@@ -714,7 +712,7 @@ class CodePathWrites(unittest.TestCase):
         self.assertIn("e" * 1000, last)
         self.assertNotIn(".py || reason=", last)  # detail is cut at 2000 characters
     def test_deny_log_reason_for_reviewer(self):
-        self.assertEqual(run(self.write(self.cwd + "/notes.md", self.cwd, agent="pr-reviewer-2"), self.env()), "deny")
+        self.assertEqual(run(self.write(self.cwd + "/notes.md", self.cwd, agent="reviewer"), self.env()), "deny")
         self.assertIn("|| reason=Write to ", self.log_lines()[-1])
         self.assertIn("reviewer agents may write only temp roots", self.log_lines()[-1])
 
@@ -837,63 +835,72 @@ class TestReviewerReadOnly(unittest.TestCase):
             pl["agent_id"] = "a1"
             pl["agent_type"] = agent_type
         return pl
+    def test_reviewer_type_denied_writes_and_git_push(self):
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=self.d + "/f.txt")), "deny")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="git push origin HEAD")), "deny")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="git push")), "deny")
+    def test_executor_not_treated_as_reviewer(self):
+        self.assertTrue(mr.is_reviewer("reviewer"))
+        self.assertFalse(mr.is_reviewer("executor"))
+        self.assertEqual(run(self.p("Write", "executor", file_path=self.d + "/f.txt")), "allow")
+        self.assertEqual(run(self.p("Bash", "executor", command="git push origin HEAD")), "allow")
     def test_reviewer_denied_writes_and_mutating_shell(self):
-        for t in ["pr-reviewer-2", "opus-reviewer"]:
+        for t in ["reviewer"]:
             self.assertEqual(run(self.p("Write", t, file_path=self.d + "/f.txt")), "deny", t)
             self.assertEqual(run(self.p("Edit", t, file_path=self.d + "/f.txt")), "deny", t)
             for c in ["echo x > f", "git commit -m x", "git push"]:
                 self.assertEqual(run(self.p("Bash", t, command=c)), "deny", (t, c))
     def test_reviewer_kill_switch_does_not_lift_rules(self):
-        self.assertEqual(run(self.p("Bash", "pr-reviewer-1", command="git push"), {"CLAUDE_MAIN_WRITE": "1"}), "deny")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="git push"), {"CLAUDE_MAIN_WRITE": "1"}), "deny")
     def test_reviewer_allowed_readonly_and_cd_prefix(self):
         for c in ["git diff", "gh pr view 1", "cd /tmp && git log -1", "cd /tmp", "cd '/tmp/x y' && git diff"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "allow", c)
-    def test_diagnoser_read_only_rules(self):
-        self.assertEqual(run(self.p("Write", "diagnoser-1", file_path=self.d + "/f.txt")), "deny")
-        self.assertEqual(run(self.p("Bash", "diagnoser-1", command="grep -n foo file.txt")), "allow")
-        self.assertEqual(run(self.p("Bash", "diagnoser-1", command="python3 -c 'print(1)'")), "deny")
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "allow", c)
+    def test_reviewer_diagnosis_rules_read_only(self):
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=self.d + "/f.txt")), "deny")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="grep -n foo file.txt")), "allow")
+        self.assertEqual(run(self.p("Bash", "reviewer", command="python3 -c 'print(1)'")), "deny")
     def test_reviewer_cd_does_not_allow_mutation(self):
         for c in ["cd /tmp && rm x", "cd /tmp; git log -1", "cd /tmp && echo x > f", "cd /tmp &&", "cd $HOME && git log",
                   "gh pr merge 1", "gh pr ready 1", "gh pr view 1 > f"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "deny", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_reviewer_denial_message(self):
-        msg = reason(self.p("Write", "pr-reviewer-2", file_path=self.d + "/f.txt"))
-        self.assertIn("Reviewer and diagnoser agents are read-only: report findings, never edit/commit/push.", msg)
+        msg = reason(self.p("Write", "reviewer", file_path=self.d + "/f.txt"))
+        self.assertIn("The reviewer agent is read-only: report findings, never edit/commit/push.", msg)
         self.assertNotIn("subagent_type", msg)
     def test_executor_still_unrestricted(self):
-        self.assertEqual(run(self.p("Write", "qorvax-tel", file_path="/etc/zz-not-allowed")), "allow")
-        self.assertEqual(run(self.p("Bash", "qorvax-tel", command="rm -rf /tmp/zz-nothing")), "allow")
+        self.assertEqual(run(self.p("Write", "executor", file_path="/etc/zz-not-allowed")), "allow")
+        self.assertEqual(run(self.p("Bash", "executor", command="rm -rf /tmp/zz-nothing")), "allow")
     def test_reviewer_cd_gh_views_allowed(self):
         for c in ["cd /x && gh pr view 3 --json url,headRefOid", "cd /x && gh pr diff 3"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "allow", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "allow", c)
     def test_reviewer_cd_gh_redirect_and_merge_denied(self):
         for c in ["cd /x && gh pr diff 3 > f", "cd /x && gh pr merge 3"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "deny", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_reviewer_pytest_and_unittest_denied(self):
         for c in ["cd /x && python3 -m pytest -q .claude/hooks", "cd /x && python3 -m unittest discover -s /tmp/claude-1000",
                   "cd /x && python3 -m pytest --junitxml=/home/u/.bashrc", "cd /x && python3 -m pytest -p evilmod"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "deny", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_monitor_without_command_key_does_not_crash(self):
         for pl in [{"tool_name": "Monitor", "tool_input": {"timeout_ms": 1000}, "cwd": self.d},
                    {"tool_name": "Monitor", "tool_input": {}, "cwd": self.d}]:
             self.assertIn(run(pl), ("allow", "deny"), pl)
     def test_reviewer_pytest_redirect_denied(self):
         for c in ["python3 -m pytest -q > out", "python3 -m pytest -q | tail", "python3 -m pytest -q; rm x"]:
-            self.assertEqual(run(self.p("Bash", "pr-reviewer-2", command=c)), "deny", c)
+            self.assertEqual(run(self.p("Bash", "reviewer", command=c)), "deny", c)
     def test_main_pytest_unchanged(self):
         self.assertEqual(run({"tool_name": "Bash", "tool_input": {"command": "python3 -m pytest -q"}, "cwd": self.d}), "deny")
     def test_reviewer_write_to_memory_denied(self):
-        self.assertEqual(run(self.p("Write", "pr-reviewer-2", file_path=HOME + "/.claude/projects/x/memory/MEMORY.md")), "deny")
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=HOME + "/.claude/projects/x/memory/MEMORY.md")), "deny")
     def test_reviewer_write_to_plans_denied(self):
-        self.assertEqual(run(self.p("Write", "pr-reviewer-2", file_path=HOME + "/.claude/plans/p.md")), "deny")
-        self.assertEqual(run(self.p("Write", "pr-reviewer-2", file_path=self.d + "/.claude/plans/p.md")), "deny")
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=HOME + "/.claude/plans/p.md")), "deny")
+        self.assertEqual(run(self.p("Write", "reviewer", file_path=self.d + "/.claude/plans/p.md")), "deny")
     def test_reviewer_write_to_job_tmp_allowed(self):
-        self.assertEqual(run(self.p("Write", "pr-reviewer-2", file_path="/j/tmp/a"), {"CLAUDE_JOB_DIR": "/j"}), "allow")
+        self.assertEqual(run(self.p("Write", "reviewer", file_path="/j/tmp/a"), {"CLAUDE_JOB_DIR": "/j"}), "allow")
     def test_main_write_to_plans_still_allowed(self):
         self.assertEqual(run({"tool_name": "Write", "tool_input": {"file_path": HOME + "/.claude/plans/p.md"}, "cwd": self.d}), "allow")
     def test_monitor_git_push_denied_main_and_reviewer(self):
         self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "git push origin HEAD"}, "cwd": self.d}), "deny")
-        self.assertEqual(run(self.p("Monitor", "pr-reviewer-2", command="git push origin HEAD")), "deny")
+        self.assertEqual(run(self.p("Monitor", "reviewer", command="git push origin HEAD")), "deny")
     def test_monitor_git_log_allowed_main(self):
         self.assertEqual(run({"tool_name": "Monitor", "tool_input": {"command": "git log -1"}, "cwd": self.d}), "allow")
 
@@ -972,8 +979,8 @@ class MainAllowCommandsAndJobScripts(unittest.TestCase):
     def test_reviewer_not_allowed_pattern_command(self):
         cfg = self.cfg_allow(["make build", "*"])
         self.assertTrue(self.ok("make build", cfg))
-        self.assertEqual(run(self.pl("make build", "pr-reviewer-1"), self.env(cfg)), "deny")
-        self.assertEqual(run(self.pl("make build", "opus-reviewer"), self.env(cfg)), "deny")
+        self.assertEqual(run(self.pl("make build", "reviewer"), self.env(cfg)), "deny")
+        self.assertEqual(run(self.pl("make build", "executor"), self.env(cfg)), "allow")  # executor is not a reviewer
 
     def test_job_tmp_script_rules(self):
         jobs = os.path.join(self.home, ".claude", "jobs")
@@ -1016,8 +1023,8 @@ class MainAllowCommandsAndJobScripts(unittest.TestCase):
     def test_job_script_refused_for_reviewers(self):
         script = os.path.join(self.home, ".claude", "jobs", "abcd1234", "tmp", "s.sh")
         self.assertTrue(self.ok("bash '%s'" % script))
-        self.assertEqual(run(self.pl("bash '%s'" % script, "pr-reviewer-2"), self.env()), "deny")
-        self.assertEqual(run(self.pl("bash '%s'" % script, "opus-reviewer"), self.env()), "deny")
+        self.assertEqual(run(self.pl("bash '%s'" % script, "reviewer"), self.env()), "deny")
+        self.assertEqual(run(self.pl("bash '%s'" % script, "executor"), self.env()), "allow")  # executor is not a reviewer
 
     def test_job_tmp_backslash_traversal_policy_allows(self):
         # bash drops an unquoted backslash, so "\.\./" runs as "../" although the typed word has no '..'
@@ -1071,7 +1078,7 @@ class MainShellPolicy(unittest.TestCase):
         self.check("allow", "netstat -ano | grep 80", self.root)
         self.check("allow", "gh pr view 5", R)
         self.check("allow", "gh pr checks 5", R)
-        self.check("deny", "gh pr comment 5 -b x", R)
+        self.check("allow", "gh pr comment 5 -b x", R)
         self.check("allow", "gh api repos/o/r/pulls/1", R)
         self.check("allow", "echo x > %s/notes.md" % os.path.join(self.job, "tmp"), self.root)
     def test_deny_reason_names_rule_and_executor(self):
@@ -1151,11 +1158,14 @@ class WrapperAndCodePathRules(unittest.TestCase):
 
 
 class MainNoLooserThanOrigin(unittest.TestCase):
-    """Main-session git and gh are origin's read-only validators (plus gh gist view|list); sed -n takes print ranges
-    only; repo writes, protected ~/.claude paths and rm scope are denied for main; reviewers stay read-only."""
+    """Main-session git and gh are decided by main's denylist (_git_main, _gh_main); sed -n takes print ranges only;
+    repo writes, protected ~/.claude paths and rm scope are denied for main; reviewers stay read-only."""
     def setUp(self):
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-nl-"))
         self.repo = _git_repo(os.path.join(self.root, "repo"))
+        # HEAD names main, so a bare git push from this repo is refused deterministically
+        subprocess.run(["git", "-C", self.repo, "symbolic-ref", "HEAD", "refs/heads/main"], check=True,
+                       capture_output=True)
         self.f = os.path.join(self.repo, "f.py")
         with open(self.f, "w", encoding="utf-8") as fh:
             fh.write("x = 1\n")
@@ -1180,12 +1190,12 @@ class MainNoLooserThanOrigin(unittest.TestCase):
 
     def test_main_git_and_gh_are_origin_read_only(self):
         for c in ["gh gist view abc", "gh gist list", "git -C %s log" % self.repo, "gh pr view 1", "git status",
-                  "git log -1 --oneline", "gh api repos/o/r/pulls"]:
+                  "git log -1 --oneline", "gh api repos/o/r/pulls", "gh pr ready 1", "gh pr create",
+                  "gh gist edit x", "gh issue create -t x"]:
             self.bash(c, want="allow")
-        for c in ["git push", "git commit -m x", "git reset --hard", "git checkout main", "git clean -fd",
+        for c in ["gh api -X POST repos/o/r", "git push", "git commit -m x", "git reset --hard", "git checkout main", "git clean -fd",
                   "git branch -D x", "git stash pop", "git pull", "git merge x", "git fetch && git push",
-                  "git status | git push", "gh pr merge 1", "gh pr ready 1", "gh pr create", "gh gist edit x",
-                  "gh api -X POST repos/o/r", "gh issue create -t x", "bash -c 'git push'", "sudo git push",
+                  "git status | git push", "gh pr merge 1", "bash -c 'git push'", "sudo git push",
                   "env git push", "nohup git push", "xargs git push", "exec git push",
                   "eval 'git push'", "command git push", "find . -exec git push \\;",
                   "cd %s && git push" % self.repo]:
@@ -1245,7 +1255,7 @@ class MainNoLooserThanOrigin(unittest.TestCase):
         script = os.path.join(self.job, "tmp", "s.sh")
         with open(script, "w", encoding="utf-8") as fh:
             fh.write("echo hi\n")
-        base = {"cwd": self.root, "agent_id": "a1", "agent_type": "pr-reviewer-1"}
+        base = {"cwd": self.root, "agent_id": "a1", "agent_type": "reviewer"}
         self.assertEqual(run(dict(base, tool_name="Bash", tool_input={"command": "echo x > /home/user/somefile"})),
                          "deny")
         self.assertEqual(run(dict(base, tool_name="Bash", tool_input={"command": "bash %s" % script}), self.env),
@@ -1323,6 +1333,218 @@ class MainBypassFixes(unittest.TestCase):
         self.bash("rm -rf %s/tmp/x" % self.job, want="allow", env=self.env)
         self.bash("mv -t %s %s" % (self.plain, os.path.join(self.plain, "x")), want="allow")
         self.tool("Write", {"file_path": os.path.join(self.plain, "a.txt")}, "allow")
+
+
+class GitGhScriptScan(unittest.TestCase):
+    """Rule 9 scans a file's text for git/gh calls only when the command runs that file. A pure reader (diff, cat,
+    grep, cmp, tree) runs nothing, so a document that mentions git or gh is fine; a script run by any form is still
+    scanned, and tree's file-writing flags are denied."""
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="mr-rule9-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        # gh pr merge (still denied for main) stands in for the gh call; gh pr ready is allowed for main now
+        files = {"a.md": "Run git push origin HEAD:master and then gh pr merge 1 when the review passes.\n",
+                 "b.md": "notes\n",
+                 "x.sh": "#!/bin/sh\ngh pr merge 1\n",
+                 "x.py": "import os\nos.system('gh pr merge 1')\n"}
+        for name, text in files.items():
+            with open(os.path.join(self.d, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+    def bash(self, cmd, want):
+        got = run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.d})
+        self.assertEqual(got, want, "Bash %r" % cmd)
+
+    def test_pure_readers_of_a_document_stay_allowed(self):
+        for cmd in ["diff a.md b.md", "cmp a.md b.md", "cat a.md", "grep -n git a.md", "tree", "tree -L 1",
+                    "head -n 3 a.md"]:
+            self.bash(cmd, "allow")
+
+    def test_tree_file_writing_flags_are_denied(self):
+        for cmd in ["tree -o out.txt", "tree -Lo out.txt", "tree -R ."]:
+            self.bash(cmd, "deny")
+
+    def test_executed_scripts_stay_denied(self):
+        for cmd in ["bash x.sh", "bash -x x.sh", "./x.sh", "timeout 5 bash x.sh", "env FOO=1 bash x.sh",
+                    "nohup ./x.sh", "python3 x.py", "python3 -I x.py", "bash a.md", "bun x.sh"]:
+            self.bash(cmd, "deny")
+
+    def test_source_stays_denied(self):
+        self.bash("source x.sh", "deny")
+
+
+def _branch_repo(path, branch):
+    """A git work tree whose HEAD names branch (symbolic-ref, so it works with no commits)."""
+    _git_repo(path)
+    subprocess.run(["git", "-C", path, "symbolic-ref", "HEAD", "refs/heads/" + branch], check=True,
+                   capture_output=True)
+    return path
+
+
+# Main's git/gh denylist, one row per decision: (command, decision, where). where is main (repo on main), feat
+# (repo on feat) or root (not a repository). @REPO@ in a command becomes the cwd.
+MAIN_GIT_GH_ROWS = [
+    # git reads and fetch
+    ("git status", "allow", "main"), ("git log -1 --oneline", "allow", "main"), ("git --no-pager log", "allow", "main"),
+    ("git -C @REPO@ status", "allow", "main"), ("git reflog show", "allow", "main"), ("git diff HEAD", "allow", "main"),
+    ("git -c core.pager=cat log", "deny", "main"), ("git --exec-path", "deny", "main"),
+    ("git diff --output=x", "deny", "main"), ("git log --ext-diff", "deny", "main"),
+    ("git fetch origin", "allow", "main"), ("git fetch origin feat:refs/remotes/origin/feat", "allow", "main"),
+    ("git fetch origin +feat:refs/remotes/origin/feat", "allow", "main"),
+    ("git fetch origin HEAD:main", "deny", "main"), ("git fetch origin refs/heads/main:refs/heads/main", "deny", "main"),
+    ("git fetch origin +feat:feat", "deny", "main"), ("git fetch origin refs/heads/*:refs/heads/*", "deny", "main"),
+    ("git fetch --upload-pack=x origin", "deny", "main"), ("git reflog expire --all", "deny", "main"),
+    # subcommands main may not run
+    ("git checkout feat", "deny", "main"), ("git switch feat", "deny", "main"), ("git restore f", "deny", "main"),
+    ("git reset --hard", "deny", "main"), ("git merge feat", "deny", "main"), ("git rebase main", "deny", "main"),
+    ("git cherry-pick abc", "deny", "main"), ("git commit -m x", "deny", "main"), ("git add f", "deny", "main"),
+    ("git rm f", "deny", "main"), ("git mv a b", "deny", "main"), ("git clean -fd", "deny", "main"),
+    ("git pull", "deny", "main"), ("git stash pop", "deny", "main"), ("git stash list", "allow", "main"),
+    ("git remote -v", "allow", "main"), ("git remote add x y", "deny", "main"), ("git bisect start", "deny", "main"),
+    ("git submodule update", "deny", "main"), ("git update-ref refs/heads/x HEAD", "deny", "main"),
+    ("git config user.name x", "deny", "main"), ("git frobnicate", "deny", "main"),
+    ("git -C @REPO@ commit -m x", "deny", "main"),
+    # worktree
+    ("git worktree list", "allow", "main"), ("git worktree list --porcelain", "allow", "main"),
+    ("git worktree add ../wt -b feat2", "allow", "main"), ("git worktree remove ../wt", "allow", "main"),
+    ("git worktree prune", "allow", "main"), ("git worktree add -f ../wt", "deny", "main"),
+    ("git worktree add -B feat2 ../wt", "deny", "main"), ("git worktree remove --force ../wt", "deny", "main"),
+    ("git worktree remove -f ../wt", "deny", "main"), ("git worktree move a b", "deny", "main"),
+    # branch
+    ("git branch", "allow", "main"), ("git branch -a", "allow", "main"), ("git branch feat2", "allow", "main"),
+    ("git branch -d feat", "allow", "main"), ("git branch -m feat feat3", "allow", "main"),
+    ("git branch -D feat", "deny", "main"), ("git branch -M feat x", "deny", "main"),
+    ("git branch --force feat2", "deny", "main"), ("git branch -d main", "deny", "main"),
+    ("git branch -m main x", "deny", "main"), ("git branch -m renamed", "allow", "feat"),
+    ("git branch -m renamed", "deny", "main"), ("git branch -m renamed", "deny", "root"),
+    # push
+    ("git push origin feat", "allow", "main"), ("git push", "allow", "feat"), ("git push", "deny", "main"),
+    ("git push", "deny", "root"), ("git push origin HEAD", "allow", "feat"), ("git push origin HEAD", "deny", "main"),
+    ("git push origin feat:feat", "allow", "feat"), ("git push origin HEAD:main", "deny", "feat"),
+    ("git push origin HEAD:master", "deny", "feat"), ("git push origin main", "deny", "feat"),
+    ("git push origin refs/heads/main", "deny", "feat"), ("git push origin feat:main", "deny", "feat"),
+    ("git push origin +feat", "deny", "feat"), ("git push origin :feat", "deny", "feat"),
+    ("git push origin 'feat*'", "deny", "feat"), ("git push --force origin feat", "deny", "feat"),
+    ("git push -f origin feat", "deny", "feat"), ("git push origin --delete feat", "deny", "feat"),
+    ("git push -d origin feat", "deny", "feat"), ("git push --mirror origin", "deny", "feat"),
+    ("git push --all", "deny", "feat"), ("git push --force-with-lease origin feat", "deny", "feat"),
+    ("git push --prune origin", "deny", "feat"), ("git push --repo=x origin feat", "deny", "feat"),
+    ("git push -o ci.skip origin feat", "allow", "feat"), ("git push --set-upstream origin feat", "allow", "feat"),
+    # gh
+    ("gh pr view 1", "allow", "main"), ("gh pr checks 1", "allow", "main"), ("gh pr diff 1", "allow", "main"),
+    ("gh pr create --draft -t x", "allow", "main"), ("gh pr ready 1", "allow", "main"),
+    ("gh pr comment 1 -b x", "allow", "main"), ("gh pr merge 1", "deny", "main"),
+    ("gh pr checkout 1", "deny", "main"), ("gh issue create -t x", "allow", "main"), ("gh run list", "allow", "main"),
+    ("gh release create v1", "allow", "main"), ("gh workflow run x", "allow", "main"),
+    ("gh repo view", "allow", "main"), ("gh repo delete o/r --yes", "deny", "main"), ("gh repo sync", "deny", "main"),
+    ("gh gist edit x", "allow", "main"), ("gh gist view abc", "allow", "main"),
+    ("gh api repos/o/r/pulls", "allow", "main"), ("gh api -X POST repos/o/r/issues", "deny", "main"),
+    ("gh api -f a=b repos/o/r", "deny", "main"), ("gh api -X DELETE repos/o/r/issues/1", "deny", "main"),
+    ("gh api --method DELETE repos/o/r/x", "deny", "main"), ("gh api -X PUT repos/o/r/pulls/1/merge", "deny", "main"),
+    ("gh api repos/o/r/pulls/1/merges -f x=1", "deny", "main"),
+    ("gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:1}){pullRequest{id}}}'", "deny", "main"),
+    ("gh alias list", "allow", "main"), ("gh alias set x y", "deny", "main"),
+    ("gh extension list", "allow", "main"), ("gh extension install x", "deny", "main"),
+    ("gh auth token", "deny", "main"), ("gh secret set X", "deny", "main"), ("gh frobnicate", "deny", "main"),
+    # review round 1: heads/ ref prefix for push and fetch destinations
+    ("git push origin heads/main", "deny", "feat"), ("git push origin feat:heads/main", "deny", "feat"),
+    ("git push origin heads/master", "deny", "feat"), ("git push origin feature/main-fix", "allow", "feat"),
+    ("git push origin feat:heads/feat", "allow", "feat"), ("git fetch origin x:heads/main", "deny", "main"),
+    ("git fetch --upd origin feat", "deny", "main"), ("git fetch --refmap=refs/heads/*:refs/heads/* origin feat", "deny", "main"),
+    ("git push --mi origin feat", "deny", "feat"), ("git push --al origin feat", "deny", "feat"),
+    # review round 1: abbreviated long options (git accepts any unique prefix)
+    ("git branch --d main", "deny", "main"), ("git branch --de master", "deny", "main"),
+    ("git branch --m main x", "deny", "main"), ("git branch --mo main x", "deny", "main"),
+    ("git worktree add --fo ../wt", "deny", "main"),
+    # review round 1: gh subcommand window (flag values must not hide the subcommand) and aliases
+    ("gh pr -R owner/repo -R owner/repo merge 26 --squash", "deny", "main"),
+    ("gh pr --body x -R owner/repo merge 26", "deny", "main"), ("gh -R status pr merge 26", "deny", "main"),
+    ("gh pr co 26", "deny", "main"), ("gh pr view 26", "allow", "main"), ("gh pr -R o/r view 26", "allow", "main"),
+    ("gh pr create --draft --base main --title x --body y", "allow", "main"),
+    ("gh --version", "allow", "main"), ("gh -R o/r pr view 1", "deny", "main"),
+    # review round 1: gh api is read-only for main (GET or HEAD; inline graphql queries)
+    ("gh api graphql -F query=@/tmp/q.graphql -f id=PR_x", "deny", "main"),
+    ("gh api graphql -Fquery=@q.graphql", "deny", "main"), ("gh api graphql --input body.json", "deny", "main"),
+    ("gh api graphql -f query='mutation { x }'", "deny", "main"),
+    ("gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc -F force=true", "deny", "main"),
+    ("gh api -X PUT repos/o/r/contents/f -f message=x -f content=eA== -f branch=main", "deny", "main"),
+    ("gh api repos/o/r/issues -f title=x", "deny", "main"), ("gh api -iXDELETE repos/o/r", "deny", "main"),
+    ("gh api --method=POST repos/o/r/forks", "deny", "main"),
+    ("gh api repos/o/r/pulls/26", "allow", "main"), ("gh api repos/o/r --jq .name", "allow", "main"),
+    ("gh api -X GET search/issues -f q=x", "allow", "main"), ("gh api --paginate repos/o/r/pulls", "allow", "main"),
+    ("gh api graphql -f query='query { viewer { login } }'", "allow", "main"),
+]
+
+
+class MainGitGhDenylist(unittest.TestCase):
+    """Every ALLOW and DENY row of main's git and gh denylist (_git_main, _gh_main) is checked as a Bash command."""
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="mr-table-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.dirs = {"main": _branch_repo(os.path.join(self.root, "main"), "main"),
+                     "feat": _branch_repo(os.path.join(self.root, "feat"), "feat"),
+                     "root": self.root}
+
+    def test_every_row(self):
+        for cmd, want, where in MAIN_GIT_GH_ROWS:
+            cwd = self.dirs[where]
+            with self.subTest(cmd=cmd, where=where):
+                got = run({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@REPO@", cwd)}, "cwd": cwd})
+                self.assertEqual(got, want, "Bash %r in %s" % (cmd, where))
+
+
+class MainProgramFlagScan(unittest.TestCase):
+    """rg --pre PROG and sort --compress-program PROG run PROG, so main's rule 9 scans PROG for git/gh calls."""
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="mr-prog-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        files = {"a.md": "notes\n", "bad.sh": "#!/bin/sh\ngit commit -m x\n", "good.sh": "#!/bin/sh\ngit worktree list\n"}
+        for name, text in files.items():
+            with open(os.path.join(self.d, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+    def bash(self, cmd, want):
+        got = run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.d})
+        self.assertEqual(got, want, "Bash %r" % cmd)
+
+    def test_rg_pre_program_is_scanned(self):
+        for cmd in ["rg --pre ./bad.sh pat a.md", "rg --pre=./bad.sh pat a.md", "rg --pre bad.sh pat a.md"]:
+            self.bash(cmd, "deny")
+        for cmd in ["rg --pre ./good.sh pat a.md", "rg --pre=./good.sh pat a.md"]:
+            self.bash(cmd, "allow")
+
+    def test_sort_compress_program_is_scanned(self):
+        for cmd in ["sort --compress-program ./bad.sh a.md", "sort --compress-program=./bad.sh a.md",
+                    "sort --compress-prog ./bad.sh a.md"]:
+            self.bash(cmd, "deny")
+        for cmd in ["sort --compress-program ./good.sh a.md", "sort --compress-program=./good.sh a.md"]:
+            self.bash(cmd, "allow")
+
+
+# The reviewer agent keeps the read-only allowlist; main's denylist never reaches it.
+REVIEWER_ROWS = [
+    ("git fetch origin", "allow"), ("git log -1", "allow"), ("git -C @REPO@ status", "allow"),
+    ("git stash list", "allow"), ("git worktree list", "allow"), ("gh pr view 1", "allow"), ("gh pr diff 1", "allow"),
+    ("git push", "deny"), ("git commit -m x", "deny"), ("git checkout main", "deny"), ("git stash pop", "deny"),
+    ("git fetch origin HEAD:main", "deny"), ("git fetch origin +feat:feat", "deny"),
+    ("git worktree add ../wt", "deny"), ("gh pr ready 1", "deny"), ("gh pr merge 1", "deny"),
+    ("gh pr create --draft -t x", "deny"), ("gh api -X POST repos/o/r", "deny"), ("gh issue create -t x", "deny"),
+]
+
+
+class ReviewerRowsStayReadOnly(unittest.TestCase):
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="mr-rev-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.repo = _branch_repo(os.path.join(self.d, "repo"), "feat")
+
+    def test_reviewer_rows(self):
+        for agent_type in ("reviewer",):
+            for cmd, want in REVIEWER_ROWS:
+                with self.subTest(agent=agent_type, cmd=cmd):
+                    got = run({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@REPO@", self.repo)},
+                               "cwd": self.repo, "agent_id": "a1", "agent_type": agent_type})
+                    self.assertEqual(got, want, "%s: %r" % (agent_type, cmd))
 
 
 if __name__ == "__main__":

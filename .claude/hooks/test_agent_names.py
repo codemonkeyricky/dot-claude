@@ -3,8 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-names.py")
 sys.path.insert(0, os.path.dirname(HOOK))
 _mod = __import__("importlib").import_module("agent-names")
-NAMES, POOL, EXECUTORS = _mod.NAMES, _mod.POOL, _mod.EXECUTORS
-ROSTER = set(EXECUTORS.values())
+NAMES, POOL = _mod.NAMES, _mod.POOL
 SID = "11111111-2222-3333-4444-555555555555"
 
 
@@ -26,6 +25,9 @@ class T(unittest.TestCase):
     def p(self, tool="Agent", sid=SID, **ti):
         ti.setdefault("description", "Install hook"); ti.setdefault("prompt", "Do the thing.")
         return {"tool_name": tool, "tool_input": ti, "session_id": sid}
+
+    def name_of(self, o):
+        return o["updatedInput"]["description"].split(" · ")[0]
 
     def test_rewrites_description_and_prompt(self):
         o = self.run_hook(self.p(subagent_type="general-purpose", isolation="worktree"))
@@ -69,120 +71,108 @@ class T(unittest.TestCase):
         self.assertIsNotNone(self.run_hook(self.p(sid=None)))
         self.assertEqual(os.listdir(self.state), ["nosession.count"])
 
-    def test_executor_gets_fixed_name(self):
-        o = self.run_hook(self.p(subagent_type="qorvax-tel", description="Fix lint"))
+    def test_executor_gets_pool_name_with_first_name_sign(self):
+        o = self.run_hook(self.p(subagent_type="executor", description="Fix lint"))
         u = o["updatedInput"]
-        self.assertEqual(u["description"], "Qorvax Tel · Fix lint")
-        self.assertTrue(u["prompt"].startswith("You are Qorvax Tel,"))
-        self.assertIn('"Qorvax here:"', u["prompt"])
+        name = u["description"].split(" · ")[0]
+        self.assertIn(name, POOL)
+        self.assertEqual(u["description"], name + " · Fix lint")
+        self.assertTrue(u["prompt"].startswith("You are %s," % name))
+        self.assertIn('"%s here:"' % name.split()[0], u["prompt"])
         self.assertTrue(u["prompt"].endswith("Do the thing."))
-        self.assertEqual(u["subagent_type"], "qorvax-tel")
+        self.assertEqual(u["subagent_type"], "executor")
 
-    def test_executor_does_not_consume_counter(self):
-        fresh = tempfile.mkdtemp()
-        baseline = self.run_hook(self.p(), {"CLAUDE_AGENT_NAMES_STATE": fresh})["updatedInput"]["description"]
-        for _ in range(3):
-            self.run_hook(self.p(subagent_type="zyrene-vosk"))
-        after = self.run_hook(self.p())["updatedInput"]["description"]
-        self.assertEqual(after, baseline)
+    def test_executor_dispatches_get_distinct_names(self):
+        got = [self.name_of(self.run_hook(self.p(subagent_type="executor"))) for _ in range(5)]
+        self.assertEqual(len(set(got)), 5)
+        self.assertTrue(set(got) <= set(POOL))
 
-    def test_reviewer_gets_fixed_name(self):
-        o = self.run_hook(self.p(subagent_type="pr-reviewer-2", description="Review PR 40",
+    def test_reviewer_gets_pool_name_with_full_name_sign(self):
+        o = self.run_hook(self.p(subagent_type="reviewer", description="Review PR 40",
                                  model="opus", effort="high"))
         u = o["updatedInput"]
-        self.assertEqual(u["description"], "PR Reviewer 2 · Review PR 40")
-        self.assertTrue(u["prompt"].startswith("You are PR Reviewer 2,"))
-        self.assertIn('"PR Reviewer 2 here:"', u["prompt"])
+        name = u["description"].split(" · ")[0]
+        self.assertIn(name, POOL)
+        self.assertEqual(u["description"], name + " · Review PR 40")
+        self.assertTrue(u["prompt"].startswith("You are %s," % name))
+        self.assertIn('"%s here:"' % name, u["prompt"])
         self.assertTrue(u["prompt"].endswith("Do the thing."))
-        self.assertEqual(u["subagent_type"], "pr-reviewer-2")
+        self.assertEqual(u["subagent_type"], "reviewer")
         self.assertEqual(u["model"], "opus"); self.assertEqual(u["effort"], "high")
 
-    def test_reviewer_does_not_consume_counter(self):
+    def test_reviewer_dispatches_get_distinct_names(self):
+        got = [self.name_of(self.run_hook(self.p(subagent_type="reviewer"))) for _ in range(3)]
+        self.assertEqual(len(set(got)), 3)
+
+    def test_executor_and_reviewer_share_the_session_counter(self):
         fresh = tempfile.mkdtemp()
-        baseline = self.run_hook(self.p(), {"CLAUDE_AGENT_NAMES_STATE": fresh})["updatedInput"]["description"]
-        for n in (1, 2, 3):
-            self.run_hook(self.p(subagent_type="pr-reviewer-%d" % n))
-        after = self.run_hook(self.p())["updatedInput"]["description"]
-        self.assertEqual(after, baseline)
+        baseline = self.name_of(self.run_hook(self.p(), {"CLAUDE_AGENT_NAMES_STATE": fresh}))
+        self.run_hook(self.p(subagent_type="executor"))
+        self.run_hook(self.p(subagent_type="reviewer"))
+        self.assertNotEqual(baseline, self.name_of(self.run_hook(self.p())))
 
-    def test_diagnoser_gets_fixed_name(self):
-        self.assertNotIn("Diagnoser 1", POOL)
-        u = self.run_hook(self.p(subagent_type="diagnoser-1", description="Diagnose build"))["updatedInput"]
-        self.assertEqual(u["description"], "Diagnoser 1 · Diagnose build")
-        self.assertTrue(u["prompt"].startswith("You are Diagnoser 1,"))
-        self.assertIn('"Diagnoser 1 here:"', u["prompt"])
-        self.assertEqual(u["subagent_type"], "diagnoser-1")
-
-    def test_diagnoser_does_not_consume_counter(self):
-        fresh = tempfile.mkdtemp()
-        baseline = self.run_hook(self.p(), {"CLAUDE_AGENT_NAMES_STATE": fresh})["updatedInput"]["description"]
-        for _ in range(3):
-            self.run_hook(self.p(subagent_type="diagnoser-1"))
-        after = self.run_hook(self.p())["updatedInput"]["description"]
-        self.assertEqual(after, baseline)
-
-    def test_general_never_gets_reviewer_name(self):
-        got = [self.run_hook(self.p(subagent_type="general-purpose"))["updatedInput"]["description"].split(" · ")[0]
-               for _ in range(25)]
-        self.assertEqual(set(got) & set(_mod.REVIEWERS.values()), set())
-
-    def test_general_never_gets_roster_name(self):
-        got = [self.run_hook(self.p(subagent_type="general-purpose"))["updatedInput"]["description"].split(" · ")[0]
-               for _ in range(25)]
-        self.assertEqual(set(got) & ROSTER, set())
+    def test_general_draws_from_pool(self):
+        got = [self.name_of(self.run_hook(self.p(subagent_type="general-purpose"))) for _ in range(25)]
         self.assertTrue(set(got) <= set(POOL))
+
+    def test_retired_type_names_take_the_pool_too(self):
+        for t in ("qorvax-tel", "pr-reviewer-2", "diagnoser-1"):
+            o = self.run_hook(self.p(subagent_type=t))
+            name = self.name_of(o)
+            self.assertIn(name, POOL, t)
+            self.assertIn('"%s here:"' % name.split()[0], o["updatedInput"]["prompt"], t)
+            self.assertNotIn("effort", o["updatedInput"], t)
 
     # local-mode effort override: reviewer -> high, executor -> medium, only where that pool runs local
     def test_reviewer_high_in_local_mode(self):
-        u = self.run_hook(self.p(subagent_type="pr-reviewer-1"), CLAUDE_LOCAL="1")["updatedInput"]
+        u = self.run_hook(self.p(subagent_type="reviewer"), CLAUDE_LOCAL="1")["updatedInput"]
         self.assertEqual(u["effort"], "high")
-        self.assertEqual(u["description"], "PR Reviewer 1 · Install hook")
+        self.assertIn(u["description"].split(" · ")[0], POOL)
 
     def test_executor_medium_in_local_mode(self):
-        u = self.run_hook(self.p(subagent_type="qorvax-tel"), CLAUDE_LOCAL="1")["updatedInput"]
+        u = self.run_hook(self.p(subagent_type="executor"), CLAUDE_LOCAL="1")["updatedInput"]
         self.assertEqual(u["effort"], "medium")
-        self.assertEqual(u["description"], "Qorvax Tel · Install hook")
+        self.assertIn(u["description"].split(" · ")[0], POOL)
 
     def test_local_dispatch_all_routes_both_pools_local(self):
-        self.assertEqual(self.run_hook(self.p(subagent_type="pr-reviewer-2"), LOCAL_DISPATCH="all")["updatedInput"]["effort"], "high")
-        self.assertEqual(self.run_hook(self.p(subagent_type="zyrene-vosk"), LOCAL_DISPATCH="all")["updatedInput"]["effort"], "medium")
+        self.assertEqual(self.run_hook(self.p(subagent_type="reviewer"), LOCAL_DISPATCH="all")["updatedInput"]["effort"], "high")
+        self.assertEqual(self.run_hook(self.p(subagent_type="executor"), LOCAL_DISPATCH="all")["updatedInput"]["effort"], "medium")
 
     def test_subagents_mode_executor_local_reviewer_left(self):
         # LOCAL_DISPATCH=subagents: only the Haiku executor runs local; the Opus reviewer stays on Anthropic
-        self.assertNotIn("effort", self.run_hook(self.p(subagent_type="pr-reviewer-3"), LOCAL_DISPATCH="subagents")["updatedInput"])
-        self.assertEqual(self.run_hook(self.p(subagent_type="thal-ummir"), LOCAL_DISPATCH="subagents")["updatedInput"]["effort"], "medium")
+        self.assertNotIn("effort", self.run_hook(self.p(subagent_type="reviewer"), LOCAL_DISPATCH="subagents")["updatedInput"])
+        self.assertEqual(self.run_hook(self.p(subagent_type="executor"), LOCAL_DISPATCH="subagents")["updatedInput"]["effort"], "medium")
 
     def test_off_local_reviewer_left_alone(self):
-        self.assertNotIn("effort", self.run_hook(self.p(subagent_type="pr-reviewer-1"))["updatedInput"])
+        self.assertNotIn("effort", self.run_hook(self.p(subagent_type="reviewer"))["updatedInput"])
 
     def test_off_local_preserves_input_effort(self):
-        u = self.run_hook(self.p(subagent_type="pr-reviewer-1", effort="high"))["updatedInput"]
+        u = self.run_hook(self.p(subagent_type="reviewer", effort="high"))["updatedInput"]
         self.assertEqual(u["effort"], "high")
 
     def test_hybrid_executor_explicit_effort_kept(self):
         # LOCAL_DISPATCH=1: the executor runs local, but an explicit effort wins over the pin
-        u = self.run_hook(self.p(subagent_type="thal-ummir", effort="high"), LOCAL_DISPATCH="1")["updatedInput"]
+        u = self.run_hook(self.p(subagent_type="executor", effort="high"), LOCAL_DISPATCH="1")["updatedInput"]
         self.assertEqual(u["effort"], "high")
 
     def test_local_reviewer_explicit_effort_kept(self):
-        u = self.run_hook(self.p(subagent_type="pr-reviewer-1", effort="low"), CLAUDE_LOCAL="1")["updatedInput"]
+        u = self.run_hook(self.p(subagent_type="reviewer", effort="low"), CLAUDE_LOCAL="1")["updatedInput"]
         self.assertEqual(u["effort"], "low")
 
     def test_local_executor_no_effort_gets_medium(self):
-        u = self.run_hook(self.p(subagent_type="thal-ummir"), LOCAL_DISPATCH="1")["updatedInput"]
+        u = self.run_hook(self.p(subagent_type="executor"), LOCAL_DISPATCH="1")["updatedInput"]
         self.assertEqual(u["effort"], "medium")
 
     def test_empty_effort_gets_pinned(self):
-        u = self.run_hook(self.p(subagent_type="thal-ummir", effort=""), LOCAL_DISPATCH="1")["updatedInput"]
+        u = self.run_hook(self.p(subagent_type="executor", effort=""), LOCAL_DISPATCH="1")["updatedInput"]
         self.assertEqual(u["effort"], "medium")
 
     def test_local_effort_kill_switch(self):
-        u = self.run_hook(self.p(subagent_type="pr-reviewer-1"), CLAUDE_LOCAL="1", CLAUDE_LOCAL_EFFORT="0")["updatedInput"]
+        u = self.run_hook(self.p(subagent_type="reviewer"), CLAUDE_LOCAL="1", CLAUDE_LOCAL_EFFORT="0")["updatedInput"]
         self.assertNotIn("effort", u)
 
     def test_general_purpose_effort_untouched_in_local(self):
         self.assertNotIn("effort", self.run_hook(self.p(subagent_type="general-purpose"), CLAUDE_LOCAL="1")["updatedInput"])
-
 
     def test_lock_timeout_pinned_to_8s_below_hook_timeout(self):
         # The hook timeout is 10 s; the counter lock must give up before that.
