@@ -8,6 +8,10 @@ DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "$DIR/config.sh"
 
 # Validate before anything starts: the settings JSON is built by a heredoc, so quotes and backslashes would break it.
+if [[ ! "$LOCAL_LLM_CTX" =~ ^[1-9][0-9]*$ ]]; then
+  echo "LOCAL_LLM_CTX must be a positive integer, got: $LOCAL_LLM_CTX" >&2
+  exit 2
+fi
 if [[ ! "$LOCAL_LLM_COMPACT_WINDOW" =~ ^[1-9][0-9]*$ ]]; then
   echo "LOCAL_LLM_COMPACT_WINDOW must be a positive integer, got: $LOCAL_LLM_COMPACT_WINDOW" >&2
   exit 2
@@ -31,6 +35,9 @@ export ANTHROPIC_SMALL_FAST_MODEL="$LOCAL_LLM_MODEL"
 export CLAUDE_CODE_SUBAGENT_MODEL="$LOCAL_LLM_MODEL"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export DISABLE_TELEMETRY=1
+# Claude Code cannot infer the window of a non-claude model id, so the sizes are passed explicitly.
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$LOCAL_LLM_CTX"
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$LOCAL_LLM_COMPACT_WINDOW"
 # Router variables from a claude-route or claude-hybrid shell must not leak into a local session.
 unset CLAUDE_ROUTER LOCAL_DISPATCH CLAUDE_ROUTE_ACTIVE
 strip_dispatch_header  # drops x-local-dispatch from ANTHROPIC_CUSTOM_HEADERS, keeps other header lines
@@ -54,7 +61,9 @@ cat >"$SETTINGS_TMP" <<EOF
     "ANTHROPIC_SMALL_FAST_MODEL": "$LOCAL_LLM_MODEL",
     "CLAUDE_CODE_SUBAGENT_MODEL": "$LOCAL_LLM_MODEL",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-    "DISABLE_TELEMETRY": "1"
+    "DISABLE_TELEMETRY": "1",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "$LOCAL_LLM_CTX",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "$LOCAL_LLM_COMPACT_WINDOW"
   },
   "autoCompactWindow": $LOCAL_LLM_COMPACT_WINDOW,
   "model": "$LOCAL_LLM_MODEL",

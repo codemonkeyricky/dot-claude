@@ -4,8 +4,9 @@ Runs this harness (Claude Code with the dot-claude config) on a local model serv
 
 ## Requirements
 
-- Ollama 0.14 or newer, serving the Anthropic-compatible `/v1/messages` API that Claude Code talks to.
-- A GPU with enough VRAM for the default model (`qwen3.8:27b`) at its 160k context with a q8 KV cache. A smaller GPU can run a smaller model through `LOCAL_LLM_MODEL` with a smaller `LOCAL_LLM_CTX`.
+- Ollama newer than 0.40.17, serving the Anthropic-compatible `/v1/messages` API that Claude Code talks to. Third-party blogs say Qwen4 support arrived in 0.40.21; this is not verified.
+- The default model is `hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL`, about 36 GB. Pull it yourself with `ollama pull hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL`; setup never pulls.
+- A GPU with enough VRAM for the default model at its 300k context (`LOCAL_LLM_CTX=307200`) with a q8 KV cache. Fit on a 32 GB GPU is an ESTIMATE, not verified: about 30 GB at 307200 with a q8_0 KV cache, and it assumes Ollama keeps the n-gram table off the GPU. A smaller GPU can run a smaller model through `LOCAL_LLM_MODEL` with a smaller `LOCAL_LLM_CTX`.
 - `claude` (Claude Code) on the PATH, plus `bash`, `curl`, `setsid` and `python3`.
 
 ## Files
@@ -48,11 +49,13 @@ claude-hybrid                 # LOCAL_DISPATCH=1 session: Haiku runs locally, ev
 claude-local-all              # LOCAL_DISPATCH=all session: every request runs locally, no Anthropic fallback
 ```
 
-Switch model for one run:
+Switch model for one run (back to the previous default, qwen3.8:27b):
 
 ```
-LOCAL_LLM_MODEL=qwen3.8:27b claude-local
+LOCAL_LLM_MODEL=qwen3.8:27b LOCAL_LLM_CTX=163840 LOCAL_LLM_COMPACT_WINDOW=130000 claude-local
 ```
+
+`LOCAL_LLM_CTX` applies only when the Ollama server starts. If the server is already running, stop it first (`tools/local-llm/ollama-down.sh`) so the new context length takes effect.
 
 ## GPT backend
 
@@ -100,9 +103,9 @@ Without the shim, call `claude-route`, `claude-hybrid` or `claude-local-all` dir
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LOCAL_LLM_MODEL` | `qwen3.8:27b` | Model tag served by Ollama. Must already be pulled. The router and health check report this name. |
-| `LOCAL_LLM_CTX` | `163840` | Ollama context length. |
-| `LOCAL_LLM_COMPACT_WINDOW` | `130000` | Context size at which auto-compact triggers. |
+| `LOCAL_LLM_MODEL` | `hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | Model tag served by Ollama. Must already be pulled. The router and health check report this name. |
+| `LOCAL_LLM_CTX` | `307200` | Ollama context length. Applies only when the Ollama server starts. Also sent to Claude Code as `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Must be a positive integer. |
+| `LOCAL_LLM_COMPACT_WINDOW` | `270000` | Context size at which auto-compact triggers. Sent to Claude Code as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. Must be a positive integer. |
 | `OLLAMA_HOST` | `127.0.0.1:11434` | Address of the Ollama server. |
 | `HYBRID_PORT` | `4000` | Loopback port for the router (`127.0.0.1` only). Must be 1 to 65535. |
 | `HYBRID_ANTHROPIC_URL` | `https://api.anthropic.com` | Upstream for every request that is not routed locally. |

@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 
 ANTHROPIC = os.environ.get("HYBRID_ANTHROPIC_URL", "https://api.anthropic.com").rstrip("/")
-LOCAL_MODEL = os.environ.get("LOCAL_LLM_MODEL", "qwen3.8:27b")
+LOCAL_MODEL = os.environ.get("LOCAL_LLM_MODEL", "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL")
 LOCAL_NAME = LOCAL_MODEL.split(":", 1)[0]
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434")
 OLLAMA = OLLAMA_HOST if OLLAMA_HOST.startswith("http") else "http://" + OLLAMA_HOST
