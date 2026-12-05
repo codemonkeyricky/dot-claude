@@ -33,7 +33,10 @@ State writes are load-modify-save under <session>.lock: O_EXCL create, retry eve
 unlocked (fail open, as task-gate does). State files untouched for 14 days are swept.
 AGENT_BUDGET_STATE_DIR overrides the state dir (tests).
 """
-import fnmatch, json, os, re, sys, tempfile, time
+import fnmatch, os, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _hooklib  # noqa: E402
 
 HOME = os.path.expanduser("~")
 MAX_AGE = 14 * 86400
@@ -66,12 +69,8 @@ def as_limit(v):
 
 def load_budget_cfg():
     """The agent_budget dict from HARNESS_CONFIG. Never raises: anything unreadable gives {}."""
-    try:
-        with open(HARNESS_CONFIG, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return {}
-    raw = data.get("agent_budget") if isinstance(data, dict) else None
+    data = _hooklib.read_json_object(HARNESS_CONFIG)
+    raw = data.get("agent_budget")
     return raw if isinstance(raw, dict) else {}
 
 
@@ -105,75 +104,23 @@ def limits(agent_type):
 # ---- state helpers -------------------------------------------------------
 
 def session_path(sid):
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid or "") or "unknown"
-    return os.path.join(STATE_DIR, safe + ".json")
+    return os.path.join(STATE_DIR, _hooklib.safe_sid(sid, "unknown") + ".json")
 
 
 def load(sid):
-    try:
-        with open(session_path(sid), encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
+    data = _hooklib.load_json(session_path(sid), None)
     return data if isinstance(data, dict) else {}
 
 
 def save(sid, state):
-    """Atomic write: temp file in the same directory, then os.replace."""
-    os.makedirs(STATE_DIR, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".tmp-", suffix=".json")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(state, f)
-        os.replace(tmp, session_path(sid))
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    """Atomic write through _hooklib.atomic_write_json (0600 temp file, then os.replace)."""
+    _hooklib.atomic_write_json(session_path(sid), state)
 
 
-class Lock:
-    """Best-effort per-session lock. Never raises; proceeds unlocked if it cannot be taken."""
-
-    def __init__(self, sid):
-        self.path = session_path(sid)[:-len(".json")] + ".lock"
-        self.held = False
-
-    def __enter__(self):
-        try:
-            os.makedirs(STATE_DIR, exist_ok=True)
-            deadline = time.time() + LOCK_WAIT
-            while not self.held:
-                try:
-                    os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-                    self.held = True
-                except FileExistsError:
-                    if time.time() >= deadline:
-                        break
-                    if not self._stale():
-                        time.sleep(LOCK_RETRY)
-        except OSError:
-            pass
-        return self
-
-    def _stale(self):
-        try:
-            if time.time() - os.path.getmtime(self.path) > LOCK_STALE:
-                os.unlink(self.path)
-                return True
-        except OSError:
-            pass
-        return False
-
-    def __exit__(self, *exc):
-        if self.held:
-            try:
-                os.unlink(self.path)
-            except OSError:
-                pass
-        return False
+def session_lock(sid):
+    """Best-effort per-session lock: _hooklib.ExclusiveLockFile on the session .lock file."""
+    return _hooklib.ExclusiveLockFile(session_path(sid)[:-len(".json")] + ".lock",
+                                      wait=LOCK_WAIT, stale=LOCK_STALE, retry=LOCK_RETRY)
 
 
 def sweep():
@@ -195,7 +142,7 @@ def num(v, default):
 def bump(sid, agent_id, agent_type, tool, soft, hard, now):
     """Increment this agent's count under the lock and save. Returns (decision, count), where
     decision is None, "soft" or "hard"."""
-    with Lock(sid):
+    with session_lock(sid):
         state = load(sid)
         prev = state.get(agent_id) if isinstance(state.get(agent_id), dict) else {}
         count = int(num(prev.get("count"), 0)) + 1
@@ -229,17 +176,17 @@ def emit_deny(reason, log_line):
             f.write(log_line + "\n")
     except Exception:
         pass
-    print(json.dumps({"hookSpecificOutput": {
+    _hooklib.emit_json({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
-        "permissionDecisionReason": reason}}))
+        "permissionDecisionReason": reason}})
 
 
 def main():
     try:
-        if os.environ.get("CLAUDE_AGENT_BUDGET") == "0":
+        if _hooklib.env_switch_off("CLAUDE_AGENT_BUDGET"):
             return  # kill switch
-        p = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+        p = _hooklib.read_payload()
         if not isinstance(p, dict):
             return
         if p.get("hook_event_name", "PreToolUse") != "PreToolUse":

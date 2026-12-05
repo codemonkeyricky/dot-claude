@@ -20,8 +20,10 @@ Kill switch: ``CLAUDE_READ_NUDGE=0``. Fails open: any error or bad JSON exits 0 
 
 import json
 import os
-import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _hooklib  # noqa: E402
 
 DEFAULT_STATE_DIR = os.path.expanduser("~/.claude/hooks/state/read-nudge")
 READ_TOOLS = {"Read", "Grep", "Glob", "Bash"}
@@ -29,35 +31,24 @@ DISPATCH_TOOLS = {"Agent", "Task"}
 NUDGE_EVERY = 3
 
 
-def _safe_sid(sid):
-    return re.sub(r"[^A-Za-z0-9_-]", "_", sid)
-
-
 def _load_streak(path):
     """Return the stored streak, or 0 when the file is missing or malformed."""
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        v = data.get("streak") if isinstance(data, dict) else None
-        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
-            return v
-    except Exception:
-        pass
+    data = _hooklib.read_json_object(path)
+    v = data.get("streak")
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        return v
     return 0
 
 
 def _save_streak(state_dir, path, streak):
     os.makedirs(state_dir, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"streak": streak}, fh)
-    os.replace(tmp, path)
+    _hooklib.atomic_write_text(path, json.dumps({"streak": streak}))
 
 
 def main():
-    if os.environ.get("CLAUDE_READ_NUDGE") == "0":
+    if _hooklib.env_switch_off("CLAUDE_READ_NUDGE"):
         return
-    payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+    payload = _hooklib.read_payload()
     if not isinstance(payload, dict):
         return
     if payload.get("agent_id") or payload.get("agent_type"):
@@ -69,8 +60,8 @@ def main():
     if tool not in READ_TOOLS and tool not in DISPATCH_TOOLS:
         return
 
-    state_dir = os.environ.get("READ_NUDGE_STATE_DIR") or DEFAULT_STATE_DIR
-    state_path = os.path.join(state_dir, _safe_sid(sid) + ".json")
+    state_dir = _hooklib.env_value("READ_NUDGE_STATE_DIR", DEFAULT_STATE_DIR)
+    state_path = os.path.join(state_dir, _hooklib.safe_sid(sid) + ".json")
 
     if tool in DISPATCH_TOOLS:
         _save_streak(state_dir, state_path, 0)
@@ -84,12 +75,9 @@ def main():
            "investigation to Explore (model: \"haiku\") or an executor brief, and keep only its "
            "findings here.")
     out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": msg}}
-    sys.stdout.write(json.dumps(out) + "\n")
+    _hooklib.emit_json(out)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        pass
+    _hooklib.run_fail_open(main)
     sys.exit(0)

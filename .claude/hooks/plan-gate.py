@@ -106,8 +106,11 @@ Config (harness config): plan_max_writes (int, default 8), plan_ttl_sec (number,
 plan_require_files (bool, default true; false skips every ```files check).
 Env overrides (tests): TASK_GATE_STATE_DIR, PLAN_GATE_PLANS_DIR, PLAN_GATE_LOG, CLAUDE_HARNESS_CONFIG.
 """
-import fnmatch, hashlib, json, os, re, sys, tempfile, time
+import hashlib, json, os, re, sys, time
 from importlib.util import module_from_spec, spec_from_file_location
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _hooklib  # noqa: E402
 
 # The deployed Claude hook is normally invoked with python -I.
 _format_spec = spec_from_file_location("plan_format", os.path.join(os.path.dirname(__file__), "plan_format.py"))
@@ -128,7 +131,8 @@ HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
                   or os.path.join(HOME, ".claude", "hooks", "harness.local.json"))
 DISPATCH_TOOLS = {"Agent", "Task"}
 DEFAULT_SUBAGENT = "general-purpose"
-EXEMPT_TYPES = {"Explore", "Plan", "claude-code-guide", "web-fetch", "reviewer"}
+# The read-only helpers shared with task-gate.py, plus "reviewer": plan-gate exempts reviewers, task-gate does not.
+EXEMPT_TYPES = set(_hooklib.READ_ONLY_HELPER_TYPES) | {"reviewer"}
 DEFAULT_MAX_WRITES = 8
 DEFAULT_PLAN_TTL = 86400
 PLAN_WRITE_TOOLS = {"Write", "Edit", "MultiEdit"}
@@ -158,28 +162,12 @@ docs/
 # ---- config and exemptions -------------------------------------------------
 
 def load_exempt_env():
-    """{var: [glob, ...]} from the exempt_env key of HARNESS_CONFIG. Never raises."""
-    try:
-        with open(HARNESS_CONFIG, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return {}
-    raw = data.get("exempt_env", {}) if isinstance(data, dict) else {}
-    if not isinstance(raw, dict):
-        return {}
-    out = {}
-    for var, pats in raw.items():
-        if isinstance(var, str) and var and isinstance(pats, list) and all(isinstance(p, str) for p in pats):
-            out[var] = pats
-    return out
+    """{var: [glob, ...]} from the exempt_env key of HARNESS_CONFIG (the shared loader in _hooklib)."""
+    return _hooklib.load_exempt_env(_hooklib.read_json_object(HARNESS_CONFIG))
 
 
 def env_exempt():
-    for var, pats in load_exempt_env().items():
-        val = os.environ.get(var, "")
-        if val and any(fnmatch.fnmatchcase(val, p) for p in pats):
-            return True
-    return False
+    return _hooklib.env_exempt(_hooklib.read_json_object(HARNESS_CONFIG))
 
 
 def exempt():
@@ -201,8 +189,7 @@ def harness_value(key):
     return data.get(key) if isinstance(data, dict) else None
 
 
-def is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+is_num = _hooklib.is_num
 
 
 def plan_max_writes():
@@ -364,19 +351,9 @@ def task_state_path(sid):
 
 
 def write_json_atomic(path, payload):
-    """Atomic write: temp file in the same directory, then os.replace."""
-    os.makedirs(STATE_DIR, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".tmp-", suffix=".json")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    """Atomic write: temp file in the same directory, then os.replace (_hooklib.atomic_write_json, same
+    prefix and encoding; ensure_ascii stays at the default True, as before)."""
+    _hooklib.atomic_write_json(path, payload, prefix=".tmp-", ensure_ascii=True)
 
 
 def save_plan(sid, payload):
@@ -427,46 +404,13 @@ def plan_edges(plan):
     return {(b, a) for b, lst in plan["edges"].items() if isinstance(lst, list) for a in lst}
 
 
-class StateLock:
-    """Copy of task-gate.py's Lock (same lock file and protocol). Never raises; proceeds unlocked if it cannot be taken."""
+class StateLock(_hooklib.ExclusiveLockFile):
+    """The task-gate Lock protocol (same lock file and timings), on the shared O_EXCL lock file. Never raises;
+    proceeds unlocked if it cannot be taken."""
 
     def __init__(self, sid):
-        self.path = task_state_path(sid)[:-len(".json")] + ".lock"
-        self.held = False
-
-    def __enter__(self):
-        try:
-            os.makedirs(STATE_DIR, exist_ok=True)
-            deadline = time.time() + LOCK_WAIT
-            while not self.held:
-                try:
-                    os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-                    self.held = True
-                except FileExistsError:
-                    if time.time() >= deadline:
-                        break
-                    if not self._stale():
-                        time.sleep(LOCK_RETRY)
-        except OSError:
-            pass
-        return self
-
-    def _stale(self):
-        try:
-            if time.time() - os.path.getmtime(self.path) > LOCK_STALE:
-                os.unlink(self.path)
-                return True
-        except OSError:
-            pass
-        return False
-
-    def __exit__(self, *exc):
-        if self.held:
-            try:
-                os.unlink(self.path)
-            except OSError:
-                pass
-        return False
+        super().__init__(task_state_path(sid)[:-len(".json")] + ".lock", wait=LOCK_WAIT, stale=LOCK_STALE,
+                         retry=LOCK_RETRY)
 
 
 def read_state(sid):
@@ -713,8 +657,8 @@ def update_reason(sid, ti):
 
 def main():
     try:
-        p = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-        if not isinstance(p, dict):
+        p = _hooklib.read_payload()
+        if p is None:
             return
         if p.get("agent_id") or exempt():
             return

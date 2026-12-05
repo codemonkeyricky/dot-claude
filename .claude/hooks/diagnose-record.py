@@ -45,22 +45,21 @@ is always 0.
 Env overrides (tests): DIAGNOSE_RECORD_LOG (hook log, default
 ~/.claude/hooks/diagnose-record.log) and DIAGNOSES_LOG (diagnoses log, default
 ~/.claude/hooks/state/diagnoses.jsonl).
+
+Shared helpers (payload, transcript, diagnose check, diagnostics log) live in _hooklib.py
+next to this file.
 """
-import json, os, re, sys, time
+import json, os, re, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _hooklib  # noqa: E402
 
 HOME = os.path.expanduser("~")
 REVIEWER_TYPE = "reviewer"
-LOG = (os.environ.get("DIAGNOSE_RECORD_LOG")
-       or os.path.join(HOME, ".claude", "hooks", "diagnose-record.log"))
-DIAGNOSES = (os.environ.get("DIAGNOSES_LOG")
-             or os.path.join(HOME, ".claude", "hooks", "state", "diagnoses.jsonl"))
-TASK_GATE_STATE = (os.environ.get("TASK_GATE_STATE_DIR")
-                   or os.path.join(HOME, ".claude", "hooks", "state", "task-gate"))
-# The naming intro agent-names.py puts before a brief; skipped when reading the brief's first line.
-NAMING_INTRO_RE = re.compile(r"\AYou are [^\n]*the engineer assigned to this task[^\n]*\n\n")
-MODE_DIAGNOSE_RE = re.compile(r"MODE:\s*diagnose\b")
-DIAGNOSE_VERDICT_RE = re.compile(r"^\s*DIAGNOSIS-VERDICT:", re.MULTILINE)
-ANY_REVIEW_VERDICT_RE = re.compile(r"^\s*REVIEW-VERDICT:", re.MULTILINE)
+LOG = _hooklib.env_value("DIAGNOSE_RECORD_LOG", os.path.join(HOME, ".claude", "hooks", "diagnose-record.log"))
+DIAGNOSES = _hooklib.env_value("DIAGNOSES_LOG", os.path.join(HOME, ".claude", "hooks", "state", "diagnoses.jsonl"))
+TASK_GATE_STATE = _hooklib.env_value("TASK_GATE_STATE_DIR",
+                                     os.path.join(HOME, ".claude", "hooks", "state", "task-gate"))
 HEADINGS = ("## Root cause", "## Fix spec", "## Checks")
 VERDICTS = ("DIAGNOSIS-VERDICT: SPEC", "DIAGNOSIS-VERDICT: NEEDS-USER")
 MAX_CHARS = 8000
@@ -69,119 +68,6 @@ FORMAT_TEXT = ("Required format: the headings '## Root cause', '## Fix spec' and
                "on its own line; total length at most 8000 characters; no fenced code block longer "
                "than 20 lines; and the last line exactly 'DIAGNOSIS-VERDICT: SPEC' or "
                "'DIAGNOSIS-VERDICT: NEEDS-USER'.")
-
-
-def now_utc():
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-def short(v):
-    return None if v is None else str(v)[:100]
-
-
-def user_text(entry):
-    """The text of a user transcript entry ('' when it has none)."""
-    msg = entry.get("message") if isinstance(entry, dict) else None
-    content = msg.get("content") if isinstance(msg, dict) else None
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(b["text"] for b in content
-                         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
-    return ""
-
-
-def first_prompt(p):
-    """Text of the first user entry in the agent transcript, or ''."""
-    path = p.get("agent_transcript_path")
-    if not isinstance(path, str) or not path:
-        return ""
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict) and entry.get("type") == "user":
-                    return user_text(entry)
-    except OSError:
-        return ""
-    return ""
-
-
-def is_diagnose_prompt(text):
-    """True when the brief's first line is MODE: diagnose (the naming intro is skipped)."""
-    body = NAMING_INTRO_RE.sub("", text, count=1).lstrip()
-    return MODE_DIAGNOSE_RE.match(body.split("\n", 1)[0].strip()) is not None
-
-
-def task_gate_diagnose(p):
-    """True when the task-gate state has a task whose agent_id is this run's and whose metadata.diagnoses is set."""
-    agent_id = p.get("agent_id")
-    if not isinstance(agent_id, str) or not agent_id:
-        return False
-    sid = p.get("session_id")
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", sid if isinstance(sid, str) else "") or "unknown"
-    try:
-        with open(os.path.join(TASK_GATE_STATE, safe + ".json"), encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return False
-    if not isinstance(data, dict):
-        return False
-    for k, e in data.items():
-        if k.startswith("_") or not isinstance(e, dict):
-            continue
-        md = e.get("metadata")
-        if e.get("agent_id") == agent_id and isinstance(md, dict) and md.get("diagnoses"):
-            return True
-    return False
-
-
-def is_diagnose_run(p, text):
-    """True for a diagnosis run of a reviewer: by the task-gate diagnose task, by the first brief
-    line MODE: diagnose, or by a DIAGNOSIS-VERDICT line in the final text with no REVIEW-VERDICT line."""
-    if task_gate_diagnose(p) or is_diagnose_prompt(first_prompt(p)):
-        return True
-    return bool(DIAGNOSE_VERDICT_RE.search(text)) and not ANY_REVIEW_VERDICT_RE.search(text)
-
-
-def text_of_entry(entry):
-    """The text of an assistant transcript entry, or None when it has no text."""
-    if not isinstance(entry, dict) or entry.get("type") != "assistant":
-        return None
-    msg = entry.get("message")
-    content = msg.get("content") if isinstance(msg, dict) else None
-    if isinstance(content, str):
-        return content or None
-    if isinstance(content, list):
-        texts = [b["text"] for b in content
-                 if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
-        if texts:
-            return "\n".join(texts)
-    return None
-
-
-def final_text(p):
-    """last_assistant_message, else the last assistant text in the transcript, else ''."""
-    lam = p.get("last_assistant_message")
-    if isinstance(lam, str) and lam:
-        return lam
-    path = p.get("agent_transcript_path")
-    if not isinstance(path, str) or not path:
-        return ""
-    last = ""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            text = text_of_entry(entry)
-            if text is not None:
-                last = text
-    return last
 
 
 def longest_code_block(lines):
@@ -232,12 +118,10 @@ def verdict_of(text):
 
 
 def record_spec(p, verdict, chars):
-    rec = {"kind": "diagnosis-spec", "ts": now_utc(), "session_id": p.get("session_id"),
+    rec = {"kind": "diagnosis-spec", "ts": _hooklib.now_utc(), "session_id": p.get("session_id"),
            "agent_id": p.get("agent_id"), "agent_type": p.get("agent_type"),
            "verdict": verdict, "chars": chars}
-    os.makedirs(os.path.dirname(os.path.abspath(DIAGNOSES)), exist_ok=True)
-    with open(DIAGNOSES, "a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    _hooklib.append_jsonl(DIAGNOSES, [rec])
 
 
 def block_reason(failed):
@@ -251,8 +135,8 @@ def handle(p):
     agent_type = agent_type if isinstance(agent_type, str) else ""
     if agent_type != REVIEWER_TYPE:
         return "ignored", None, None
-    text = final_text(p)
-    if not is_diagnose_run(p, text):
+    text = _hooklib.final_text(p)
+    if not _hooklib.is_diagnose_run(p, text, TASK_GATE_STATE):
         return "ignored", None, None
     failed = check_rules(text)
     if failed:
@@ -263,40 +147,17 @@ def handle(p):
     return "recorded", None, None
 
 
-def log_run(p, outcome, extra=None):
-    """Append one diagnostic line. Never raises."""
-    try:
-        d = p if isinstance(p, dict) else {}
-        rec = {"ts": now_utc(), "hook_event_name": short(d.get("hook_event_name")),
-               "agent_type": short(d.get("agent_type")), "keys": sorted(d), "outcome": outcome}
-        if extra:
-            rec["failed"] = extra
-        os.makedirs(os.path.dirname(os.path.abspath(LOG)), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
-
-
-def read_payload():
-    try:
-        p = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-    except Exception:
-        return None
-    return p if isinstance(p, dict) else None
-
-
 def main():
-    p = read_payload()
+    p = _hooklib.read_payload()
     outcome, extra, out = "none", None, None
     if p is not None:
         try:
             outcome, extra, out = handle(p)
         except Exception:
             outcome, extra, out = "none", None, None
-    log_run(p, outcome, extra)
+    _hooklib.log_run(LOG, p, outcome, extra)
     if out is not None:
-        print(json.dumps(out))
+        _hooklib.emit_json(out)
 
 
 if __name__ == "__main__":

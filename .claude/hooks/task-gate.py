@@ -191,7 +191,10 @@ diagnose_gate holds max_per_task (default 2) and max_per_session (default 4), th
 reviewer_max_concurrent (default 3) and pool_size (default 8) cap the running reviewer and executor tasks.
 TASK_GATE_AGENTS_DIR overrides the agents dir (tests).
 """
-import fnmatch, hashlib, json, math, os, re, sys, tempfile, time
+import hashlib, json, math, os, re, sys, tempfile, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _hooklib  # noqa: E402
 
 HOME = os.path.expanduser("~")
 DISPATCH_TOOLS = {"Agent", "Task"}
@@ -200,7 +203,7 @@ DEFAULT_SUBAGENT = "general-purpose"
 EXECUTOR = "executor"
 REVIEWER = "reviewer"
 # read-only helper agents, shared with plan-gate.py: exempt from the task gates (they need an explicit haiku model)
-EXEMPT_TYPES = {"web-fetch", "claude-code-guide", "Explore", "Plan"}
+EXEMPT_TYPES = set(_hooklib.READ_ONLY_HELPER_TYPES)  # plan-gate.py adds "reviewer" on top; task-gate does not
 REVIEW_EFFORTS = ("", "high", "xhigh", "max")  # reviewer effort: omitted (None or empty), or high and above
 ESCALATE_DEFAULT = ["sonnet"]
 OPUS_DENY_TEXT = ("opus is never allowed for executors (Haiku first, Sonnet is the only escalation; "
@@ -226,7 +229,7 @@ HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
 DEFAULT_POOL = 8
 DEFAULT_REVIEWER_MAX = 3
 DEFAULT_STALE = 3600.0
-PENDING_WINDOW = 120.0
+PENDING_WINDOW = _hooklib.PENDING_WINDOW
 TIME_FIELDS = ("dispatch_pending_at", "dispatched_at", "finished_at", "created_at", "ready_at")
 
 
@@ -237,12 +240,7 @@ def owner_of(subagent):
 
 def load_config():
     """The harness config as a dict. Never raises: a missing, unreadable or non-object file yields {}."""
-    try:
-        with open(HARNESS_CONFIG, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
+    return _hooklib.read_json_object(HARNESS_CONFIG)
 
 
 def _as_int(x):
@@ -313,30 +311,13 @@ def require_background():
 
 
 def load_exempt_env():
-    """{var: [glob, ...]} from the exempt_env key of HARNESS_CONFIG. Never raises: a missing,
-    unreadable or malformed file yields {}, and a malformed entry is skipped."""
-    try:
-        with open(HARNESS_CONFIG, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return {}
-    raw = data.get("exempt_env", {}) if isinstance(data, dict) else {}
-    if not isinstance(raw, dict):
-        return {}
-    out = {}
-    for var, pats in raw.items():
-        if isinstance(var, str) and var and isinstance(pats, list) and all(isinstance(p, str) for p in pats):
-            out[var] = pats
-    return out
+    """{var: [glob, ...]} from the exempt_env key of HARNESS_CONFIG (the shared loader in _hooklib)."""
+    return _hooklib.load_exempt_env(load_config())
 
 
 def env_exempt():
-    """True when some exempt_env variable is non-empty and matches one of its globs."""
-    for var, pats in load_exempt_env().items():
-        val = os.environ.get(var, "")
-        if val and any(fnmatch.fnmatchcase(val, p) for p in pats):
-            return True
-    return False
+    """True when some exempt_env variable of HARNESS_CONFIG is non-empty and matches one of its globs."""
+    return _hooklib.env_exempt(load_config())
 
 
 def load_model_gate():
@@ -568,8 +549,7 @@ def str_list(v):
     return list(dict.fromkeys(str(x) for x in v if x not in (None, "")))
 
 
-def is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+is_num = _hooklib.is_num
 
 
 def norm(e):
@@ -601,7 +581,7 @@ def clean_meta(v):
 
 def entries(state):
     # keys starting with "_" hold bookkeeping (e.g. "_autoclaims", "_diagnoses"), never tasks
-    return [(k, v) for k, v in state.items() if isinstance(v, dict) and not k.startswith("_")]
+    return _hooklib.task_entries(state)
 
 
 def load(sid):
@@ -633,46 +613,13 @@ def save(sid, state):
         raise
 
 
-class Lock:
-    """Best-effort per-session lock. Never raises; proceeds unlocked if it cannot be taken."""
+class Lock(_hooklib.ExclusiveLockFile):
+    """Best-effort per-session lock (the shared O_EXCL lock file, same lock path and timings as before).
+    Never raises; proceeds unlocked if it cannot be taken."""
 
     def __init__(self, sid):
-        self.path = session_path(sid)[:-len(".json")] + ".lock"
-        self.held = False
-
-    def __enter__(self):
-        try:
-            os.makedirs(STATE_DIR, exist_ok=True)
-            deadline = time.time() + LOCK_WAIT
-            while not self.held:
-                try:
-                    os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-                    self.held = True
-                except FileExistsError:
-                    if time.time() >= deadline:
-                        break
-                    if not self._stale():
-                        time.sleep(LOCK_RETRY)
-        except OSError:
-            pass
-        return self
-
-    def _stale(self):
-        try:
-            if time.time() - os.path.getmtime(self.path) > LOCK_STALE:
-                os.unlink(self.path)
-                return True
-        except OSError:
-            pass
-        return False
-
-    def __exit__(self, *exc):
-        if self.held:
-            try:
-                os.unlink(self.path)
-            except OSError:
-                pass
-        return False
+        super().__init__(session_path(sid)[:-len(".json")] + ".lock", wait=LOCK_WAIT, stale=LOCK_STALE,
+                         retry=LOCK_RETRY)
 
 
 def sweep():
@@ -707,34 +654,16 @@ def task_id_from(resp):
     return m.group(1) if m else None
 
 
-def tkey(t):
-    return (0, int(t), "") if t.isdigit() else (1, 0, t)
+tkey = _hooklib.task_key
 
 
 # ---- graph helpers -------------------------------------------------------
+# Readiness and pool counting live in _hooklib (shared with dispatch-stop.py); these names are its
+# task-gate spellings. An explicit dispatch of a held task still works (claim_problem does not look at hold).
 
-def open_among(state, ids):
-    out = []
-    for b in ids:
-        e = state.get(b)
-        if isinstance(e, dict) and e.get("status") != "completed":
-            out.append(b)
-    return out
-
-
-def is_held(e):
-    """True when metadata.hold is a non-empty string: the task is parked, so it is not ready. An explicit dispatch
-    of a held task still works (claim_problem does not look at hold)."""
-    h = (e.get("metadata") or {}).get("hold")
-    return isinstance(h, str) and h.strip() != ""
-
-
-def is_ready(state, tid):
-    e = state[tid]
-    meta = e.get("metadata") or {}
-    return (e.get("status") == "pending" and not e.get("owner")
-            and not open_among(state, e.get("blockedBy") or [])
-            and meta.get("dispatch") is not False and not is_adhoc(e) and not is_held(e))
+open_among = _hooklib.open_among
+is_held = _hooklib.is_held
+is_ready = _hooklib.is_ready
 
 
 def stamp_ready(state, now):
@@ -752,8 +681,7 @@ def ready_wait(e):
     return round(s - e["ready_at"], 3)
 
 
-def ready_ids(state):
-    return sorted((k for k, _ in entries(state) if is_ready(state, k)), key=tkey)
+ready_ids = _hooklib.ready_ids
 
 
 def undispatched_ids(state):
@@ -762,45 +690,24 @@ def undispatched_ids(state):
                   key=tkey)
 
 
-def start_of(e):
-    """start(e): the later of dispatched_at and dispatch_pending_at among those set; None if neither."""
-    vals = [e[k] for k in ("dispatched_at", "dispatch_pending_at") if is_num(e.get(k))]
-    return max(vals) if vals else None
-
-
-def is_finished(e):
-    """finished(e): finished_at set and at or after start(e)."""
-    s = start_of(e)
-    return s is not None and is_num(e.get("finished_at")) and e["finished_at"] >= s
+start_of = _hooklib.start_of
+is_finished = _hooklib.is_finished
 
 
 def is_running(e, now, owner=EXECUTOR, stale=None):
-    """True for an in_progress task owned by owner with a start that is not finished and is younger than its
-    window: PENDING_WINDOW when dispatch_pending_at is set and (dispatched_at unset or dispatch_pending_at
-    > dispatched_at), else stale."""
-    stale = stale_sec() if stale is None else stale
-    if e.get("status") != "in_progress" or e.get("owner") != owner:
-        return False
-    s = start_of(e)
-    if s is None or is_finished(e):
-        return False
-    d, p = e.get("dispatched_at"), e.get("dispatch_pending_at")
-    pending_newer = is_num(p) and (not is_num(d) or p > d)
-    return now - s < (PENDING_WINDOW if pending_newer else stale)
+    """The shared rule (_hooklib.is_running) with this session's stale window: stale_sec() unless given."""
+    return _hooklib.is_running(e, now, stale_sec() if stale is None else stale, owner, PENDING_WINDOW)
 
 
 def running_ids(state, now, owner=EXECUTOR, exclude=None):
     """Sorted ids of the running tasks of owner, leaving out the task exclude."""
-    stale = stale_sec()
-    return sorted((k for k, e in entries(state)
-                   if k != exclude and is_running(e, now, owner, stale)), key=tkey)
+    return _hooklib.running_ids(state, now, stale_sec(), owner, exclude)
 
 
 def deficit(state, now=None):
     """How many more executors to dispatch now: min(pool, running + ready) - running, never negative."""
     now = time.time() if now is None else now
-    rc = len(running_ids(state, now))
-    return max(0, min(pool_size(), rc + len(ready_ids(state))) - rc)
+    return _hooklib.pool_slots(state, pool_size(), stale_sec(), now)[0]
 
 
 def pool_line(state, now=None):
@@ -987,8 +894,7 @@ def drop_autoclaim_records(state, tid):
         state.pop("_autoclaims", None)
 
 
-def utc_now():
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+utc_now = _hooklib.now_utc
 
 
 def allow_extra_rounds(md):
