@@ -116,7 +116,7 @@ class Backend:
 
 
 class Proxy:
-    def __init__(self, ollama_port, anthropic_port, gpt_port):
+    def __init__(self, ollama_port, anthropic_port, gpt_port, extra_env=None):
         self.port = free_port()
         self.log = tempfile.NamedTemporaryFile("w+", suffix=".log", dir=JOB_TMP, delete=False)
         env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
@@ -127,6 +127,7 @@ class Proxy:
             "HYBRID_GPT_URL": f"http://127.0.0.1:{gpt_port}",
             "NO_PROXY": "127.0.0.1,localhost",
         })
+        env.update(extra_env or {})
         self.proc = subprocess.Popen([sys.executable, "-I", PROXY], env=env,
                                      stdout=subprocess.DEVNULL, stderr=self.log)
         deadline = time.time() + 10
@@ -205,7 +206,7 @@ class RouterTests(unittest.TestCase):
     def auth_headers(self):
         return {"authorization": f"Bearer {AUTH}", "x-api-key": API_KEY}
 
-    def test_gpt_model_goes_to_gpt_with_body_unchanged_and_no_caller_credentials(self):
+    def test_gpt_model_goes_to_gpt_with_metadata_stripped_and_no_credentials(self):
         body = claude_body(GPT_MODEL)
         status, data, _ = post(self.proxy, body, {**self.auth_headers(), "x-local-dispatch": "1"})
         self.assertEqual(status, 200)
@@ -214,14 +215,101 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.anthropic.requests, [])
         self.assertEqual(len(self.gpt.requests), 1)
         req = self.gpt.requests[0]
-        self.assertEqual(req["body"], body)
-        self.assertEqual(json.loads(req["body"])["model"], GPT_MODEL)
-        self.assertEqual(req["headers"]["authorization"], "Bearer unused")
+        sent = json.loads(req["body"])
+        self.assertEqual(sent["model"], GPT_MODEL)  # [1m] hint kept for the GPT proxy
+        self.assertNotIn("metadata", sent)
+        self.assertEqual(sent["messages"], json.loads(body)["messages"])
+        self.assertEqual(sent["tools"], json.loads(body)["tools"])
+        self.assertNotIn("authorization", req["headers"])
         self.assertNotIn("x-api-key", req["headers"])
         for value in req["headers"].values():
             self.assertNotIn(AUTH, value)
             self.assertNotIn(API_KEY, value)
         self.assertIn("backend=gpt status=200", self.proxy.wait_log("backend=gpt status=200"))
+
+    def test_gpt_upstream_headers_are_allowlisted(self):
+        headers = {**self.auth_headers(), "cookie": "session=private", "x-extra-secret": "private",
+                   "accept": "application/json", "accept-encoding": "gzip"}
+        status, _, _ = post(self.proxy, claude_body(GPT_MODEL), headers)
+        self.assertEqual(status, 200)
+        sent = self.gpt.requests[-1]["headers"]
+        allowed = {"accept", "content-type", "anthropic-version", "anthropic-beta",
+                   "host", "content-length", "connection", "user-agent", "accept-encoding"}  # last five added by urllib
+        self.assertLessEqual(set(sent), allowed)
+        self.assertNotEqual(sent.get("accept-encoding"), "gzip")  # the caller's value is not forwarded
+        self.assertEqual(sent["anthropic-version"], "2023-06-01")
+        self.assertNotIn("authorization", sent)
+        self.assertNotIn("x-api-key", sent)
+        self.assertNotIn("cookie", sent)
+        self.assertNotIn("x-extra-secret", sent)
+
+    def test_gpt_sol_models_get_high_effort_on_messages_only(self):
+        body = json.dumps({"model": "gpt-6.2-sol[1m]", "max_tokens": 8, "messages": [],
+                           "metadata": {"user_id": "private"}, "output_config": {"effort": "medium"}}).encode()
+        status, _, _ = post(self.proxy, body, self.auth_headers())
+        self.assertEqual(status, 200)
+        sent = json.loads(self.gpt.requests[-1]["body"])
+        self.assertEqual(sent["output_config"]["effort"], "high")
+        self.assertEqual(sent["model"], "gpt-6.2-sol[1m]")
+        self.assertNotIn("metadata", sent)
+        count_body = json.dumps({"model": "gpt-6.2-sol", "messages": [], "output_config": {"effort": "low"}}).encode()
+        status, _, _ = self.proxy.request("POST", "/v1/messages/count_tokens", body=count_body,
+                                          headers={"content-type": "application/json", **self.auth_headers()})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.gpt.requests[-1]["path"], "/v1/messages/count_tokens")
+        self.assertEqual(json.loads(self.gpt.requests[-1]["body"])["output_config"]["effort"], "low")
+
+    def test_gpt_plain_model_gains_no_effort(self):
+        body = json.dumps({"model": "gpt-6.1", "max_tokens": 8, "messages": []}).encode()
+        status, _, _ = post(self.proxy, body, self.auth_headers())
+        self.assertEqual(status, 200)
+        self.assertNotIn("output_config", json.loads(self.gpt.requests[-1]["body"]))
+
+    def test_gpt_refuses_other_routes_and_bad_model_names_locally(self):
+        body = json.dumps({"model": "gpt-6.1", "messages": []}).encode()
+        status, _, _ = self.proxy.request("POST", "/v1/models", body=body,
+                                          headers={"content-type": "application/json", **self.auth_headers()})
+        self.assertEqual(status, 404)
+        status, _, _ = self.proxy.request("POST", "/v1/chat/completions", body=body,
+                                          headers={"content-type": "application/json", **self.auth_headers()})
+        self.assertEqual(status, 404)
+        for model in ("gpt-6 luna", "gpt-6_luna!"):
+            status, _, _ = post(self.proxy, json.dumps({"model": model, "messages": []}).encode(), self.auth_headers())
+            self.assertEqual(status, 400)
+        self.assertEqual(self.gpt.requests, [])
+        self.assertEqual(self.ollama.requests, [])
+        self.assertEqual(self.anthropic.requests, [])
+
+    def test_gpt_oss_and_colon_or_slash_models_go_to_ollama(self):
+        for model in ("gpt-oss:20b", "gpt-oss-120b", "gpt-6:latest", "gpt-6/luna"):
+            status, _, _ = post(self.proxy, json.dumps({"model": model, "messages": []}).encode(), self.auth_headers())
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(self.ollama.requests[-1]["body"])["model"], model)
+            self.assertEqual(self.ollama.requests[-1]["headers"]["authorization"], "Bearer ollama")
+        self.assertEqual(self.gpt.requests, [])
+        self.assertEqual(self.anthropic.requests, [])
+
+    def test_gpt_opener_ignores_proxy_env_vars(self):
+        dead_proxy = f"http://127.0.0.1:{free_port()}"
+        proxy = Proxy(self.ollama.port, self.anthropic.port, self.gpt.port,
+                      extra_env={"HTTP_PROXY": dead_proxy, "http_proxy": dead_proxy, "NO_PROXY": "", "no_proxy": ""})
+        try:
+            status, data, _ = post(proxy, claude_body(GPT_MODEL), self.auth_headers())
+            self.assertEqual(status, 200, data)
+            self.assertEqual(len(self.gpt.requests), 1)
+        finally:
+            proxy.stop()
+
+    def test_anthropic_redirect_is_refused_without_following(self):
+        sink = Backend("redirect-target")
+        try:
+            self.anthropic.redirect_to = f"http://127.0.0.1:{sink.port}/stolen"
+            status, data, _ = post(self.proxy, claude_body(OPUS), self.auth_headers())
+            self.assertEqual(status, 502)
+            self.assertIn(b"redirect refused", data)
+            self.assertEqual(sink.requests, [])
+        finally:
+            sink.close()
 
     def test_ollama_model_keeps_name_minus_1m_and_replaces_credentials(self):
         body = claude_body(OLLAMA_HF_MODEL)

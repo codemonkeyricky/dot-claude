@@ -2,14 +2,18 @@
 """Loopback Claude router that picks the backend from the request body's model name.
 
 Family routing, no fallbacks:
-- model starts with "gpt-": HYBRID_GPT_URL (default http://127.0.0.1:18765), body unchanged,
-  caller credentials dropped and Authorization set to "Bearer unused".
+- GPT family (starts with "gpt-", no ":" or "/", not "gpt-oss*"): HYBRID_GPT_URL (default
+  http://127.0.0.1:18765) on POST /v1/messages and /v1/messages/count_tokens only. "metadata" is
+  dropped, the model string keeps any [1m] suffix, "-sol" models get output_config.effort "high" on
+  /v1/messages, only accept/content-type/anthropic-version/anthropic-beta are sent, and no
+  Authorization header is sent. Other routes or malformed GPT model names are refused locally.
 - model starts with "claude-", or the request has no string model (e.g. GET): HYBRID_ANTHROPIC_URL
   (default https://api.anthropic.com), headers and body unchanged so OAuth passes through.
-- any other string model: Ollama (OLLAMA_HOST), model name kept with a trailing [1m] removed,
-  caller credentials dropped and Authorization set to "Bearer ollama".
-An unreachable backend gives a 502 naming that backend; backend HTTP error statuses are relayed.
-Stdlib only; no request headers, bodies, or credentials are logged.
+- any other string model (including gpt-oss:20b): Ollama (OLLAMA_HOST), model name kept with a
+  trailing [1m] removed, caller credentials dropped and Authorization set to "Bearer ollama".
+An unreachable backend gives a 502 naming that backend; upstream redirects are refused with a 502;
+backend HTTP error statuses are relayed. Stdlib only; no request headers, bodies, or credentials
+are logged.
 """
 import argparse
 import datetime
@@ -34,6 +38,8 @@ STRIP_HEADERS = ("x-api-key", "authorization")
 GPT_ALLOWED_HEADERS = {"accept", "content-type", "anthropic-version", "anthropic-beta"}
 TIMEOUT = 600
 MODEL_HINT = re.compile(r"\[1m\]$")
+GPT_MODEL_PATTERN = re.compile(r"^gpt-[A-Za-z0-9][A-Za-z0-9._:/-]*(?:\[1m\])?$", re.IGNORECASE)
+GPT_ROUTES = ("/v1/messages", "/v1/messages/count_tokens")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -41,10 +47,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-# Loopback backends ignore proxy env vars. The GPT opener also refuses redirects.
+# Loopback backends ignore proxy env vars. Upstream redirects are never followed.
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 GPT_OPENER = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
-REMOTE_OPENER = urllib.request.build_opener()
+REMOTE_OPENER = urllib.request.build_opener(NoRedirect())
 
 
 def is_hop_by_hop(name):
@@ -52,14 +58,35 @@ def is_hop_by_hop(name):
     return low in HOP_BY_HOP or low.startswith("proxy-")
 
 
+def is_gpt_family(model):
+    return (isinstance(model, str) and model.startswith("gpt-") and ":" not in model and "/" not in model
+            and not model.startswith("gpt-oss"))
+
+
 def backend_for(model):
     if not isinstance(model, str):
         return "anthropic"
-    if model.startswith("gpt-"):
-        return "gpt"
     if model.startswith("claude-"):
         return "anthropic"
+    if is_gpt_family(model):
+        return "gpt"
     return "ollama"
+
+
+def gpt_body(body, model, route):
+    """GPT request transformation: drop metadata, keep the model string, raise effort for -sol models."""
+    data = json.loads(body)
+    if not isinstance(data, dict):
+        raise ValueError("request body is not a JSON object")
+    data.pop("metadata", None)
+    bare = MODEL_HINT.sub("", model).lower()
+    if route == "/v1/messages" and bare.startswith("gpt-") and bare.endswith("-sol"):
+        config = data.get("output_config")
+        if not isinstance(config, dict):
+            config = {}
+            data["output_config"] = config
+        config["effort"] = "high"
+    return json.dumps(data).encode()
 
 
 def local_body(body, model):
@@ -132,16 +159,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 model = None
         backend = backend_for(model)
         if backend == "gpt":
-            self._handle_gpt(body, model, started)
+            self._handle_gpt(body, model, route, started)
         elif backend == "ollama":
             self._handle_ollama(body, model, started)
         else:
-            self._proxy(body, self._forward_headers(()), model, "anthropic", started, ANTHROPIC, REMOTE_OPENER)
+            self._proxy(body, self._forward_headers(()), model, "anthropic", started, ANTHROPIC, REMOTE_OPENER,
+                        reject_redirect=True)
 
-    def _handle_gpt(self, body, model, started):
+    def _handle_gpt(self, body, model, route, started):
+        if self.command != "POST" or route not in GPT_ROUTES:
+            self._send_error(404, "hybrid-proxy: GPT models are only served on POST /v1/messages and /v1/messages/count_tokens")
+            self._log(model, "none", 404, started)
+            return
+        if not GPT_MODEL_PATTERN.fullmatch(model):
+            self._send_error(400, "hybrid-proxy: unsupported GPT model name")
+            self._log(model, "none", 400, started)
+            return
+        try:
+            outgoing = gpt_body(body, model, route)
+        except ValueError:
+            self._send_error(400, "hybrid-proxy: malformed JSON request")
+            self._log(model, "none", 400, started)
+            return
         headers = self._forward_headers((), allow=GPT_ALLOWED_HEADERS)
-        headers["Authorization"] = "Bearer unused"
-        self._proxy(body, headers, model, "gpt", started, GPT, GPT_OPENER, reject_redirect=True)
+        self._proxy(outgoing, headers, model, "gpt", started, GPT, GPT_OPENER, reject_redirect=True)
 
     def _handle_ollama(self, body, model, started):
         try:
