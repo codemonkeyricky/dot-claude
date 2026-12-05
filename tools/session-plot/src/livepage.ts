@@ -864,6 +864,157 @@ function opdBlock(x: LiveSession, ax: RowAxis): string {
   );
 }
 
+// The overlay under "Tokens per minute": out/$ over time for the recent sessions on one linear 8 h axis.
+const OPD_WINDOW_MS = 8 * 60 * 60_000;
+const OPD_HOUR_MS = 60 * 60_000;
+const OPD_MAX_SESSIONS = 6;
+const OPD_TITLE_MAX = 40;
+const OPD_STEPS = [1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5, 1e6];
+// Colour slot (index into var(--m1)..var(--m6)) per session id. A drawn session keeps its slot while it
+// stays drawn; a session that drops out frees its slot, and new sessions take the lowest free slots.
+const opdSlots = new Map<string, number>();
+
+function opdTickLabel(v: number): string {
+  return v === 0 ? "0" : `${Number((v / 1000).toFixed(1))}k`;
+}
+
+function renderOpdChart(s: LiveSnapshot): void {
+  const box = $<HTMLElement>("opdChart");
+  const legend = $<HTMLElement>("opdLegend");
+  const now = Math.floor(s.now / 60_000) * 60_000;
+  const x0 = now - OPD_WINDOW_MS;
+  const x1 = now;
+  // Sessions in the given order (newest activity first), kept when a bucket in the window has out/$.
+  const drawn: { session: LiveSession; buckets: { t: number; v: number | null }[] }[] = [];
+  for (const session of s.sessions) {
+    if (drawn.length >= OPD_MAX_SESSIONS) break;
+    const buckets = (session.outSeries ?? [])
+      .filter((b) => b.t + OPD_BUCKET_MS > x0 && b.t < x1)
+      .sort((a, b) => a.t - b.t)
+      .map((b) => ({ t: b.t, v: outPerUsd(b.out, b.usd) }));
+    if (buckets.some((b) => b.v !== null)) drawn.push({ session, buckets });
+  }
+
+  // Colour slots: drop the sessions that are no longer drawn, then give each new one the lowest free slot.
+  const drawnIds = new Set(drawn.map((d) => d.session.id));
+  for (const id of [...opdSlots.keys()]) if (!drawnIds.has(id)) opdSlots.delete(id);
+  const taken = new Set<number>();
+  for (const d of drawn) {
+    const slot = opdSlots.get(d.session.id);
+    if (slot !== undefined) taken.add(slot);
+  }
+  for (const d of drawn) {
+    if (opdSlots.has(d.session.id)) continue;
+    let slot = 0;
+    while (taken.has(slot)) slot++;
+    taken.add(slot);
+    opdSlots.set(d.session.id, slot);
+  }
+
+  if (drawn.length === 0) {
+    box.innerHTML = `<p class="muted small">No out/$ data in the last 8 h.</p>`;
+    legend.innerHTML = "";
+    return;
+  }
+
+  let peak = 0;
+  for (const d of drawn) for (const b of d.buckets) if (b.v !== null && b.v > peak) peak = b.v;
+  const W = Math.max(280, Math.round(box.clientWidth || 343));
+  const H = 220;
+  const LEFT = 52;
+  const RIGHT = 8;
+  const TOP = 10;
+  const BOTTOM = 24;
+  const plotW = W - LEFT - RIGHT;
+  const plotH = H - TOP - BOTTOM;
+  const step = niceStep(peak * 1.1, 4, OPD_STEPS);
+  const yMax = Math.max(step, Math.ceil((peak * 1.1) / step) * step);
+  const X = (t: number): number => LEFT + ((t - x0) / OPD_WINDOW_MS) * plotW;
+  const Y = (v: number): number => TOP + plotH - (v / yMax) * plotH;
+  const f = (n: number): string => n.toFixed(1);
+
+  const out: string[] = [];
+  const n = drawn.length;
+  const label = `out/$ over time, last 8 hours, ${n} recent session${n === 1 ? "" : "s"}`;
+  out.push(`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(label)}">`);
+  const nY = Math.round(yMax / step);
+  for (let i = 0; i <= nY; i++) {
+    const v = i * step;
+    out.push(`<line class="grid" x1="${LEFT}" x2="${W - RIGHT}" y1="${f(Y(v))}" y2="${f(Y(v))}"/>`);
+    out.push(
+      `<text class="tick" x="${LEFT - 6}" y="${f(Y(v) + 4)}" text-anchor="end">${esc(opdTickLabel(v))}</text>`,
+    );
+  }
+
+  // Hour labels at local whole hours, every k-th hour so that neighbours are at least 40 px apart.
+  const pxPerHour = plotW / 8;
+  const every = [1, 2, 3, 4, 6].find((k) => k * pxPerHour >= 40) ?? 6;
+  const firstHour = new Date(x0);
+  firstHour.setMinutes(0, 0, 0);
+  let tickT = firstHour.getTime();
+  if (tickT < x0) tickT += OPD_HOUR_MS;
+  for (; tickT <= x1; tickT += OPD_HOUR_MS) {
+    if (new Date(tickT).getHours() % every !== 0) continue;
+    const x = X(tickT);
+    if (x < LEFT + 16 || x > W - RIGHT - 16) continue;
+    out.push(`<text class="tick" x="${f(x)}" y="${H - 6}" text-anchor="middle">${hhmm(tickT)}</text>`);
+  }
+
+  // One step line per drawn session, in its colour slot. A missing bucket or one with no out/$ breaks the line.
+  for (const { session, buckets } of drawn) {
+    const slot = opdSlots.get(session.id) ?? 0;
+    const path: string[] = [];
+    let prev: { t: number; y: number } | null = null;
+    for (const b of buckets) {
+      if (b.v === null) {
+        prev = null;
+        continue;
+      }
+      const xs = X(Math.max(b.t, x0));
+      const xe = X(Math.min(b.t + OPD_BUCKET_MS, x1));
+      const y = Y(b.v);
+      if (prev && prev.t + OPD_BUCKET_MS === b.t) path.push(`L${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
+      else path.push(`M${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
+      prev = { t: b.t, y };
+    }
+    if (path.length > 0) {
+      out.push(
+        `<path class="opd-series" data-id="${esc(session.id)}" d="${path.join("")}" fill="none" stroke-width="2" ` +
+          `style="stroke:var(--m${slot + 1})"/>`,
+      );
+    }
+  }
+
+  // Transparent hit columns, one per 5-minute bucket that some drawn session has data for. They carry no
+  // data-t, so clicks on them do not select a minute on the other charts.
+  const starts = new Set<number>();
+  for (const d of drawn) for (const b of d.buckets) if (b.v !== null) starts.add(b.t);
+  for (const bt of [...starts].sort((a, b) => a - b)) {
+    const lines = [hhmm(bt)];
+    for (const d of drawn) {
+      const b = d.buckets.find((x) => x.t === bt);
+      if (b && b.v !== null) lines.push(`${shorten(d.session.title, OPD_TITLE_MAX)} · out/$ ${fmtOutPerUsd(b.v)}`);
+    }
+    const xs = X(Math.max(bt, x0));
+    const xe = X(Math.min(bt + OPD_BUCKET_MS, x1));
+    out.push(
+      `<rect class="col" x="${f(xs)}" y="${TOP}" width="${f(Math.max(xe - xs, 1.5))}" height="${plotH}"><title>${esc(lines.join("\n"))}</title></rect>`,
+    );
+  }
+  out.push("</svg>");
+  box.innerHTML = out.join("");
+
+  legend.innerHTML = drawn
+    .map(({ session }) => {
+      const slot = opdSlots.get(session.id) ?? 0;
+      return (
+        `<span title="${esc(session.title)}"><i class="sw" style="background:var(--m${slot + 1})"></i>` +
+        `${esc(shorten(session.title, OPD_TITLE_MAX))}</span>`
+      );
+    })
+    .join("");
+}
+
 function branchesBlock(x: LiveSession, now: number): string {
   const head = branchHeader(x);
   const ax = rowAxis(x.branches, now);
@@ -1145,6 +1296,7 @@ function render(s: LiveSnapshot): void {
   renderLegend();
   renderChart(s);
   renderTokens(s);
+  renderOpdChart(s);
   renderReadout(s);
   renderCards(s);
   refreshOpenTasks(s);
@@ -1167,6 +1319,7 @@ function connect(): void {
 
 const chartEl = $<HTMLElement>("chart");
 const tokChartEl = $<HTMLElement>("tokChart");
+const opdChartEl = $<HTMLElement>("opdChart");
 for (const el of [chartEl, tokChartEl]) {
   el.addEventListener("pointerover", (e) => selectMinute(e.target));
   el.addEventListener("pointerdown", (e) => selectMinute(e.target));
@@ -1192,11 +1345,13 @@ const redraw = (): void => {
   lastWidth = chartEl.clientWidth;
   renderChart(snap);
   renderTokens(snap);
+  renderOpdChart(snap);
 };
 if (typeof ResizeObserver !== "undefined") {
   const ro = new ResizeObserver(redraw);
   ro.observe(chartEl);
   ro.observe(tokChartEl);
+  ro.observe(opdChartEl);
 } else {
   window.addEventListener("resize", redraw);
 }

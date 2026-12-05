@@ -36,6 +36,14 @@ http://127.0.0.1:4395/live shows usage as it happens:
   drawn as a step line. Its y scale is per row, set to that row's peak bucket, and the head gives the peak.
   Hovering a bucket shows its time, out/$, output tokens and cost.
 
+Under "Tokens per minute" an overlay chart, "out/$ over time (last 8 h, recent sessions)", draws
+the out/$ step line of up to 6 recent sessions on one 8 h linear time axis, ending at the newest
+minute. Sessions keep the order of the snapshot (newest activity first) and must have at least
+one 5-minute bucket with out/$ in the window. Each session keeps its colour (`var(--m1)`..`var(--m6)`)
+while it stays drawn, and the legend lists the sessions with their titles. Hovering a 5-minute
+bucket shows its time and each session's out/$ there. The chart is redrawn on resize, and
+it says "No out/$ data in the last 8 h." when no drawn session has data.
+
 The session plot is live at `/?session=<id>&live=1`. It refetches the session (at most every
 3 s) when the server reports that one of its transcripts changed.
 
