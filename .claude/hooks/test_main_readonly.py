@@ -260,9 +260,9 @@ class ReadOnlyShapes(unittest.TestCase):
             pl = lambda c: {"tool_name": "Bash", "tool_input": {"command": c}, "cwd": d}
             self.assertEqual(run(pl("gh pr view 12")), "allow")
             self.assertEqual(run(pl("awk '{print}' f")), "allow")
-            # main may run gh api writes (only merges and DELETE are denied); git branch -D stays denied
+            # main's gh api is read-only (GET and HEAD, inline graphql queries); git branch -D stays denied
             self.assertEqual(run(pl("gh pr merge 1")), "deny")
-            self.assertEqual(run(pl("gh api -f a=b repos/o/r")), "allow")
+            self.assertEqual(run(pl("gh api -f a=b repos/o/r")), "deny")
             self.assertEqual(run(pl("git branch -D x")), "deny")
             repo = _git_repo(d + "/repo")
             self.assertEqual(run(dict(pl("rm x"), cwd=repo)), "deny")
@@ -1191,9 +1191,9 @@ class MainNoLooserThanOrigin(unittest.TestCase):
     def test_main_git_and_gh_are_origin_read_only(self):
         for c in ["gh gist view abc", "gh gist list", "git -C %s log" % self.repo, "gh pr view 1", "git status",
                   "git log -1 --oneline", "gh api repos/o/r/pulls", "gh pr ready 1", "gh pr create",
-                  "gh gist edit x", "gh api -X POST repos/o/r", "gh issue create -t x"]:
+                  "gh gist edit x", "gh issue create -t x"]:
             self.bash(c, want="allow")
-        for c in ["git push", "git commit -m x", "git reset --hard", "git checkout main", "git clean -fd",
+        for c in ["gh api -X POST repos/o/r", "git push", "git commit -m x", "git reset --hard", "git checkout main", "git clean -fd",
                   "git branch -D x", "git stash pop", "git pull", "git merge x", "git fetch && git push",
                   "git status | git push", "gh pr merge 1", "bash -c 'git push'", "sudo git push",
                   "env git push", "nohup git push", "xargs git push", "exec git push",
@@ -1438,14 +1438,41 @@ MAIN_GIT_GH_ROWS = [
     ("gh release create v1", "allow", "main"), ("gh workflow run x", "allow", "main"),
     ("gh repo view", "allow", "main"), ("gh repo delete o/r --yes", "deny", "main"), ("gh repo sync", "deny", "main"),
     ("gh gist edit x", "allow", "main"), ("gh gist view abc", "allow", "main"),
-    ("gh api repos/o/r/pulls", "allow", "main"), ("gh api -X POST repos/o/r/issues", "allow", "main"),
-    ("gh api -f a=b repos/o/r", "allow", "main"), ("gh api -X DELETE repos/o/r/issues/1", "deny", "main"),
+    ("gh api repos/o/r/pulls", "allow", "main"), ("gh api -X POST repos/o/r/issues", "deny", "main"),
+    ("gh api -f a=b repos/o/r", "deny", "main"), ("gh api -X DELETE repos/o/r/issues/1", "deny", "main"),
     ("gh api --method DELETE repos/o/r/x", "deny", "main"), ("gh api -X PUT repos/o/r/pulls/1/merge", "deny", "main"),
     ("gh api repos/o/r/pulls/1/merges -f x=1", "deny", "main"),
     ("gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:1}){pullRequest{id}}}'", "deny", "main"),
     ("gh alias list", "allow", "main"), ("gh alias set x y", "deny", "main"),
     ("gh extension list", "allow", "main"), ("gh extension install x", "deny", "main"),
     ("gh auth token", "deny", "main"), ("gh secret set X", "deny", "main"), ("gh frobnicate", "deny", "main"),
+    # review round 1: heads/ ref prefix for push and fetch destinations
+    ("git push origin heads/main", "deny", "feat"), ("git push origin feat:heads/main", "deny", "feat"),
+    ("git push origin heads/master", "deny", "feat"), ("git push origin feature/main-fix", "allow", "feat"),
+    ("git push origin feat:heads/feat", "allow", "feat"), ("git fetch origin x:heads/main", "deny", "main"),
+    ("git fetch --upd origin feat", "deny", "main"), ("git fetch --refmap=refs/heads/*:refs/heads/* origin feat", "deny", "main"),
+    ("git push --mi origin feat", "deny", "feat"), ("git push --al origin feat", "deny", "feat"),
+    # review round 1: abbreviated long options (git accepts any unique prefix)
+    ("git branch --d main", "deny", "main"), ("git branch --de master", "deny", "main"),
+    ("git branch --m main x", "deny", "main"), ("git branch --mo main x", "deny", "main"),
+    ("git worktree add --fo ../wt", "deny", "main"),
+    # review round 1: gh subcommand window (flag values must not hide the subcommand) and aliases
+    ("gh pr -R owner/repo -R owner/repo merge 26 --squash", "deny", "main"),
+    ("gh pr --body x -R owner/repo merge 26", "deny", "main"), ("gh -R status pr merge 26", "deny", "main"),
+    ("gh pr co 26", "deny", "main"), ("gh pr view 26", "allow", "main"), ("gh pr -R o/r view 26", "allow", "main"),
+    ("gh pr create --draft --base main --title x --body y", "allow", "main"),
+    ("gh --version", "allow", "main"), ("gh -R o/r pr view 1", "deny", "main"),
+    # review round 1: gh api is read-only for main (GET or HEAD; inline graphql queries)
+    ("gh api graphql -F query=@/tmp/q.graphql -f id=PR_x", "deny", "main"),
+    ("gh api graphql -Fquery=@q.graphql", "deny", "main"), ("gh api graphql --input body.json", "deny", "main"),
+    ("gh api graphql -f query='mutation { x }'", "deny", "main"),
+    ("gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc -F force=true", "deny", "main"),
+    ("gh api -X PUT repos/o/r/contents/f -f message=x -f content=eA== -f branch=main", "deny", "main"),
+    ("gh api repos/o/r/issues -f title=x", "deny", "main"), ("gh api -iXDELETE repos/o/r", "deny", "main"),
+    ("gh api --method=POST repos/o/r/forks", "deny", "main"),
+    ("gh api repos/o/r/pulls/26", "allow", "main"), ("gh api repos/o/r --jq .name", "allow", "main"),
+    ("gh api -X GET search/issues -f q=x", "allow", "main"), ("gh api --paginate repos/o/r/pulls", "allow", "main"),
+    ("gh api graphql -f query='query { viewer { login } }'", "allow", "main"),
 ]
 
 

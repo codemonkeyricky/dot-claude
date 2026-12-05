@@ -333,6 +333,16 @@ def _git_branch(args):
 
 
 MAIN_BRANCHES = ("main", "master")
+
+
+def _is_main_ref(ref):
+    """True when git would resolve ref to main or master: refs/ and then heads/ are stripped first, so heads/main
+    and refs/heads/main name the same branch as main."""
+    name = ref[len("refs/"):] if ref.startswith("refs/") else ref
+    name = name[len("heads/"):] if name.startswith("heads/") else name
+    return name in MAIN_BRANCHES
+
+
 GIT_MAIN_DENY = {"checkout", "switch", "restore", "reset", "merge", "rebase", "cherry-pick", "revert", "am", "apply",
                  "commit", "add", "rm", "mv", "clean", "pull", "checkout-index", "read-tree", "update-index",
                  "update-ref", "filter-branch", "sparse-checkout", "bisect", "submodule"}  # stash is handled apart
@@ -366,14 +376,20 @@ def _git_split(args):
 
 def _fetch_refspecs(rest):
     """git fetch: a refspec may not write refs/heads/main or master, and a forced (+) refspec may write only
-    refs/remotes/ or refs/tags/. A wildcard destination outside those two is refused too."""
+    refs/remotes/ or refs/tags/. A wildcard destination outside those two is refused too. --update-head-ok (-u)
+    and --refmap (prefixes count) can write the current branch or remap refs, so they are refused."""
+    for a in rest:
+        if _prefix_flag(a, "--update-head-ok", 3) or _prefix_flag(a, "--refmap", 3):
+            return False, "git fetch %s is not allowed" % a
+        if a.startswith("-") and not a.startswith("--") and "u" in a[1:]:
+            return False, "git fetch %s (update-head-ok, -u) is not allowed" % a
     for r in [a for a in rest if not a.startswith("-")][1:]:
         force = r.startswith("+")
         body = r[1:] if force else r
         if ":" not in body:
             continue
         dst = body.split(":", 1)[1]
-        if dst in MAIN_BRANCHES or dst in ("refs/heads/main", "refs/heads/master"):
+        if _is_main_ref(dst):
             return False, "git fetch %s would write %s" % (r, dst)
         if "*" in dst and not dst.startswith(("refs/remotes/", "refs/tags/")):
             return False, "git fetch %s has a wildcard destination outside refs/remotes or refs/tags" % r
@@ -454,9 +470,9 @@ def _main_branch(rest, where):
         if a.startswith("--"):
             if _prefix_flag(a, "--force", 3):
                 return False, "git branch --force is not allowed"
-            if _prefix_flag(a, "--delete", 5):
+            if _prefix_flag(a, "--delete", 3):
                 delete = True
-            elif _prefix_flag(a, "--move", 4):
+            elif _prefix_flag(a, "--move", 3):
                 rename = True
             continue
         if a.startswith("-") and a != "-":
@@ -483,7 +499,8 @@ PUSH_DENY_LONG = ("--all", "--mirror", "--delete", "--prune", "--force", "--forc
 
 def _main_push(rest, where):
     """Main's push: never forced, deleting, mirror, all, prune or --repo, and never to main or master. With no
-    refspec git pushes the current branch, so that branch must be known and not main or master."""
+    refspec git pushes the current branch, so that branch must be known and not main or master. Ref names are
+    compared after refs/ and heads/ are stripped (_is_main_ref)."""
     pos = []
     i = 0
     while i < len(rest):
@@ -521,8 +538,7 @@ def _main_push(rest, where):
                     return False, "git push HEAD with an unknown branch"
         if "*" in dst:
             return False, "git push refspec %s has a wildcard destination" % r
-        name = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
-        if name in MAIN_BRANCHES or dst in ("HEAD", "@"):
+        if _is_main_ref(dst) or dst in ("HEAD", "@"):
             return False, "git push to %s is not allowed (main and master are never pushed)" % dst
     return True, ""
 
@@ -1617,60 +1633,138 @@ def _git_denial(args, cwd, shown):
 
 GH_MAIN_TOP = {"pr", "issue", "run", "repo", "release", "workflow", "gist", "api", "search", "status", "label",
                "browse", "alias", "extension", "cache", "project", "ruleset", "variable", "help", "version"}
-GH_MAIN_DENY_WORDS = {"pr": {"merge", "checkout"}, "repo": {"delete", "sync"}, "alias": {"set", "import"},
+GH_MAIN_DENY_WORDS = {"pr": {"merge", "checkout", "co"}, "repo": {"delete", "sync"}, "alias": {"set", "import"},
                       "extension": {"install", "exec"}}
 
 
-def _gh_api_main(args):
-    """gh api for main: DELETE is refused; a non-GET call (an explicit method, or a body from -f/-F/--input) to a
-    path ending in /merge or /merges is refused; a graphql call that names mergePullRequest is refused."""
-    method, body, paths = None, False, []
-    i = 1
+GH_API_SHORT_VALUE = {"F": "--field", "f": "--raw-field", "H": "--header", "X": "--method", "q": "--jq",
+                      "t": "--template", "p": "--preview"}  # pflag short flags that take a value
+GH_API_LONG_VALUE = {"--method", "--field", "--raw-field", "--input", "--header", "--jq", "--template", "--preview",
+                     "--hostname", "--cache"}
+GH_API_LONG_BOOL = {"--include", "--paginate", "--slurp", "--silent", "--verbose"}
+
+
+def _gh_api_parse(args):
+    """Parse the argv after `gh api` like pflag: (positionals, options), options a list of (long name, value or
+    None). A value flag takes the rest of a short token (a leading = is stripped) or else the next token. -i is
+    --include. Returns None for any option it does not know (the caller denies)."""
+    pos, opts = [], []
+    i = 0
     while i < len(args):
         a = args[i]
-        if a in ("-X", "--method"):
-            method = args[i + 1] if i + 1 < len(args) else ""
-            i += 2
-            continue
-        if a.startswith("--method="):
-            method = a.split("=", 1)[1]
-        elif a.startswith("-X") and not a.startswith("--"):
-            method = a[2:].lstrip("=")
-        elif a in ("-f", "-F", "--field", "--raw-field", "--input") or a.startswith(("--field=", "--raw-field=", "--input=")):
-            body = True
-        elif a.startswith("-") and not a.startswith("--") and ("f" in a[1:] or "F" in a[1:]):
-            body = True
-        elif not a.startswith("-"):
-            paths.append(a)
         i += 1
-    if method is not None and method.upper() == "DELETE":
-        return False, "gh api DELETE is not allowed"
+        if a == "--":
+            pos += args[i:]
+            break
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if name in GH_API_LONG_VALUE:
+                if not eq:
+                    if i >= len(args):
+                        return None
+                    val = args[i]
+                    i += 1
+                opts.append((name, val))
+            elif name in GH_API_LONG_BOOL and not eq:
+                opts.append((name, None))
+            else:
+                return None
+        elif a.startswith("-") and a != "-":
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch in GH_API_SHORT_VALUE:
+                    rest = a[j + 1:]
+                    if rest.startswith("="):
+                        val = rest[1:]
+                    elif rest:
+                        val = rest
+                    else:
+                        if i >= len(args):
+                            return None
+                        val = args[i]
+                        i += 1
+                    opts.append((GH_API_SHORT_VALUE[ch], val))
+                    break
+                if ch == "i":
+                    opts.append(("--include", None))
+                    j += 1
+                    continue
+                return None
+        else:
+            pos.append(a)
+    return pos, opts
+
+
+def _gh_graphql_main(opts):
+    """gh api graphql for main: an inline query= field only, no body file (--input, or @file in -F), GET or POST,
+    and a query that is not a mutation (no `mutation` word, no leading $, no backtick, no $( )."""
+    if any(n == "--input" for n, _ in opts):
+        return False, "gh api graphql --input (a body file) is not allowed for main"
+    queries = []
+    for n, v in opts:
+        if n in ("--field", "--raw-field"):
+            key, _, part = v.partition("=")
+            if n == "--field" and part.startswith("@"):
+                return False, "gh api graphql reads a file (-F @file) and is not allowed for main"
+            if key == "query" and "=" in v:
+                queries.append(part)
+        elif n == "--method" and v.upper() not in ("GET", "POST"):
+            return False, "gh api graphql %s is not allowed for main (GET or POST only)" % v
+    if not queries:
+        return False, "gh api graphql needs an inline query= field"
+    for q in queries:
+        if "mutation" in q.lower() or q.lstrip().startswith("$") or "`" in q or "$(" in q:
+            return False, "gh api graphql query is a mutation or dynamic, not allowed for main"
+    return True, ""
+
+
+def _gh_api_main(args):
+    """gh api is read-only for main: GET and HEAD, and graphql only as an inline query (_gh_graphql_main). Any
+    option the parser does not know is refused, and so is a method-override header. Fields or --input with no
+    explicit method make gh POST, so they are refused too."""
     if any("mergepullrequest" in a.lower() for a in args):
         return False, "gh api graphql mergePullRequest is not allowed"
-    is_get = (method is None and not body) or (method is not None and method.upper() == "GET")
-    if not is_get:
-        for p in paths:
-            norm = p.split("?", 1)[0].rstrip("/")
-            if norm.endswith("/merge") or norm.endswith("/merges"):
-                return False, "non-GET gh api to %s (a merge) is not allowed" % p
+    parsed = _gh_api_parse(args[1:])
+    if parsed is None:
+        return False, "gh api option not recognised (main's gh api is read-only)"
+    pos, opts = parsed
+    if len(pos) != 1:
+        return False, "gh api needs exactly one endpoint"
+    for n, v in opts:
+        if n == "--header" and "method-override" in (v or "").lower():
+            return False, "gh api method-override header is not allowed"
+    if pos[0].lstrip("/") == "graphql":
+        return _gh_graphql_main(opts)
+    methods = [(v or "") for n, v in opts if n == "--method"]
+    for m in methods:
+        if m.upper() not in ("GET", "HEAD"):
+            return False, "gh api %s is not allowed for main (GET and HEAD only)" % m
+    body = any(n in ("--field", "--raw-field", "--input") for n, _ in opts)
+    if body and not methods:
+        return False, "gh api with fields or --input sends a POST, which main may not run"
     return True, ""
 
 
 def _gh_main(args):
     """Main's gh, decided by a denylist: unrecognised top-level commands (they may be aliases or extensions) are
-    refused, and so are pr merge/checkout, repo delete/sync, alias set/import, extension install/exec and the
-    api forms in _gh_api_main. Everything else is allowed."""
+    refused, and so are the api forms in _gh_api_main. Any later word that is a GH_MAIN_DENY_WORDS entry for the
+    top command is refused wherever it sits, so flag values cannot push the subcommand out of the check."""
+    if args in (["--version"], ["--help"], ["-h"]):
+        return True, ""
     if not args:
         return False, "gh needs a command"
     top = args[0]
+    if top.startswith("-"):
+        return False, "gh %s: the command must come first (no global flags for main)" % top
     if top not in GH_MAIN_TOP:
         return False, "gh %s is not a known main-session command (it may be an alias or extension)" % top
     if top == "api":
         return _gh_api_main(args)
-    words = [a for a in args[1:] if not a.startswith("-")][:2]
-    bad = GH_MAIN_DENY_WORDS.get(top, set()).intersection(words)
-    if bad:
-        return False, "gh %s %s is not allowed for main" % (top, sorted(bad)[0])
+    deny_words = GH_MAIN_DENY_WORDS.get(top, set())
+    for a in args[1:]:
+        if not a.startswith("-") and a in deny_words:
+            return False, "gh %s %s is not allowed for main" % (top, a)
     return True, ""
 
 
