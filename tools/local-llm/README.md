@@ -31,7 +31,7 @@ tools/local-llm/setup.sh
 
 Run it from the repo checkout. It checks Ollama, starts the server, verifies that the default model is pulled, and warms it. It never pulls a model. If `qwen3-coder:30b` is named by an older config but only `qwen3-coder:latest` is pulled, setup creates the 30b tag from it with `ollama cp`. Otherwise it prints the `ollama pull` command and exits 1. Re-running setup is safe.
 
-`setup.sh` also still creates symlinks for the retired launchers (`claude-local`, `claude-anthropic`, `claude-gpt`) in `~/.local/bin`. It does not link `claude-hybrid`. Put the launcher on the PATH yourself, from the checkout root:
+`setup.sh` links `claude-hybrid` into `~/.local/bin` and removes the symlinks of the retired launchers (`claude-gpt`, `claude-local`, `claude-local-all`, `claude-route`, `claude-anthropic`). To link it by hand instead, run from the checkout root:
 
 ```
 mkdir -p ~/.local/bin
@@ -242,6 +242,7 @@ Notes for the change:
 - The `gpt` preset puts `sol` on main and plan and `luna` on executors. The old `claude-gpt` mapped the sonnet alias to `terra`; the new preset does not use `terra`.
 - The shell `claude` shim is retired. Plain `claude` no longer goes through a router.
 - Stock `claude` does not clean up stale background daemons from another mode. `claude-hybrid` does.
+- If a shell startup file (e.g. ~/.bashrc) defines a `claude()` function that calls claude-route, delete that function. `setup.sh` does not edit shell files.
 
 ## Caveats
 

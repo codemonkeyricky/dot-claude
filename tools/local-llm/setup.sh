@@ -102,6 +102,8 @@ claude-anthropic -> claude-hybrid (default) or stock claude
 notes:
 - A router that is already running keeps the old code: restart it with `systemctl --user restart hybrid-proxy`,
   or run `tools/local-llm/hybrid-proxy.sh down` and then start claude-hybrid again.
+- If a shell startup file (e.g. ~/.bashrc) defines a `claude()` function that calls claude-route, delete that function.
+  This script does not edit shell files.
 - An old `claude-gpt --hybrid` router listens on port 18766 and writes its pid to
   ~/.local/state/claude-local/hybrid-proxy-gpt.pid. hybrid-proxy.sh no longer manages that profile. Once no session
   uses it, stop that pid by hand.
