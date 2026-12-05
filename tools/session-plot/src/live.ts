@@ -919,6 +919,21 @@ export class LiveIndex extends EventEmitter {
       const outSeries = [...outBuckets.entries()]
         .sort((a, b) => a[0] - b[0])
         .map(([t, v]) => ({ t, out: v.out, usd: v.usd }));
+      // Cumulative out/$ starts from everything outside the buckets: all-time totals (messages older than
+      // the 7-day retention included) minus the bucket sums. Clamped at 0 against float residue.
+      let allOut = 0;
+      let allUsd = 0;
+      for (const f of files) {
+        allOut += f.totalTok.out;
+        allUsd += f.totalUsd;
+      }
+      let bucketOut = 0;
+      let bucketUsd = 0;
+      for (const b of outSeries) {
+        bucketOut += b.out;
+        bucketUsd += b.usd;
+      }
+      const outBase = { out: Math.max(0, allOut - bucketOut), usd: Math.max(0, allUsd - bucketUsd) };
 
       const titleSrc = sess.main;
       sessions.push({
@@ -941,6 +956,7 @@ export class LiveIndex extends EventEmitter {
         activeSubagents,
         branches,
         outSeries,
+        outBase,
       });
     }
 

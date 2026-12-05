@@ -31,18 +31,23 @@ http://127.0.0.1:4395/live shows usage as it happens:
 - Each card's branch graph (last 8 h) draws the main trunk in model runs: each stretch of
   main-session messages on one model gets that model's colour, so a plan-model and a build-model
   stretch read as two colours along the trunk. Subagents fork off the trunk and merge back as before.
-- Under the branch graph, an out/$ plot shows the session's output tokens per dollar over the same
-  8 h window and time axis. It uses 5-minute buckets across the main session and its subagents,
-  drawn as a step line. Its y scale is per row, set to that row's peak bucket, and the head gives the peak.
-  Hovering a bucket shows its time, out/$, output tokens and cost.
+- Under the branch graph, a cumulative out/$ plot shows the session's output tokens over its list-price
+  dollars, both counted from session start (main and subagents) through each moment, on the same 8 h
+  window and time axis. The 8 h window only limits what is drawn: the running sums include everything
+  before it. The 5-minute buckets are drawn as a continuous step line, held across gaps and to the
+  window's end. Its y scale is per row, set to that row's peak value, and the head gives the latest
+  value (`cumulative out/$ · <value>`). Hovering a bucket shows its time, the cumulative out/$, and the
+  cumulative output tokens and cost.
 
-Under "Tokens per minute" an overlay chart, "out/$ over time (last 8 h, recent sessions)", draws
-the out/$ step line of up to 6 recent sessions on one 8 h linear time axis, ending at the newest
-minute. Sessions keep the order of the snapshot (newest activity first) and must have at least
-one 5-minute bucket with out/$ in the window. Each session keeps its colour (`var(--m1)`..`var(--m6)`)
-while it stays drawn, and the legend lists the sessions with their titles. Hovering a 5-minute
-bucket shows its time and each session's out/$ there. The chart is redrawn on resize, and
-it says "No out/$ data in the last 8 h." when no drawn session has data.
+Under "Tokens per minute" an overlay chart, "cumulative out/$ over time (last 8 h, recent sessions)", draws
+the cumulative out/$ step line of up to 6 recent sessions on one 8 h linear time axis, ending at the newest
+minute. Each line starts at the window's start if the session already has a value there, otherwise at its
+first bucket, and is held across gaps and to the window's end. Sessions keep the order of the snapshot
+(newest activity first) and must have at least one 5-minute bucket with out/$ in the window. Each session
+keeps its colour (`var(--m1)`..`var(--m6)`) while it stays drawn, and the legend lists the sessions with
+their titles. Hovering a 5-minute column shows its time and each session's cumulative out/$ as of that
+column. The chart is redrawn on resize, and it says "No out/$ data in the last 8 h." when no drawn session
+has data.
 
 The session plot is live at `/?session=<id>&live=1`. It refetches the session (at most every
 3 s) when the server reports that one of its transcripts changed.

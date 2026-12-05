@@ -797,23 +797,100 @@ function branchesSvg(x: LiveSession, ax: RowAxis): string {
   );
 }
 
-// out/$ over time: a step line of the 5-minute buckets, on the fork graph's axis (see rowAxis).
+// out/$ over time: a cumulative out/$ step line on the fork graph's axis (see rowAxis). The value at t is the
+// session's output tokens over its list-price dollars from session start through t; the 8 h window only limits
+// what is drawn.
 const OPD_H = 32; // viewBox height
 const OPD_BUCKET_MS = 5 * 60_000; // bucket width, as OUT_BUCKET_MS in live.ts
+
+// Cumulative out/$ of a session. The running sums start at outBase (everything before the buckets) and add each
+// outSeries bucket in ascending t. Built over every bucket before any window filter, so a bucket older than the
+// visible window still counts. A point's v is null while the cumulative dollars are zero.
+interface CumPoint {
+  t: number;
+  cumOut: number;
+  cumUsd: number;
+  v: number | null;
+}
+interface CumOpd {
+  base: number | null; // the value before the first bucket (outBase alone)
+  points: CumPoint[];
+}
+
+function cumulativeOpd(x: LiveSession): CumOpd {
+  let cumOut = x.outBase?.out ?? 0;
+  let cumUsd = x.outBase?.usd ?? 0;
+  const base = outPerUsd(cumOut, cumUsd);
+  const points = [...(x.outSeries ?? [])]
+    .sort((a, b) => a.t - b.t)
+    .map((s) => {
+      cumOut += s.out;
+      cumUsd += s.usd;
+      return { t: s.t, cumOut, cumUsd, v: outPerUsd(cumOut, cumUsd) };
+    });
+  return { base, points };
+}
+
+// The cumulative value in effect at time t: the last bucket starting at or before t, else the base value.
+function valueAt(c: CumOpd, t: number): number | null {
+  let v = c.base;
+  for (const p of c.points) {
+    if (p.t > t) break;
+    v = p.v;
+  }
+  return v;
+}
+
+// The cumulative value over [x0, x1] as runs of one value each. The value in effect at x0 starts the first run
+// at x0 (held from the window start), each bucket starting inside the window starts a new run, and the last value
+// is held to x1. Only a null value draws nothing, so a missing bucket does not break the line.
+interface OpdRun {
+  t0: number;
+  t1: number;
+  v: number;
+}
+function opdRuns(c: CumOpd, x0: number, x1: number): OpdRun[] {
+  const runs: OpdRun[] = [];
+  let cur = valueAt(c, x0);
+  let from = x0;
+  for (const p of c.points) {
+    if (p.t <= x0 || p.t >= x1) continue;
+    if (cur !== null) runs.push({ t0: from, t1: p.t, v: cur });
+    from = p.t;
+    cur = p.v;
+  }
+  if (cur !== null && x1 > from) runs.push({ t0: from, t1: x1, v: cur });
+  return runs;
+}
+
+// The step path of runs on the given scales. A run that starts where the previous one ended continues the same
+// subpath (its vertical step is drawn from the previous end); a null gap starts a new subpath.
+function opdPath(runs: OpdRun[], X: (t: number) => number, Y: (v: number) => number, f: (n: number) => string): string {
+  let d = "";
+  let prevEnd: number | null = null;
+  for (const r of runs) {
+    const xs = X(r.t0);
+    const xe = X(r.t1);
+    const y = Y(r.v);
+    d += prevEnd === r.t0 ? `L${f(xs)} ${f(y)}L${f(xe)} ${f(y)}` : `M${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`;
+    prevEnd = r.t1;
+  }
+  return d;
+}
 
 function opdBlock(x: LiveSession, ax: RowAxis): string {
   const { x0, x1, axis } = ax;
   const X = axis.x;
   const f = (n: number): string => n.toFixed(2);
   const mid = OPD_H / 2;
-  // Buckets wholly before the window are not drawn.
-  const buckets = (x.outSeries ?? []).filter((s) => s.t + OPD_BUCKET_MS > x0);
-  const ratios = buckets.map((s) => outPerUsd(s.out, s.usd));
-  let peak: number | null = null;
-  for (const v of ratios) if (v !== null && (peak === null || v > peak)) peak = v;
-  const scale = peak !== null && peak > 0 ? peak : 1;
+  const c = cumulativeOpd(x);
+  const runs = opdRuns(c, x0, x1);
+  let peak = 0;
+  for (const r of runs) if (r.v > peak) peak = r.v;
+  const scale = peak > 0 ? peak : 1;
   const Y = (v: number): number => OPD_H - 1 - (v / scale) * (OPD_H - 2);
-  const head = peak === null ? "out/$ over time · —" : `out/$ over time · peak ${fmtOutPerUsd(peak)}`;
+  const latest = valueAt(c, Number.POSITIVE_INFINITY);
+  const head = `cumulative out/$ · ${latest === null ? "—" : fmtOutPerUsd(latest)}`;
   const parts: string[] = [
     `<line class="opd-base" x1="0" y1="${f(OPD_H - 1)}" x2="${BR_W}" y2="${f(OPD_H - 1)}" style="stroke:var(--grid)" ` +
       `stroke-width="1" vector-effect="non-scaling-stroke"/>`,
@@ -824,43 +901,29 @@ function opdBlock(x: LiveSession, ax: RowAxis): string {
         `fill="none" stroke-width="1" style="stroke:var(--muted)" vector-effect="non-scaling-stroke"/>`,
     );
   }
-  // The step line: each bucket is a horizontal run; adjacent buckets join with a vertical segment, and
-  // a missing bucket (or one with no ratio) breaks the path.
-  const path: string[] = [];
-  const rects: string[] = [];
-  let prev: { t: number; y: number } | null = null;
-  buckets.forEach((s, i) => {
-    const v = ratios[i];
-    const xs = X(Math.max(s.t, x0));
-    const xe = X(Math.min(s.t + OPD_BUCKET_MS, x1));
-    // Transparent full-height hit area with the bucket's figures, at least 1.5 units wide.
-    const rw = Math.max(xe - xs, 1.5);
-    const rx = Math.min(xs, BR_W - rw);
-    const tip = `${hhmm(s.t)} · out/$ ${fmtOutPerUsd(v)} · ${tokShort(s.out)} out · ${usd(s.usd)}`;
-    rects.push(
-      `<rect x="${f(rx)}" y="0" width="${f(rw)}" height="${OPD_H}" fill="transparent"><title>${esc(tip)}</title></rect>`,
-    );
-    if (v === null) {
-      prev = null;
-      return;
-    }
-    const y = Y(v);
-    if (prev && prev.t + OPD_BUCKET_MS === s.t) path.push(`L${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
-    else path.push(`M${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
-    prev = { t: s.t, y };
-  });
-  if (path.length > 0) {
+  if (runs.length > 0) {
     parts.push(
-      `<path class="opd-line" d="${path.join("")}" fill="none" stroke-width="1.5" style="stroke:var(--fg)" ` +
+      `<path class="opd-line" d="${opdPath(runs, X, Y, f)}" fill="none" stroke-width="1.5" style="stroke:var(--fg)" ` +
         `vector-effect="non-scaling-stroke"/>`,
     );
   }
-  parts.push(...rects);
-  const label = peak === null ? "out/$ over time, no data" : `out/$ over time, peak ${fmtOutPerUsd(peak)}`;
+  // Transparent full-height hit areas with each bucket's cumulative figures, for buckets in the window.
+  for (const p of c.points) {
+    if (p.t + OPD_BUCKET_MS <= x0 || p.t >= x1) continue;
+    const xs = X(Math.max(p.t, x0));
+    const xe = X(Math.min(p.t + OPD_BUCKET_MS, x1));
+    // At least 1.5 units wide.
+    const rw = Math.max(xe - xs, 1.5);
+    const rx = Math.min(xs, BR_W - rw);
+    const tip = `${hhmm(p.t)} · cumulative out/$ ${fmtOutPerUsd(p.v)} · ${tokShort(p.cumOut)} out · ${usd(p.cumUsd)}`;
+    parts.push(
+      `<rect x="${f(rx)}" y="0" width="${f(rw)}" height="${OPD_H}" fill="transparent"><title>${esc(tip)}</title></rect>`,
+    );
+  }
   return (
     `<div class="opd-head br-head muted small"><span class="br-text" title="${esc(head)}">${esc(head)}</span></div>` +
     `<svg class="opd" viewBox="0 0 ${BR_W} ${OPD_H}" preserveAspectRatio="none" role="img" ` +
-    `aria-label="${esc(label)}">${parts.join("")}</svg>`
+    `aria-label="${esc(head)}">${parts.join("")}</svg>`
   );
 }
 
@@ -884,15 +947,16 @@ function renderOpdChart(s: LiveSnapshot): void {
   const now = Math.floor(s.now / 60_000) * 60_000;
   const x0 = now - OPD_WINDOW_MS;
   const x1 = now;
-  // Sessions in the given order (newest activity first), kept when a bucket in the window has out/$.
-  const drawn: { session: LiveSession; buckets: { t: number; v: number | null }[] }[] = [];
+  // Sessions in the given order (newest activity first), kept when a bucket in the window has out/$ of its own.
+  const drawn: { session: LiveSession; cum: CumOpd; runs: OpdRun[] }[] = [];
   for (const session of s.sessions) {
     if (drawn.length >= OPD_MAX_SESSIONS) break;
-    const buckets = (session.outSeries ?? [])
-      .filter((b) => b.t + OPD_BUCKET_MS > x0 && b.t < x1)
-      .sort((a, b) => a.t - b.t)
-      .map((b) => ({ t: b.t, v: outPerUsd(b.out, b.usd) }));
-    if (buckets.some((b) => b.v !== null)) drawn.push({ session, buckets });
+    const active = (session.outSeries ?? []).some(
+      (b) => b.t + OPD_BUCKET_MS > x0 && b.t < x1 && outPerUsd(b.out, b.usd) !== null,
+    );
+    if (!active) continue;
+    const cum = cumulativeOpd(session);
+    drawn.push({ session, cum, runs: opdRuns(cum, x0, x1) });
   }
 
   // Colour slots: drop the sessions that are no longer drawn, then give each new one the lowest free slot.
@@ -917,8 +981,9 @@ function renderOpdChart(s: LiveSnapshot): void {
     return;
   }
 
+  // Peak of every drawn value, held starting values included.
   let peak = 0;
-  for (const d of drawn) for (const b of d.buckets) if (b.v !== null && b.v > peak) peak = b.v;
+  for (const d of drawn) for (const r of d.runs) if (r.v > peak) peak = r.v;
   const W = Math.max(280, Math.round(box.clientWidth || 343));
   const H = 220;
   const LEFT = 52;
@@ -935,7 +1000,7 @@ function renderOpdChart(s: LiveSnapshot): void {
 
   const out: string[] = [];
   const n = drawn.length;
-  const label = `out/$ over time, last 8 hours, ${n} recent session${n === 1 ? "" : "s"}`;
+  const label = `cumulative out/$ over time, last 8 hours, ${n} recent session${n === 1 ? "" : "s"}`;
   out.push(`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(label)}">`);
   const nY = Math.round(yMax / step);
   for (let i = 0; i <= nY; i++) {
@@ -960,40 +1025,32 @@ function renderOpdChart(s: LiveSnapshot): void {
     out.push(`<text class="tick" x="${f(x)}" y="${H - 6}" text-anchor="middle">${hhmm(tickT)}</text>`);
   }
 
-  // One step line per drawn session, in its colour slot. A missing bucket or one with no out/$ breaks the line.
-  for (const { session, buckets } of drawn) {
+  // One step line per drawn session, in its colour slot. Held across gaps and from the window start.
+  for (const { session, runs } of drawn) {
     const slot = opdSlots.get(session.id) ?? 0;
-    const path: string[] = [];
-    let prev: { t: number; y: number } | null = null;
-    for (const b of buckets) {
-      if (b.v === null) {
-        prev = null;
-        continue;
-      }
-      const xs = X(Math.max(b.t, x0));
-      const xe = X(Math.min(b.t + OPD_BUCKET_MS, x1));
-      const y = Y(b.v);
-      if (prev && prev.t + OPD_BUCKET_MS === b.t) path.push(`L${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
-      else path.push(`M${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`);
-      prev = { t: b.t, y };
-    }
-    if (path.length > 0) {
+    const d = opdPath(runs, X, Y, f);
+    if (d !== "") {
       out.push(
-        `<path class="opd-series" data-id="${esc(session.id)}" d="${path.join("")}" fill="none" stroke-width="2" ` +
+        `<path class="opd-series" data-id="${esc(session.id)}" d="${d}" fill="none" stroke-width="2" ` +
           `style="stroke:var(--m${slot + 1})"/>`,
       );
     }
   }
 
-  // Transparent hit columns, one per 5-minute bucket that some drawn session has data for. They carry no
-  // data-t, so clicks on them do not select a minute on the other charts.
+  // Transparent hit columns, one per 5-minute bucket (in the window) that some drawn session has out/$ for. They
+  // carry no data-t, so clicks on them do not select a minute on the other charts.
   const starts = new Set<number>();
-  for (const d of drawn) for (const b of d.buckets) if (b.v !== null) starts.add(b.t);
+  for (const d of drawn) {
+    for (const b of d.session.outSeries ?? []) {
+      if (b.t + OPD_BUCKET_MS > x0 && b.t < x1 && outPerUsd(b.out, b.usd) !== null) starts.add(b.t);
+    }
+  }
   for (const bt of [...starts].sort((a, b) => a - b)) {
+    // Each drawn session's cumulative out/$ as of this column, held values included.
     const lines = [hhmm(bt)];
     for (const d of drawn) {
-      const b = d.buckets.find((x) => x.t === bt);
-      if (b && b.v !== null) lines.push(`${shorten(d.session.title, OPD_TITLE_MAX)} · out/$ ${fmtOutPerUsd(b.v)}`);
+      const v = valueAt(d.cum, bt);
+      if (v !== null) lines.push(`${shorten(d.session.title, OPD_TITLE_MAX)} · cumulative out/$ ${fmtOutPerUsd(v)}`);
     }
     const xs = X(Math.max(bt, x0));
     const xe = X(Math.min(bt + OPD_BUCKET_MS, x1));

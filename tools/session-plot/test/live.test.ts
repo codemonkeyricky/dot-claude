@@ -360,6 +360,42 @@ function lineAt(msgId: string, model: string, t: number): string {
   );
 }
 
+test("outBase holds the output tokens and dollars before the outSeries window, main and subagents", () => {
+  const { root, dir, file } = fixture();
+  const subDir = join(dir, SID, "subagents");
+  mkdirSync(subDir, { recursive: true });
+  const M = 60_000;
+  const B = Math.floor((Date.now() - 3_600_000) / 300_000) * 300_000; // a 5-minute-aligned bucket start
+  const latest = B + 10 * M + 1;
+  const old = latest - 9 * 3_600_000; // more than 8 h before the latest: outside the buckets
+  writeFileSync(
+    file,
+    lineAt("b-old-main", MODEL, old) + // before the window: in outBase
+      lineAt("b-main1", MODEL, B + 10_000) + // bucket B
+      lineAt("b-main2", MODEL, latest), // bucket B+10m
+  );
+  writeFileSync(
+    join(subDir, "agent-sub7.jsonl"),
+    lineAt("b-old-sub", MODEL, old) + // subagent, before the window: in outBase
+      lineAt("b-sub1", MODEL, B + M), // subagent, bucket B
+  );
+  const idx = new LiveIndex(root);
+  try {
+    const s = sessionOf(idx);
+    const series = s.outSeries ?? [];
+    const seriesOut = series.reduce((n, x) => n + x.out, 0);
+    const seriesUsd = series.reduce((n, x) => n + x.usd, 0);
+    assert.equal(seriesOut, 30, "three in-window messages of 10 output tokens");
+    assert.equal(s.outBase?.out, 20, "the two older messages, main and subagent, are the base tokens");
+    // Every message has the same usage, so each costs seriesUsd / 3: the base holds two of them.
+    assert.ok(s.outBase && s.outBase.usd > 0, "the base carries the older dollars");
+    assert.ok(Math.abs(s.outBase.usd - (seriesUsd * 2) / 3) < 1e-12, "base dollars are the two older messages' cost");
+  } finally {
+    idx.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("outSeries sums main and subagent output per 5-minute bucket, skips synthetic models, and drops messages more than 8 h before the latest", () => {
   const { root, dir, file } = fixture();
   const subDir = join(dir, SID, "subagents");

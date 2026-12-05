@@ -46,7 +46,12 @@ function bucket(t: number, out = 1000, usd = 0.02): { t: number; out: number; us
   return { t, out, usd };
 }
 
-function sessionWith(id: string, title: string, outSeries?: { t: number; out: number; usd: number }[]): LiveSession {
+function sessionWith(
+  id: string,
+  title: string,
+  outSeries?: { t: number; out: number; usd: number }[],
+  outBase?: { out: number; usd: number },
+): LiveSession {
   return {
     id,
     projectDir: `-home-example-${id}`,
@@ -74,6 +79,7 @@ function sessionWith(id: string, title: string, outSeries?: { t: number; out: nu
       agenticTurns: 0,
     },
     ...(outSeries ? { outSeries } : {}),
+    ...(outBase ? { outBase } : {}),
   };
 }
 
@@ -205,7 +211,7 @@ test("a session keeps its colour when the snapshot order changes, and a dropped 
   assert.equal(after["col-d"], first["col-b"], "the new session takes the slot the dropped one freed");
 });
 
-test("a missing bucket breaks the step line into two M segments; adjacent buckets stay one", async () => {
+test("a missing bucket does not break the cumulative line: the value is held, so the line is one M segment", async () => {
   await livePage;
   const gapped = sessionWith("gap-a", "Gap", [
     bucket(T0 - 4 * BUCKET),
@@ -215,11 +221,51 @@ test("a missing bucket breaks the step line into two M segments; adjacent bucket
   push(snapshotWith([gapped]));
   const [line] = seriesPaths();
   assert.equal(line.id, "gap-a");
-  assert.equal((line.d.match(/M/g) ?? []).length, 2);
+  assert.equal((line.d.match(/M/g) ?? []).length, 1, "the held value bridges the gap");
+  assert.ok(line.d.includes("L"), "the held run joins the buckets on either side");
 
   const solid = sessionWith("gap-b", "Solid", [bucket(T0 - 3 * BUCKET), bucket(T0 - 2 * BUCKET), bucket(T0 - BUCKET)]);
   push(snapshotWith([solid]));
   assert.equal((seriesPaths()[0].d.match(/M/g) ?? []).length, 1);
+});
+
+test("the cumulative overlay sums from outBase: the column tooltips show the running out/$, not the bucket's own", async () => {
+  await livePage;
+  // Base 3000/0.1 = 30.0k. Buckets: 4000/0.2 = 20.0k, then 4500/0.6 = 7.5k (the buckets alone would be 10.0k, then 1.25k).
+  push(
+    snapshotWith([
+      sessionWith("cum-a", "Cum", [bucket(T0 - 2 * BUCKET, 1000, 0.1), bucket(T0 - BUCKET, 500, 0.4)], { out: 3000, usd: 0.1 }),
+    ]),
+  );
+  const titles = [...doc().querySelectorAll("#opdChart rect.col > title")].map((t) => t.textContent ?? "");
+  assert.equal(titles.length, 2);
+  assert.ok(titles[0].includes("· cumulative out/$ 20.0k"), titles[0]);
+  assert.ok(titles[1].includes("· cumulative out/$ 7.5k"), titles[1]);
+});
+
+test("with outBase the cumulative line starts at the window start; a bucket older than the window still counts", async () => {
+  await livePage;
+  // The 9 h old bucket (1000/0.02 = 50.0k) is outside the 8 h window but sets the value at its start. The in-window
+  // bucket then makes it 2000/0.08 = 25.0k (alone it would be 1000/0.06 = 16.7k).
+  push(
+    snapshotWith([
+      sessionWith("old-a", "Old", [bucket(T0 - 9 * HOUR, 1000, 0.02), bucket(T0 - BUCKET, 1000, 0.06)]),
+    ]),
+  );
+  const [line] = seriesPaths();
+  assert.ok(line.d.startsWith("M52.0 "), `the line starts at the window's left edge (x0): ${line.d}`);
+  assert.equal((line.d.match(/M/g) ?? []).length, 1);
+  const titles = [...doc().querySelectorAll("#opdChart rect.col > title")].map((t) => t.textContent ?? "");
+  assert.equal(titles.length, 1, "only the in-window bucket has a column");
+  assert.ok(titles[0].includes("· cumulative out/$ 25.0k"), `old bucket counts in the running sum: ${titles[0]}`);
+
+  // Without outBase or an earlier bucket there is no value at x0: the line starts at its first bucket.
+  push(snapshotWith([sessionWith("nob-a", "No base", [bucket(T0 - BUCKET)])]));
+  assert.ok(!seriesPaths()[0].d.startsWith("M52.0 "), "no value before the first bucket, so no line at x0");
+
+  // With outBase alone the line starts at x0 with the base value (3000/0.02 = 150.0k), then drops to 4000/0.04 = 100.0k.
+  push(snapshotWith([sessionWith("base-a", "Base", [bucket(T0 - BUCKET)], { out: 3000, usd: 0.02 })]));
+  assert.ok(seriesPaths()[0].d.startsWith("M52.0 "), "outBase gives a value at x0");
 });
 
 test("the out/$ overlay has an axis in k and the empty state when no drawn session has out/$ in the last 8 h", async () => {

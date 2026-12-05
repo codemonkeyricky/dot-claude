@@ -733,7 +733,43 @@ test("the out/$ over time plot draws a step line and one hover title per bucket"
     [...opd.querySelectorAll("rect > title")].every((t) => /out\/\$ /.test(t.textContent ?? "")),
     "each bucket title gives its out/$ figure",
   );
-  assert.equal(card.querySelector(".opd-head")?.textContent, "out/$ over time · peak 30.0k", "head gives the peak");
+  // Cumulative from session start: 1000/0.1 = 10.0k, then 4000/0.2 = 20.0k, then 4500/0.7 = 6.4k (the latest).
+  assert.equal(card.querySelector(".opd-head")?.textContent, "cumulative out/$ · 6.4k", "head gives the latest value");
+  assert.equal(opd.getAttribute("aria-label"), "cumulative out/$ · 6.4k", "aria-label matches the head");
+  const tips = [...opd.querySelectorAll("rect > title")].map((t) => t.textContent ?? "");
+  assert.match(tips[0], /cumulative out\/\$ 10\.0k · 1k out · \$0\.10$/);
+  assert.match(tips[1], /cumulative out\/\$ 20\.0k · 4k out · \$0\.20$/);
+  assert.match(tips[2], /cumulative out\/\$ 6\.4k · 5k out · \$0\.70$/);
+});
+
+test("the cumulative out/$ row plot starts its sums at outBase and keeps the running totals across buckets", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const b0 = Math.floor(minutesBefore(A, 40) / (5 * MIN)) * (5 * MIN);
+  const branches: LiveSession["branches"] = {
+    start: minutesBefore(A, 60),
+    end: A,
+    trunk: [[minutesBefore(A, 60), A]],
+    branches: [],
+    agenticMs: 0,
+    activeMs: 0,
+    maxLane: 0,
+    mainTurns: 2,
+    agenticTurns: 0,
+  };
+  // Base 3000/0.1 = 30.0k. Buckets: 4000/0.2 = 20.0k, then 5000/0.6 = 8.3k (per-bucket would be 10.0k and 2.5k).
+  const outSeries = [
+    { t: b0, out: 1000, usd: 0.1 },
+    { t: b0 + 5 * MIN, out: 1000, usd: 0.4 },
+  ];
+  push(snapshot([{ ...session("t4", 1_000), branches, outSeries, outBase: { out: 3000, usd: 0.1 } }]));
+  const card = w.document.querySelector<HTMLElement>(`.card[data-id="t4"]`)!;
+  const opd = card.querySelector<SVGElement>("svg.opd")!;
+  assert.equal(card.querySelector(".opd-head")?.textContent, "cumulative out/$ · 8.3k", "head gives the latest value");
+  const tips = [...opd.querySelectorAll("rect > title")].map((t) => t.textContent ?? "");
+  assert.equal(tips.length, 2);
+  assert.match(tips[0], /cumulative out\/\$ 20\.0k · 4k out · \$0\.20$/);
+  assert.match(tips[1], /cumulative out\/\$ 8\.3k · 5k out · \$0\.60$/);
 });
 
 test("a row without outSeries shows 'out/$ over time · —'", async () => {
@@ -749,6 +785,6 @@ test("a row without outSeries shows 'out/$ over time · —'", async () => {
     mainTurns: 2,
     agenticTurns: 0,
   });
-  assert.equal(card.querySelector(".opd-head")?.textContent, "out/$ over time · —", "no data shows the dash");
+  assert.equal(card.querySelector(".opd-head")?.textContent, "cumulative out/$ · —", "no data shows the dash");
   assert.equal(card.querySelector("path.opd-line"), null, "no step line without data");
 });
