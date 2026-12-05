@@ -1325,5 +1325,42 @@ class MainBypassFixes(unittest.TestCase):
         self.tool("Write", {"file_path": os.path.join(self.plain, "a.txt")}, "allow")
 
 
+class GitGhScriptScan(unittest.TestCase):
+    """Rule 9 scans a file's text for git/gh calls only when the command runs that file. A pure reader (diff, cat,
+    grep, cmp, tree) runs nothing, so a document that mentions git or gh is fine; a script run by any form is still
+    scanned, and tree's file-writing flags are denied."""
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="mr-rule9-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        files = {"a.md": "Run git push and then gh pr ready 1 when the review passes.\n",
+                 "b.md": "notes\n",
+                 "x.sh": "#!/bin/sh\ngh pr ready 1\n",
+                 "x.py": "import os\nos.system('gh pr ready 1')\n"}
+        for name, text in files.items():
+            with open(os.path.join(self.d, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+    def bash(self, cmd, want):
+        got = run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.d})
+        self.assertEqual(got, want, "Bash %r" % cmd)
+
+    def test_pure_readers_of_a_document_stay_allowed(self):
+        for cmd in ["diff a.md b.md", "cmp a.md b.md", "cat a.md", "grep -n git a.md", "tree", "tree -L 1",
+                    "head -n 3 a.md"]:
+            self.bash(cmd, "allow")
+
+    def test_tree_file_writing_flags_are_denied(self):
+        for cmd in ["tree -o out.txt", "tree -Lo out.txt", "tree -R ."]:
+            self.bash(cmd, "deny")
+
+    def test_executed_scripts_stay_denied(self):
+        for cmd in ["bash x.sh", "bash -x x.sh", "./x.sh", "timeout 5 bash x.sh", "env FOO=1 bash x.sh",
+                    "nohup ./x.sh", "python3 x.py", "python3 -I x.py", "bash a.md", "bun x.sh"]:
+            self.bash(cmd, "deny")
+
+    def test_source_stays_denied(self):
+        self.bash("source x.sh", "deny")
+
+
 if __name__ == "__main__":
     unittest.main()

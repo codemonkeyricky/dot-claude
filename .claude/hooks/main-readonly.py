@@ -233,7 +233,7 @@ EXPANSION_CHARS = "$`{"  # refused outside single quotes (see _unquoted_hit)
 REDIRECT_OK = re.compile(r"\d?>&1|&>/dev/null|\d?>/dev/null")  # the only redirects allowed (when unquoted)
 SIMPLE_CMDS = {"cat", "head", "tail", "wc", "ls", "stat", "readlink", "realpath", "file", "du", "df",
                "ps", "ss", "pgrep", "date", "pwd", "whoami", "which", "jq", "grep", "rg", "sort", "uniq",
-               "cut", "tr", "column", "basename", "dirname", "nproc", "free", "uptime"}
+               "cut", "tr", "column", "basename", "dirname", "nproc", "free", "uptime", "diff", "cmp", "tree"}
 # per-command flags that write files, run programs or follow forever
 SIMPLE_BAD_FLAGS = {
     "tail": {"-f", "-F", "--follow", "--retry"},
@@ -242,6 +242,7 @@ SIMPLE_BAD_FLAGS = {
     "date": {"-s", "--set"},
     "file": {"-C", "--compile"},
     "ss": {"-K", "--kill"},
+    "tree": {"-o", "-R"},  # -o writes the listing to a file; -R writes 00Tree.html files
 }
 GIT_ALWAYS = {"fetch", "log", "status", "rev-parse", "merge-base", "show", "diff", "ls-remote", "cat-file",
               "for-each-ref", "rev-list", "describe", "shortlog", "blame", "ls-files", "ls-tree", "reflog"}
@@ -1451,13 +1452,23 @@ def _gh_denial_ok(args):
     return (True, "") if _gh_denial(args, "") is None else (False, "not a read-only gh call")
 
 
+def _run_targets(name, words, args):
+    """The file operands a command may run, whose text main scans for git/gh calls: words[0] when it is a path
+    (./x.sh, /abs/x.sh), and every non-option operand unless the command is a pure reader (SIMPLE_CMDS: cat, diff,
+    grep, cmp, tree, ...) that runs nothing. Interpreters and other runners (bash -x x.sh, python3 -I x.py, node a.js,
+    bun x.ts) keep their operands in scope: their option words can hide which operand is the script."""
+    targets = [words[0]] if "/" in words[0] or "\\" in words[0] else []
+    if name not in SIMPLE_CMDS:
+        targets += [a for a in args if a and not a.startswith("-")]
+    return targets
+
+
 def _gitgh_in_run(name, words, args, body, cwd):
     """Scans inline code, heredoc bodies and small script files that main runs for git/gh calls."""
     texts = [t for t in (body, _flag_arg(args, INLINE_FLAGS)) if t]
-    targets = [words[0]] + list(args)
-    for t in targets:
-        p = _resolve(t, cwd) if t and not t.startswith("-") else None
-        if p and os.path.isfile(p) and os.path.getsize(p) <= 262144:
+    for t in _run_targets(name, words, args):
+        p = _resolve(t, cwd)
+        if os.path.isfile(p) and os.path.getsize(p) <= 262144:
             with open(p, "rb") as fh:
                 texts.append(fh.read().decode("utf-8", "replace"))
     for text in texts:
@@ -1747,6 +1758,8 @@ def _rule_denial(words, cwd, c, depth, fed=False, moved=False):
             if hit:
                 return _why2(shown, t, hit)
         return None
+    if name == "tree" and any(_bad_option(name, a) for a in args):  # tree -o and -R write files; the policy has no target
+        return "rule 2 (banned flag): %s writes a file (tree -o, -R)" % shown
     body = c.get("heredoc")
     why = _gitgh_in_run(name, words, args, body, cwd)
     if why:
