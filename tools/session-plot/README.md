@@ -40,22 +40,27 @@ http://127.0.0.1:4395/live shows usage as it happens:
   value (`cumulative out/$ · <value>`). Hovering a bucket shows its time, the cumulative out/$, and the
   cumulative output tokens and cost.
 
-Under "Tokens per minute" an overlay chart, "cumulative out/$ over time (last 8 h, recent sessions)", draws
-the cumulative out/$ smooth curve of up to 6 recent sessions on one 8 h linear time axis, ending at the newest
-minute. Each line starts at the window's start if the session already has a value there, otherwise at its
-first bucket, and is flat across gaps and to the window's end. Sessions keep the order of the snapshot
-(newest activity first) and must have at least one 5-minute bucket with out/$ in the window. Each session
-keeps its colour (`var(--m1)`..`var(--m6)`) while it stays drawn, and the legend lists the sessions with
-their titles. Hovering a 5-minute column shows its time and each session's cumulative out/$ as of that
-column. The chart is redrawn on resize, and it says "No out/$ data in the last 8 h." when no drawn session
-has data.
+Under "Tokens per minute" an overlay chart, "cumulative out/$ over time (past hour)", draws the cumulative
+out/$ over the past hour: the 60 minutes ending at the newest minute, on one linear time axis with HH:MM
+labels every 10 minutes. The running sums start at zero at the window's start, from the per-session
+1-minute `outHour` buckets of the API snapshot (the same messages as the "last hour" totals, main and
+subagents). Each drawn line is a smooth curve for one of up to 6 recent sessions, starting at its first
+bucket and held flat to the window's end. Sessions keep the order of the snapshot (newest activity first)
+and must have out/$ in the hour. A heavier foreground line, "all sessions", sums the buckets of every session,
+not only the drawn ones, and is drawn on top; the legend lists it first, then each drawn session with its
+title and latest value. Each session keeps its colour (`var(--m1)`..`var(--m6)`) while it stays drawn.
+Hovering a 1-minute column shows its time, the all-sessions cumulative out/$ with its output tokens and
+cost, and each drawn session's cumulative out/$ as of that minute. The chart is redrawn on resize, and it
+says "No out/$ data in the last hour." when no drawn session has data.
 
 The session plot is live at `/?session=<id>&live=1`. It refetches the session (at most every
 3 s) when the server reports that one of its transcripts changed.
 
 Endpoints: `GET /api/live` (snapshot JSON), `GET /api/live/stream` (Server-Sent Events:
 `snapshot` after each debounced change, `changed` with the session ids that changed,
-`: ping` every 15 s).
+`: ping` every 15 s). Each session's `outHour` field lists its past-hour out/$ as 1-minute buckets
+(`{t, out, usd}`, `t` = minute start, ascending, non-empty only); summed over all sessions they equal
+`totals.outLastHour` and `totals.costLastHour`. `outSeries` and `outBase` are the 8 h per-card plot's data.
 
 Each session card on `/live` has two expand toggles under its title. `▸ tasks` shows the
 session's task list. `▸ bash` shows its 10 longest Bash calls in the last 24 h, longest on top.
