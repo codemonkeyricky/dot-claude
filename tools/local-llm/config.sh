@@ -13,6 +13,11 @@ LOCAL_LLM_STATE_DIR="${LOCAL_LLM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state
 mkdir -p "$LOCAL_LLM_STATE_DIR"
 
 export LOCAL_LLM_MODEL LOCAL_LLM_CTX OLLAMA_HOST LOCAL_LLM_COMPACT_WINDOW HYBRID_PORT HYBRID_URL LOCAL_LLM_STATE_DIR
+# claude-code-proxy (GPT backend). The unit's own listen port is set in its service file; this is the client side.
+GPT_PROXY_PORT="${GPT_PROXY_PORT:-18765}"
+# Auto-compact window for GPT models in claude-hybrid (same default as claude-gpt).
+GPT_COMPACT_WINDOW="${GPT_COMPACT_WINDOW:-272000}"
+export GPT_PROXY_PORT GPT_COMPACT_WINDOW
 
 # Removes every x-local-dispatch line from ANTHROPIC_CUSTOM_HEADERS. Other header lines stay. The variable is
 # unset when no header line is left.
