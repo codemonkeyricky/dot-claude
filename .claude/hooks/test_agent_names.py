@@ -100,6 +100,23 @@ class T(unittest.TestCase):
         self.assertEqual(u["subagent_type"], "reviewer")
         self.assertEqual(u["model"], "opus"); self.assertEqual(u["effort"], "high")
 
+    def test_designer_gets_pool_name_with_full_name_sign(self):
+        o = self.run_hook(self.p(subagent_type="designer", description="Diagnose task #4",
+                                 model="opus", effort="high"))
+        u = o["updatedInput"]
+        name = u["description"].split(" · ")[0]
+        self.assertIn(name, POOL)
+        self.assertEqual(u["description"], name + " · Diagnose task #4")
+        self.assertTrue(u["prompt"].startswith("You are %s," % name))
+        self.assertIn('"%s here:"' % name, u["prompt"])
+        self.assertTrue(u["prompt"].endswith("Do the thing."))
+        self.assertEqual(u["subagent_type"], "designer")
+        self.assertEqual(u["model"], "opus"); self.assertEqual(u["effort"], "high")
+
+    def test_designer_dispatches_get_distinct_names(self):
+        got = [self.name_of(self.run_hook(self.p(subagent_type="designer"))) for _ in range(3)]
+        self.assertEqual(len(set(got)), 3)
+
     def test_reviewer_dispatches_get_distinct_names(self):
         got = [self.name_of(self.run_hook(self.p(subagent_type="reviewer"))) for _ in range(3)]
         self.assertEqual(len(set(got)), 3)
@@ -129,6 +146,11 @@ class T(unittest.TestCase):
         self.assertEqual(u["effort"], "high")
         self.assertIn(u["description"].split(" · ")[0], POOL)
 
+    def test_designer_high_in_local_mode(self):
+        u = self.run_hook(self.p(subagent_type="designer"), CLAUDE_LOCAL="1")["updatedInput"]
+        self.assertEqual(u["effort"], "high")
+        self.assertIn(u["description"].split(" · ")[0], POOL)
+
     def test_executor_medium_in_local_mode(self):
         u = self.run_hook(self.p(subagent_type="executor"), CLAUDE_LOCAL="1")["updatedInput"]
         self.assertEqual(u["effort"], "medium")
@@ -142,6 +164,10 @@ class T(unittest.TestCase):
         # LOCAL_DISPATCH=subagents: only the Haiku executor runs local; the Opus reviewer stays on Anthropic
         self.assertNotIn("effort", self.run_hook(self.p(subagent_type="reviewer"), LOCAL_DISPATCH="subagents")["updatedInput"])
         self.assertEqual(self.run_hook(self.p(subagent_type="executor"), LOCAL_DISPATCH="subagents")["updatedInput"]["effort"], "medium")
+
+    def test_subagents_mode_designer_left_alone(self):
+        # the Opus designer stays on Anthropic in LOCAL_DISPATCH=subagents, like the reviewer
+        self.assertNotIn("effort", self.run_hook(self.p(subagent_type="designer"), LOCAL_DISPATCH="subagents")["updatedInput"])
 
     def test_off_local_reviewer_left_alone(self):
         self.assertNotIn("effort", self.run_hook(self.p(subagent_type="reviewer"))["updatedInput"])

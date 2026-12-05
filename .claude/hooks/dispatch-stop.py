@@ -24,7 +24,7 @@ Definitions:
   running(e)    status in_progress, owner "executor", start(e) set, not finished(e), and
                 now - start(e) < window, where window is 120 when dispatch_pending_at is set and
                 (dispatched_at unset or dispatch_pending_at > dispatched_at), else running_stale_sec
-                (reviewer-owned tasks never count: they do not use an executor slot)
+                (reviewer- and designer-owned tasks never count: they do not use an executor slot)
   R             number of running tasks
   P             pool size
   K             min(P, R + len(ready)) - R, floor 0 (never more than P - R)
@@ -229,7 +229,8 @@ def reason_text(state, k, running, pool, ready, repeats, limit):
                       for tid in ready[:k])
     return ("Executor pool has %d free slot(s) (%d/%d running) and ready tasks are waiting: %s. "
             "Dispatch them now in ONE message, one Agent call per ready task, "
-            "subagent_type \"executor\" (\"reviewer\" for review tasks), description naming · #<id>. "
+            "subagent_type \"executor\" (\"reviewer\" for review tasks, \"designer\" for design or diagnose tasks), "
+            "description naming · #<id>. "
             "To park a ready task, set metadata.hold: \"<reason>\" (TaskUpdate metadata {\"hold\": \"<reason>\"}); "
             "that is the only way to park one. If a task is not agent work, TaskUpdate it with metadata "
             "{\"dispatch\": false}. (block %d of %d for this ready set)"

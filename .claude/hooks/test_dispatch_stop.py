@@ -114,11 +114,23 @@ def test_reviewer_owned_task_does_not_use_executor_slot(env):
     assert "#2 waiting" in out["reason"]
 
 
+def test_designer_owned_task_does_not_use_executor_slot(env):
+    env.write_config({"pool_size": 1})
+    env.write_state({"1": task("in_progress", "designer", dispatched_at=fresh(60)),
+                     "2": task(subject="waiting")})
+    out = blocked(env.run())
+    assert out["decision"] == "block"
+    assert "1 free slot(s) (0/1 running)" in out["reason"]
+    assert "#2 waiting" in out["reason"]
+
+
 def test_reason_names_executor_subagent_type(env):
     env.write_state({"1": task(subject="ready")})
     out = blocked(env.run())
     assert "one Agent call per ready task" in out["reason"]
     assert 'subagent_type "executor"' in out["reason"]
+    assert '"reviewer" for review tasks' in out["reason"]
+    assert '"designer" for design or diagnose tasks' in out["reason"]
     assert "· #<id>" in out["reason"]
     assert "free:" not in out["reason"]
 
