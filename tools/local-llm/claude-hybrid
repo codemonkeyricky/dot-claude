@@ -1,18 +1,383 @@
 #!/usr/bin/env bash
-# Run Claude Code as a LOCAL_DISPATCH session through the router. Same as `LOCAL_DISPATCH=1 claude-route`.
-# The router sends a request to the local Ollama model only when it carries `x-local-dispatch: 1` AND its model is a
-# Haiku model (executors and Claude Code's small background calls). Everything else, including the main session on
-# Opus or Sonnet, passes to Anthropic unchanged (Max-plan OAuth). Usage: claude-hybrid [claude args...]
+# claude-hybrid: one launcher for Claude Code with three role slots. Each slot maps to any backend:
+#   MAIN  -> Sonnet slot   (ANTHROPIC_DEFAULT_SONNET_MODEL: the main session)
+#   PLAN  -> Opus slot     (ANTHROPIC_DEFAULT_OPUS_MODEL: plan mode; ANTHROPIC_MODEL is opusplan)
+#   EXEC  -> Haiku slot    (ANTHROPIC_DEFAULT_HAIKU_MODEL, ANTHROPIC_SMALL_FAST_MODEL, CLAUDE_CODE_SUBAGENT_MODEL)
+# Backends by id: claude-* is Anthropic (subscription OAuth), gpt-* is GPT through claude-code-proxy,
+# anything else is a local Ollama tag. Any non-Anthropic slot sends requests through the router (hybrid-proxy.sh).
+# Usage: claude-hybrid [SPEC] [--direct] [--main X] [--plan Y] [--exec Z] [--] [claude args...]
+#   SPEC       MAIN/PLAN/EXEC, or a preset name from hybrid-models.conf. Without SPEC: $CLAUDE_HYBRID_SPEC, else default.
+#   --direct   also exports CLAUDE_LOCAL=1 (work directly, no harness rules), with any spec.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=config.sh
 source "$DIR/config.sh"
-
-if [[ ! "$HYBRID_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( HYBRID_PORT > 65535 )); then
-  echo "HYBRID_PORT must be a port number from 1 to 65535, got: $HYBRID_PORT" >&2
-  exit 2
+# shellcheck source=hybrid-models.conf
+source "$DIR/hybrid-models.conf"
+USER_MODELS="${XDG_CONFIG_HOME:-$HOME/.config}/claude-hybrid/models.conf"
+if [[ -f "$USER_MODELS" ]]; then
+  # shellcheck disable=SC1090
+  source "$USER_MODELS"
 fi
 
-export LOCAL_DISPATCH=1
-exec "$DIR/claude-route" "$@"
+usage() {
+  cat <<'EOF'
+usage: claude-hybrid [SPEC] [--direct] [--main X] [--plan Y] [--exec Z] [--] [claude args...]
+  SPEC      MAIN/PLAN/EXEC (three non-empty ids) or a preset: default, gpt, gpt-haiku, exec-local, local
+  --main    id for the main session (Sonnet slot)
+  --plan    id for plan mode (Opus slot)
+  --exec    id for executors and background calls (Haiku slot)
+  --direct  also exports CLAUDE_LOCAL=1 (work directly, no harness rules), with any spec
+  An id is an alias, a claude-* id (Anthropic), a gpt-* id (GPT via claude-code-proxy) or an Ollama tag.
+  Without SPEC: $CLAUDE_HYBRID_SPEC, else preset default. Other arguments go to claude.
+EOF
+}
+
+if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
+  usage
+  exit 0
+fi
+
+die() { echo "claude-hybrid: $*" >&2; exit 2; }
+
+# Inherited router, launcher and backend variables must not reach this session. The pins below are set again.
+unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_MODEL \
+      ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL \
+      ANTHROPIC_SMALL_FAST_MODEL CLAUDE_CODE_SUBAGENT_MODEL CLAUDE_CODE_SUBAGENT_MODEL_FORCE \
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC DISABLE_TELEMETRY CLAUDE_CODE_AUTO_COMPACT_WINDOW \
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK CLAUDE_ROUTER \
+      CLAUDE_ROUTE_ACTIVE LOCAL_DISPATCH CLAUDE_LOCAL CLAUDE_HYBRID HYBRID_GPT_URL
+strip_dispatch_header  # drops x-local-dispatch from ANTHROPIC_CUSTOM_HEADERS, keeps other header lines
+
+# Map lookup without glob or subscript surprises: sets REPLY to the value for key $2 in the array named $1.
+lookup() {
+  local -n _map="$1"
+  local k
+  for k in "${!_map[@]}"; do
+    if [[ "$k" == "$2" ]]; then
+      REPLY="${_map[$k]}"
+      return 0
+    fi
+  done
+  REPLY=""
+  return 1
+}
+
+# Splits MAIN/PLAN/EXEC into TRI_MAIN, TRI_PLAN, TRI_EXEC. Exits 2 unless exactly three non-empty parts.
+split_triple() {
+  if [[ "$1" =~ ^([^/]+)/([^/]+)/([^/]+)$ ]]; then
+    TRI_MAIN="${BASH_REMATCH[1]}"
+    TRI_PLAN="${BASH_REMATCH[2]}"
+    TRI_EXEC="${BASH_REMATCH[3]}"
+  else
+    die "SPEC must be MAIN/PLAN/EXEC with three non-empty parts, got: $1"
+  fi
+}
+
+# Sets TRI_* from a SPEC word: a triple (contains /) or a preset name.
+spec_triple() {
+  if [[ "$1" == */* ]]; then
+    split_triple "$1"
+  elif lookup HYBRID_PRESETS "$1"; then
+    split_triple "$REPLY"
+  else
+    die "unknown preset: $1 (presets: default, gpt, gpt-haiku, exec-local, local, or your own in models.conf)"
+  fi
+}
+
+# Alias to model id; any other token is used literally. Sets REPLY.
+resolve_id() {
+  if lookup HYBRID_ALIASES "$1"; then
+    :
+  else
+    REPLY="$1"
+  fi
+}
+
+# Sets REPLY to anthropic, gpt or local for a model id.
+family_of() {
+  case "$1" in
+    claude-*) REPLY=anthropic ;;
+    gpt-oss*) REPLY=local ;;
+    gpt-*)
+      if [[ "$1" == *:* || "$1" == */* ]]; then REPLY=local; else REPLY=gpt; fi
+      ;;
+    *) REPLY=local ;;
+  esac
+}
+
+# Slot ids go into JSON and into env values, so quotes, backslashes and whitespace are refused.
+check_id() {
+  case "$2" in
+    ""|*\"*|*\\*|*[[:space:]]*) die "$1 id must be non-empty with no double quote, backslash or whitespace, got: $2" ;;
+  esac
+}
+
+require_plain() {
+  case "$2" in
+    *\"*|*\\*) die "$1 must not contain a double quote or backslash, got: $2" ;;
+  esac
+}
+
+positive_int() {
+  [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "$1 must be a positive integer, got: $2"
+}
+
+port_ok() {
+  [[ "$2" =~ ^[1-9][0-9]{0,4}$ ]] && (( $2 <= 65535 )) || die "$1 must be a port number from 1 to 65535, got: $2"
+}
+
+# Exported pins. Each one also goes into the settings file's env block.
+PIN_KEYS=()
+PIN_VALS=()
+pin() {
+  require_plain "$1" "$2"
+  export "$1=$2"
+  PIN_KEYS+=("$1")
+  PIN_VALS+=("$2")
+}
+
+# Options. Parsing stops at the first unknown argument, which and everything after it go to claude.
+DIRECT=0
+OV_MAIN=""; OV_PLAN=""; OV_EXEC=""
+OV_MAIN_SET=0; OV_PLAN_SET=0; OV_EXEC_SET=0
+
+SPEC_WORD=""
+if [[ $# -gt 0 && "$1" != -* ]]; then
+  if [[ "$1" == */* ]]; then
+    SPEC_WORD="$1"
+    shift
+  elif lookup HYBRID_PRESETS "$1"; then
+    SPEC_WORD="$1"
+    shift
+  fi
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --direct) DIRECT=1 ;;
+    --main|--plan|--exec)
+      [[ $# -ge 2 ]] || die "$1 needs an id"
+      case "$1" in
+        --main) OV_MAIN="$2"; OV_MAIN_SET=1 ;;
+        --plan) OV_PLAN="$2"; OV_PLAN_SET=1 ;;
+        --exec) OV_EXEC="$2"; OV_EXEC_SET=1 ;;
+      esac
+      shift
+      ;;
+    --main=*) OV_MAIN="${1#--main=}"; OV_MAIN_SET=1 ;;
+    --plan=*) OV_PLAN="${1#--plan=}"; OV_PLAN_SET=1 ;;
+    --exec=*) OV_EXEC="${1#--exec=}"; OV_EXEC_SET=1 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+  shift
+done
+
+if [[ -n "$SPEC_WORD" ]]; then
+  spec_triple "$SPEC_WORD"
+else
+  spec_triple "${CLAUDE_HYBRID_SPEC:-default}"
+fi
+[[ $OV_MAIN_SET -eq 0 ]] || TRI_MAIN="$OV_MAIN"
+[[ $OV_PLAN_SET -eq 0 ]] || TRI_PLAN="$OV_PLAN"
+[[ $OV_EXEC_SET -eq 0 ]] || TRI_EXEC="$OV_EXEC"
+
+resolve_id "$TRI_MAIN"; MAIN_ID="$REPLY"; check_id main "$MAIN_ID"
+resolve_id "$TRI_PLAN"; PLAN_ID="$REPLY"; check_id plan "$PLAN_ID"
+resolve_id "$TRI_EXEC"; EXEC_ID="$REPLY"; check_id exec "$EXEC_ID"
+family_of "$MAIN_ID"; MAIN_F="$REPLY"
+family_of "$PLAN_ID"; PLAN_F="$REPLY"
+family_of "$EXEC_ID"; EXEC_F="$REPLY"
+
+ANY_ANTHROPIC=0; ANY_GPT=0; ANY_LOCAL=0; ALL_LOCAL=1
+for f in "$MAIN_F" "$PLAN_F" "$EXEC_F"; do
+  case "$f" in
+    anthropic) ANY_ANTHROPIC=1; ALL_LOCAL=0 ;;
+    gpt) ANY_GPT=1; ALL_LOCAL=0 ;;
+    local) ANY_LOCAL=1 ;;
+  esac
+done
+NON_ANTHROPIC=0
+if (( ANY_GPT || ANY_LOCAL )); then NON_ANTHROPIC=1; fi
+
+BACKENDS=""
+for f in anthropic gpt local; do
+  if [[ "$MAIN_F" == "$f" || "$PLAN_F" == "$f" || "$EXEC_F" == "$f" ]]; then
+    BACKENDS+="${BACKENDS:++}$f"
+  fi
+done
+
+# Validate everything before any process is started.
+AUTO_WINDOW=""
+case "$MAIN_F" in
+  gpt)
+    positive_int GPT_COMPACT_WINDOW "$GPT_COMPACT_WINDOW"
+    AUTO_WINDOW="$GPT_COMPACT_WINDOW"
+    ;;
+  local)
+    positive_int LOCAL_LLM_COMPACT_WINDOW "$LOCAL_LLM_COMPACT_WINDOW"
+    positive_int LOCAL_LLM_CTX "$LOCAL_LLM_CTX"
+    AUTO_WINDOW="$LOCAL_LLM_COMPACT_WINDOW"
+    ;;
+esac
+if [[ $NON_ANTHROPIC -eq 1 ]]; then
+  port_ok HYBRID_PORT "$HYBRID_PORT"
+  port_ok GPT_PROXY_PORT "$GPT_PROXY_PORT"
+fi
+
+CLAUDE_BIN="$(type -P claude || true)"
+if [[ -z "$CLAUDE_BIN" ]]; then echo "claude not found on PATH" >&2; exit 127; fi
+
+if [[ $ANY_GPT -eq 1 ]]; then
+  GPT_AUTH_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-code-proxy/codex/auth.json"
+  if [[ ! -s "$GPT_AUTH_FILE" ]]; then
+    echo "claude-code-proxy is not logged in (missing $GPT_AUTH_FILE). Run: claude-code-proxy codex auth login" >&2
+    exit 1
+  fi
+  # Start the proxy on demand. The listener does not check auth headers; the unit binds 127.0.0.1 only.
+  gpt_healthy() { curl -fsS --max-time 2 "http://127.0.0.1:$GPT_PROXY_PORT/healthz" >/dev/null 2>&1; }
+  if ! gpt_healthy; then
+    if ! systemctl --user start claude-code-proxy.service 2>/dev/null; then
+      echo "could not start claude-code-proxy.service (systemctl --user status claude-code-proxy.service)" >&2
+      exit 1
+    fi
+    for _ in $(seq 1 20); do gpt_healthy && break; sleep 0.5; done
+    gpt_healthy || { echo "claude-code-proxy did not become healthy at http://127.0.0.1:$GPT_PROXY_PORT/healthz" >&2; exit 1; }
+  fi
+  pin CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK 1
+fi
+
+if [[ $ANY_LOCAL -eq 1 ]]; then
+  "$DIR/ollama-up.sh" --quiet
+  OLLAMA_BIN_PATH="${OLLAMA_BIN:-$(command -v ollama || echo /usr/local/bin/ollama)}"
+  ollama_list="$("$OLLAMA_BIN_PATH" list 2>/dev/null || true)"
+  seen_tags=" "
+  for f_id in "$MAIN_ID:$MAIN_F" "$PLAN_ID:$PLAN_F" "$EXEC_ID:$EXEC_F"; do
+    [[ "${f_id##*:}" == local ]] || continue
+    tag="${f_id%:*}"
+    case "$seen_tags" in *" $tag "*) continue ;; esac
+    seen_tags+="$tag "
+    want="$tag"
+    [[ "$want" == *:* ]] || want="$want:latest"
+    if ! printf '%s\n' "$ollama_list" | awk -v m="$want" 'NR>1 && $1==m {found=1} END {exit !found}'; then
+      echo "claude-hybrid: Ollama model $tag is not pulled. Run: ollama pull $tag" >&2
+    fi
+  done
+fi
+
+if [[ $NON_ANTHROPIC -eq 1 ]]; then
+  export HYBRID_GPT_URL="http://127.0.0.1:$GPT_PROXY_PORT"
+  "$DIR/hybrid-proxy.sh" up --quiet
+  pin ANTHROPIC_BASE_URL "$HYBRID_URL"
+  if [[ $ANY_ANTHROPIC -eq 0 ]]; then
+    # No Anthropic slot: the router needs a dummy credential. With an Anthropic slot the subscription OAuth stays.
+    pin ANTHROPIC_AUTH_TOKEN unused
+    pin ANTHROPIC_API_KEY ""
+  fi
+  pin CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC 1
+  pin DISABLE_TELEMETRY 1
+fi
+
+STOCK=0
+if [[ "$MAIN_ID" == claude-sonnet-5-5 && "$PLAN_ID" == claude-opus-5-5 && "$EXEC_ID" == claude-haiku-5-5 ]]; then
+  STOCK=1
+else
+  pin ANTHROPIC_MODEL opusplan
+  pin ANTHROPIC_DEFAULT_SONNET_MODEL "$MAIN_ID"
+  pin ANTHROPIC_DEFAULT_OPUS_MODEL "$PLAN_ID"
+  pin ANTHROPIC_DEFAULT_HAIKU_MODEL "$EXEC_ID"
+  pin ANTHROPIC_SMALL_FAST_MODEL "$EXEC_ID"
+  pin CLAUDE_CODE_SUBAGENT_MODEL ""
+  pin CLAUDE_CODE_SUBAGENT_MODEL_FORCE ""
+  case "$MAIN_F" in
+    gpt)
+      pin CLAUDE_CODE_AUTO_COMPACT_WINDOW "$GPT_COMPACT_WINDOW"
+      ;;
+    local)
+      pin CLAUDE_CODE_AUTO_COMPACT_WINDOW "$LOCAL_LLM_COMPACT_WINDOW"
+      pin CLAUDE_CODE_MAX_CONTEXT_TOKENS "$LOCAL_LLM_CTX"
+      ;;
+  esac
+fi
+
+if [[ $STOCK -eq 0 ]]; then
+  env_body=""
+  n=${#PIN_KEYS[@]}
+  for ((i = 0; i < n; i++)); do
+    sep=","
+    if (( i == n - 1 )); then sep=""; fi
+    env_body+="    \"${PIN_KEYS[i]}\": \"${PIN_VALS[i]}\"$sep"$'\n'
+  done
+
+  # One entry per distinct slot id whose family has an effort in HYBRID_EFFORT (an empty value writes none).
+  ms_ids=(); ms_eff=(); seen=" "
+  for id in "$MAIN_ID" "$PLAN_ID" "$EXEC_ID"; do
+    case "$seen" in *" $id "*) continue ;; esac
+    seen+="$id "
+    family_of "$id"
+    if lookup HYBRID_EFFORT "$REPLY"; then eff="$REPLY"; else eff=""; fi
+    if [[ -n "$eff" ]]; then
+      ms_ids+=("$id")
+      ms_eff+=("$eff")
+    fi
+  done
+  ms_body=""
+  m=${#ms_ids[@]}
+  for ((i = 0; i < m; i++)); do
+    sep=","
+    if (( i == m - 1 )); then sep=""; fi
+    ms_body+="    \"${ms_ids[i]}\": {\"effortLevel\": \"${ms_eff[i]}\"}$sep"$'\n'
+  done
+
+  SETTINGS_TMP="$LOCAL_LLM_STATE_DIR/claude-hybrid.tmp.$$"
+  {
+    printf '{\n  "env": {\n%s  },\n' "$env_body"
+    printf '  "model": "opusplan",\n'
+    if [[ -n "$AUTO_WINDOW" ]]; then printf '  "autoCompactWindow": %s,\n' "$AUTO_WINDOW"; fi
+    printf '  "modelSettings": {\n%s  }\n}\n' "$ms_body"
+  } >"$SETTINGS_TMP"
+  if command -v jq >/dev/null 2>&1; then
+    jq empty "$SETTINGS_TMP" || { echo "generated settings are not valid JSON: $SETTINGS_TMP" >&2; rm -f "$SETTINGS_TMP"; exit 1; }
+  else
+    python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$SETTINGS_TMP" || { echo "generated settings are not valid JSON: $SETTINGS_TMP" >&2; rm -f "$SETTINGS_TMP"; exit 1; }
+  fi
+  # Content-addressed name: identical configs share one file, different configs never overwrite each other.
+  settings_sum="$(cksum <"$SETTINGS_TMP")"
+  settings_sum="${settings_sum%% *}"
+  SETTINGS="$LOCAL_LLM_STATE_DIR/claude-hybrid.$settings_sum.settings.json"
+  mv -f "$SETTINGS_TMP" "$SETTINGS"
+fi
+
+# Harness signals. These are not in the settings file.
+export CLAUDE_HYBRID="main=$MAIN_ID plan=$PLAN_ID exec=$EXEC_ID"
+if [[ "$EXEC_F" == local ]]; then
+  if [[ "$PLAN_F" == local ]]; then export LOCAL_DISPATCH=all; else export LOCAL_DISPATCH=subagents; fi
+fi
+if [[ $DIRECT -eq 1 ]]; then export CLAUDE_LOCAL=1; fi
+
+# Background Claude processes keep their settings, so stop daemon-tree processes started in another mode.
+# CLAUDE_LOCAL_KILL=yes kills without asking, =no skips the cleanup, unset asks (refuses without a terminal).
+if [[ $NON_ANTHROPIC -eq 1 ]]; then MODE=hybrid; else MODE=anthropic; fi
+KILL="$DIR/claude-kill-bg.sh"
+n="$("$KILL" --stale-for "$MODE" --count)"
+if [[ "$n" -gt 0 ]]; then
+  echo "found $n stale daemon-tree Claude process(es) (daemon not in $MODE mode)" >&2
+  case "${CLAUDE_LOCAL_KILL:-ask}" in
+    yes) "$KILL" --stale-for "$MODE" --yes || true ;;
+    no) echo "skipping background-process cleanup (CLAUDE_LOCAL_KILL=no)" >&2 ;;
+    *) "$KILL" --stale-for "$MODE" || echo "background Claude processes left running" >&2 ;;
+  esac
+fi
+mkdir -p "$LOCAL_LLM_STATE_DIR"
+echo "$MODE" >"$LOCAL_LLM_STATE_DIR/.mode"  # informational only
+
+VIA=""
+if [[ $NON_ANTHROPIC -eq 1 ]]; then VIA=" via :$HYBRID_PORT"; fi
+echo "claude-hybrid: main=$MAIN_ID plan=$PLAN_ID exec=$EXEC_ID ($BACKENDS$VIA)" >&2
+
+if [[ $STOCK -eq 1 ]]; then
+  exec "$CLAUDE_BIN" "$@"
+fi
+exec "$CLAUDE_BIN" --settings "$SETTINGS" "$@"
