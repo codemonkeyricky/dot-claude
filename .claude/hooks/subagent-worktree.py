@@ -72,6 +72,12 @@ Each denial is logged as one line to subagent-worktree.log beside this file, or 
 $CLAUDE_HOOK_LOG_DIR when that is set (tests use it to keep the real log untouched).
 """
 import fnmatch, json, os, re, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import _hooklib
+except Exception:  # a missing or broken _hooklib.py must not let this gate pass silently
+    sys.stderr.write("subagent-worktree: _hooklib.py could not be loaded; rerun deploy.sh\n")
+    sys.exit(2)
 
 HOME = os.path.expanduser("~")
 LOG = os.path.join(os.environ.get("CLAUDE_HOOK_LOG_DIR")
@@ -133,48 +139,15 @@ REASON = ("Subagents may only change files inside a git worktree (%s). "
 # Machine-local config (not committed), also read by main-readonly.py and task-gate.py. This hook
 # reads only exempt_env and subagent_allow_commands from it:
 #   {"exempt_env": {"VAR": ["glob", ...]}, "subagent_allow_commands": ["glob", ...]}
-HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
-                  or os.path.join(HOME, ".claude", "hooks", "harness.local.json"))
-
-
-def _read_config():
-    """The parsed HARNESS_CONFIG object, or {} when missing, unreadable or not a JSON object."""
-    try:
-        with open(HARNESS_CONFIG, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def load_exempt_env():
-    """{var: [glob, ...]} from exempt_env. Never raises: a missing, unreadable or malformed
-    file yields {}, and a malformed entry is skipped."""
-    raw = _read_config().get("exempt_env", {})
-    if not isinstance(raw, dict):
-        return {}
-    out = {}
-    for var, pats in raw.items():
-        if isinstance(var, str) and var and isinstance(pats, list) and all(isinstance(p, str) for p in pats):
-            out[var] = pats
-    return out
+HARNESS_CONFIG = _hooklib.harness_config_path()
 
 
 def load_allow_commands():
     """fnmatch patterns from subagent_allow_commands. Never raises: missing/malformed -> []."""
-    raw = _read_config().get("subagent_allow_commands", [])
+    raw = _hooklib.read_json_object(HARNESS_CONFIG).get("subagent_allow_commands", [])
     if not isinstance(raw, list):
         return []
     return [p for p in raw if isinstance(p, str) and p.strip()]
-
-
-def env_exempt():
-    """True when some exempt_env variable is non-empty and matches one of its globs."""
-    for var, pats in load_exempt_env().items():
-        val = os.environ.get(var, "")
-        if val and any(fnmatch.fnmatchcase(val, p) for p in pats):
-            return True
-    return False
 
 
 # ---------- location checks ----------
@@ -953,7 +926,7 @@ def main():
         return  # main agent: not this hook's job
     if os.environ.get("CLAUDE_SUBAGENT_ANYWHERE") == "1" or os.environ.get("CLAUDE_MAIN_WRITE") == "1":
         return
-    if env_exempt():
+    if _hooklib.env_exempt(_hooklib.read_json_object(HARNESS_CONFIG)):
         return  # session matched by exempt_env in the local harness config: not restricted
     agent_type = str(p.get("agent_type") or "")
     if agent_type in EXEMPT_AGENT_TYPES:
