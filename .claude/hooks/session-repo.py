@@ -23,23 +23,13 @@ base of the title and the "[repo] " prefix is put back on it, because the daemon
 rename drops the prefix. Without a job name the title rules are unchanged.
 """
 
-import datetime
 import json
 import os
 import re
 import sys
-import time
 
-# Locking backend is chosen at runtime: fcntl on POSIX, msvcrt on Windows. Neither import
-# is allowed to fail the script, because only one of them exists on any given platform.
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-try:
-    import msvcrt
-except ImportError:
-    msvcrt = None
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _hooklib  # noqa: E402
 
 # Longest an update waits for the session lock. On timeout the lock raises; the __main__
 # block catches it and exits 0 with no output, so a stuck lock never hangs the session.
@@ -64,14 +54,6 @@ ABS_RE = re.compile(r"""(?:^|[\s"'=:(])((?:~|/)[^\s"'`;|&<>()]+)""")
 TITLE_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
 
 
-def now_iso():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def safe_sid(sid):
-    return re.sub(r"[^A-Za-z0-9_-]", "_", sid)
-
-
 def state_dir():
     return os.environ.get("SESSION_REPO_STATE_DIR") or DEFAULT_STATE_DIR
 
@@ -89,7 +71,7 @@ def job_name(sid):
     try:
         if not isinstance(sid, str) or not sid:
             return None
-        path = os.path.join(jobs_dir(), safe_sid(sid[:8]), "state.json")
+        path = os.path.join(jobs_dir(), _hooklib.safe_sid(sid[:8], ""), "state.json")
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
@@ -253,7 +235,7 @@ def _blank_state(sid):
         "repos": {},
         "dominant": None,
         "title": _blank_title(),
-        "updated_ts": now_iso(),
+        "updated_ts": _hooklib.now_utc(),
     }
 
 
@@ -307,42 +289,6 @@ def _recompute_dominant(state):
     state["dominant"] = best
 
 
-def _lock(fh):
-    """Exclusive lock on the open lock file, waiting at most LOCK_TIMEOUT_SECONDS.
-
-    flock on POSIX (polled with LOCK_NB so the deadline applies), msvcrt.locking on Windows.
-    Raises OSError when the lock is still held at the deadline.
-    """
-    deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
-    if fcntl is not None:
-        while True:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
-    # msvcrt locks the byte at the current position, so pin it to 0 and poll for the lock.
-    fh.seek(0)
-    while True:
-        try:
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            return
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.02)
-
-
-def _unlock(fh):
-    if fcntl is not None:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        return
-    fh.seek(0)
-    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-
-
 def update_state(sid, mutate):
     """Run mutate(state) -> bool under an exclusive lock; write the file if it returns True.
 
@@ -351,22 +297,22 @@ def update_state(sid, mutate):
     """
     sd = state_dir()
     os.makedirs(sd, exist_ok=True)
-    path = os.path.join(sd, safe_sid(sid) + ".json")
+    path = os.path.join(sd, _hooklib.safe_sid(sid, "") + ".json")
     with open(path + ".lock", "a") as lock:
-        _lock(lock)
+        _hooklib.lock_exclusive(lock, LOCK_TIMEOUT_SECONDS)
         try:
             state = _load_state(path, sid)
             if not mutate(state):
                 return state
             _recompute_dominant(state)
-            state["updated_ts"] = now_iso()
+            state["updated_ts"] = _hooklib.now_utc()
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(state, fh, ensure_ascii=False, indent=2)
             os.replace(tmp, path)
             return state
         finally:
-            _unlock(lock)
+            _hooklib.unlock_fh(lock)
 
 
 # ---------------------------------------------------------------- titler
@@ -538,7 +484,7 @@ def handle(payload):
         paths = [cwd] if cwd else []
 
     roots = roots_for(paths)  # filesystem only, done outside the lock
-    now = now_iso()
+    now = _hooklib.now_utc()
     out = {"text": ""}
 
     def mutate(state):
@@ -598,7 +544,7 @@ def _debug_log(payload):
         if os.path.exists(path) and os.path.getsize(path) >= DEBUG_MAX_BYTES:
             return
         rec = {
-            "ts": now_iso(),
+            "ts": _hooklib.now_utc(),
             "hook_event_name": payload.get("hook_event_name"),
             "session_id": payload.get("session_id"),
             "agent_id": payload.get("agent_id"),
@@ -615,7 +561,7 @@ def _debug_log(payload):
 
 
 def main():
-    payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+    payload = _hooklib.read_payload()
     if not isinstance(payload, dict):
         return ""
     _debug_log(payload)
