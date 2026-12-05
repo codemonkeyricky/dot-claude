@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Install this repo's tracked Claude Code config (the tracked files under .claude/ in this repo)
 # into ${CLAUDE_DIR:-$HOME/.claude}. Paths inside .claude/ map to the same relative paths in the
-# target: .claude/hooks/x.py installs to <target>/hooks/x.py. Nothing outside .claude/ is installed.
+# target: .claude/hooks/x.py installs to <target>/hooks/x.py. Two exceptions: .claude/CLAUDE.harness.md
+# is installed as <target>/CLAUDE.md (and never as CLAUDE.harness.md), and settings.harness.json is
+# merged (below). Nothing outside .claude/ is installed.
 # Copies tracked files and never deletes anything in the target directory.
 # The repo's settings file is .claude/settings.harness.json (not settings.json, so Claude Code
 # does not load it as project settings when run inside this repo). It is deep-merged into the
@@ -46,11 +48,17 @@ case "${1:-}" in
   *) echo "usage: $0 [--dry-run | --diff]" >&2; exit 2 ;;
 esac
 
+# The harness instructions: CLAUDE.harness.md is installed as <target>/CLAUDE.md, the user's global
+# instructions file. It is never copied under its own name.
+HARNESS_MD=CLAUDE.harness.md
+TARGET_MD=CLAUDE.md
+
 # Tracked files that get deployed: git ls-files run inside .claude/ lists paths relative to it.
 # settings.harness.json is merged separately, so it is excluded (and .gitignore, if one exists there).
 # It is never copied as a plain file: it lands in the target only as the merged settings.json.
+# CLAUDE.harness.md is excluded too; it is copied as CLAUDE.md (see HARNESS_MD above).
 list_files() {
-  git ls-files | grep -vxF -e .gitignore -e settings.harness.json || true
+  git ls-files | grep -vxF -e .gitignore -e settings.harness.json -e "$HARNESS_MD" || true
 }
 
 # Write the merged settings.json (target deep-merged with the repo settings.harness.json) to the
@@ -155,6 +163,11 @@ case "$mode" in
         diff -u /dev/null "$f" || true
       fi
     done
+    if [ -e "$CLAUDE_DIR/$TARGET_MD" ]; then
+      diff -u "$CLAUDE_DIR/$TARGET_MD" "$HARNESS_MD" || true
+    else
+      diff -u /dev/null "$HARNESS_MD" || true
+    fi
     if [ -e "$SETTINGS" ]; then
       diff -u "$SETTINGS" "$tmp" || true
     else
@@ -163,12 +176,14 @@ case "$mode" in
     ;;
   dry-run)
     list_files | rsync -a -n -i --files-from=- . "$CLAUDE_DIR/"
+    rsync -a -n -i "$HARNESS_MD" "$CLAUDE_DIR/$TARGET_MD"
     if [ ! -e "$SETTINGS" ] || ! cmp -s "$SETTINGS" "$tmp"; then
       echo "settings.json (merge)"
     fi
     ;;
   install)
     list_files | rsync -a --files-from=- . "$CLAUDE_DIR/"
+    rsync -a "$HARNESS_MD" "$CLAUDE_DIR/$TARGET_MD"
     mv "$tmp" "$dest"
     echo "installed tracked files into $CLAUDE_DIR and merged settings.json"
     ;;
