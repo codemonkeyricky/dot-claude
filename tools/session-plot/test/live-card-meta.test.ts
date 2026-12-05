@@ -702,7 +702,7 @@ test("trunk runs of two models draw two trunk lines, each in its model's colour,
   );
 });
 
-test("the out/$ over time plot draws a step line and one hover title per bucket", async () => {
+test("the out/$ over time plot draws a smooth line and one hover title per bucket", async () => {
   await loaded;
   const A = Math.floor(Date.now() / MIN) * MIN;
   const ago = (m: number): number => minutesBefore(A, m);
@@ -727,13 +727,49 @@ test("the out/$ over time plot draws a step line and one hover title per bucket"
   const card = w.document.querySelector<HTMLElement>(`.card[data-id="t2"]`)!;
   const opd = card.querySelector<SVGElement>("svg.opd");
   assert.ok(opd, "row has the out/$ plot");
-  assert.ok(opd.querySelector("path.opd-line"), "the step line is drawn");
+  assert.ok(opd.querySelector("path.opd-line"), "the smooth line is drawn");
   assert.equal(opd.querySelectorAll("rect > title").length, 3, "one hover title per bucket");
   assert.ok(
     [...opd.querySelectorAll("rect > title")].every((t) => /out\/\$ /.test(t.textContent ?? "")),
     "each bucket title gives its out/$ figure",
   );
-  assert.equal(card.querySelector(".opd-head")?.textContent, "out/$ over time · peak 30.0k", "head gives the peak");
+  // Cumulative from session start: 1000/0.1 = 10.0k, then 4000/0.2 = 20.0k, then 4500/0.7 = 6.4k (the latest).
+  assert.equal(card.querySelector(".opd-head")?.textContent, "cumulative out/$ · 6.4k", "head gives the latest value");
+  assert.equal(opd.getAttribute("aria-label"), "cumulative out/$ · 6.4k", "aria-label matches the head");
+  const tips = [...opd.querySelectorAll("rect > title")].map((t) => t.textContent ?? "");
+  assert.match(tips[0], /cumulative out\/\$ 10\.0k · 1k out · \$0\.10$/);
+  assert.match(tips[1], /cumulative out\/\$ 20\.0k · 4k out · \$0\.20$/);
+  assert.match(tips[2], /cumulative out\/\$ 6\.4k · 5k out · \$0\.70$/);
+});
+
+test("the cumulative out/$ row plot starts its sums at outBase and keeps the running totals across buckets", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const b0 = Math.floor(minutesBefore(A, 40) / (5 * MIN)) * (5 * MIN);
+  const branches: LiveSession["branches"] = {
+    start: minutesBefore(A, 60),
+    end: A,
+    trunk: [[minutesBefore(A, 60), A]],
+    branches: [],
+    agenticMs: 0,
+    activeMs: 0,
+    maxLane: 0,
+    mainTurns: 2,
+    agenticTurns: 0,
+  };
+  // Base 3000/0.1 = 30.0k. Buckets: 4000/0.2 = 20.0k, then 5000/0.6 = 8.3k (per-bucket would be 10.0k and 2.5k).
+  const outSeries = [
+    { t: b0, out: 1000, usd: 0.1 },
+    { t: b0 + 5 * MIN, out: 1000, usd: 0.4 },
+  ];
+  push(snapshot([{ ...session("t4", 1_000), branches, outSeries, outBase: { out: 3000, usd: 0.1 } }]));
+  const card = w.document.querySelector<HTMLElement>(`.card[data-id="t4"]`)!;
+  const opd = card.querySelector<SVGElement>("svg.opd")!;
+  assert.equal(card.querySelector(".opd-head")?.textContent, "cumulative out/$ · 8.3k", "head gives the latest value");
+  const tips = [...opd.querySelectorAll("rect > title")].map((t) => t.textContent ?? "");
+  assert.equal(tips.length, 2);
+  assert.match(tips[0], /cumulative out\/\$ 20\.0k · 4k out · \$0\.20$/);
+  assert.match(tips[1], /cumulative out\/\$ 8\.3k · 5k out · \$0\.60$/);
 });
 
 test("a row without outSeries shows 'out/$ over time · —'", async () => {
@@ -749,6 +785,97 @@ test("a row without outSeries shows 'out/$ over time · —'", async () => {
     mainTurns: 2,
     agenticTurns: 0,
   });
-  assert.equal(card.querySelector(".opd-head")?.textContent, "out/$ over time · —", "no data shows the dash");
-  assert.equal(card.querySelector("path.opd-line"), null, "no step line without data");
+  assert.equal(card.querySelector(".opd-head")?.textContent, "cumulative out/$ · —", "no data shows the dash");
+  assert.equal(card.querySelector("path.opd-line"), null, "no line without data");
+});
+
+// The cubic segments of a path: each C with the point it starts from (the M or the previous C's end).
+interface RowCubic {
+  start: number[];
+  c1: number[];
+  c2: number[];
+  end: number[];
+}
+function rowCubics(d: string): RowCubic[] {
+  const out: RowCubic[] = [];
+  let at: number[] = [];
+  for (const cmd of d.match(/[MC][^MC]*/g) ?? []) {
+    const n = (cmd.slice(1).match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number);
+    if (cmd[0] === "M") {
+      at = n.slice(0, 2);
+    } else {
+      out.push({ start: at, c1: n.slice(0, 2), c2: n.slice(2, 4), end: n.slice(4, 6) });
+      at = n.slice(4, 6);
+    }
+  }
+  return out;
+}
+
+// Draws the row's out/$ line for the given buckets and returns its path data ("" when none is drawn).
+function opdRowPath(id: string, outSeries: { t: number; out: number; usd: number }[]): string {
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const branches: LiveSession["branches"] = {
+    start: minutesBefore(A, 60),
+    end: A,
+    trunk: [[minutesBefore(A, 60), A]],
+    branches: [],
+    agenticMs: 0,
+    activeMs: 0,
+    maxLane: 0,
+    mainTurns: 2,
+    agenticTurns: 0,
+  };
+  push(snapshot([{ ...session(id, 1_000), branches, outSeries }]));
+  const line = w.document.querySelector<SVGElement>(`.card[data-id="${id}"] svg.opd path.opd-line`);
+  return line?.getAttribute("d") ?? "";
+}
+
+test("the out/$ row plot is a smooth curve: C segments, one M across a gap, no NaN or Infinity", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const b0 = Math.floor(minutesBefore(A, 40) / (5 * MIN)) * (5 * MIN);
+  // Rises to 20k, then falls to 7.5k; the bucket at b0 + 10 min is missing.
+  const d = opdRowPath("sm-row", [
+    { t: b0, out: 1000, usd: 0.1 },
+    { t: b0 + 5 * MIN, out: 3000, usd: 0.1 },
+    { t: b0 + 15 * MIN, out: 500, usd: 0.4 },
+  ]);
+  assert.ok(rowCubics(d).length > 0, "the line is made of C segments");
+  assert.equal((d.match(/M/g) ?? []).length, 1, "one M across the gap");
+  assert.doesNotMatch(d, /NaN|Infinity/);
+});
+
+test("the out/$ row plot never overshoots, and its gap is a flat segment", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const b0 = Math.floor(minutesBefore(A, 40) / (5 * MIN)) * (5 * MIN);
+  const d = opdRowPath("ov-row", [
+    { t: b0, out: 1000, usd: 0.1 },
+    { t: b0 + 5 * MIN, out: 3000, usd: 0.1 },
+    { t: b0 + 15 * MIN, out: 500, usd: 0.4 },
+  ]);
+  const cs = rowCubics(d);
+  const flat = (c: RowCubic): boolean => Math.max(c.start[1], c.c1[1], c.c2[1], c.end[1]) - Math.min(c.start[1], c.c1[1], c.c2[1], c.end[1]) < 0.1;
+  for (const c of cs) {
+    const lo = Math.min(c.start[1], c.end[1]) - 0.1;
+    const hi = Math.max(c.start[1], c.end[1]) + 0.1;
+    for (const y of [c.c1[1], c.c2[1]]) assert.ok(y >= lo && y <= hi, `control y ${y} outside ${c.start[1]}..${c.end[1]}`);
+  }
+  assert.ok(
+    cs.some((c, i) => i > 0 && i < cs.length - 1 && flat(c) && !flat(cs[i - 1]) && !flat(cs[i + 1])),
+    "the gap is a flat segment between two sloped segments",
+  );
+});
+
+test("a single out/$ bucket with no outBase still draws a visible row segment", async () => {
+  await loaded;
+  const A = Math.floor(Date.now() / MIN) * MIN;
+  const b0 = Math.floor(minutesBefore(A, 40) / (5 * MIN)) * (5 * MIN);
+  const d = opdRowPath("one-row", [{ t: b0, out: 1000, usd: 0.02 }]);
+  const cs = rowCubics(d);
+  assert.ok(cs.length >= 1, "the bucket draws a segment");
+  assert.ok(cs[0].end[0] - cs[0].start[0] > 0, "the first segment (the bucket) has width");
+  assert.equal(cs[0].start[1], cs[0].end[1], "the first bucket is a flat segment at its value");
+  assert.ok(cs.every((c) => c.end[1] === cs[0].end[1]), "the value is held flat to the window's end");
+  assert.doesNotMatch(d, /NaN|Infinity/);
 });

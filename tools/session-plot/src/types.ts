@@ -108,6 +108,9 @@ export interface LiveSession {
   // out/$ over time: 5-minute buckets (epoch-aligned, t = bucket start) of output tokens and list-price
   // dollars over main and subagent messages, non-empty buckets only, within the 8 h before branches.end.
   outSeries?: { t: number; out: number; usd: number }[];
+  // Output tokens and dollars of the session (main and subagents, since session start) that come before
+  // or outside the outSeries buckets. The cumulative out/$ plots start their running sums from this.
+  outBase?: { out: number; usd: number };
 }
 
 // One subagent drawn as a branch: it forks off the trunk at `fork` and merges back at `merge`.
