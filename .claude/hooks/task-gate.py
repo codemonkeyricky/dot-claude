@@ -4,126 +4,119 @@
 PostToolUse TaskCreate / TaskUpdate keep a per-session record in
 <state dir>/<session_id>.json, one entry per task id:
   status      pending | in_progress | completed   (a deleted task is dropped)
-  owner       executor name or null
+  owner       "executor", "reviewer" or null: the agent type family that runs the task (see Owners)
   subject     text
   blockedBy   ids this task waits on (addBlockedBy; addBlocks adds the reverse edge)
   metadata    dict from TaskCreate / TaskUpdate; a null value deletes the key
-  dispatched  True once an Agent/Task call was allowed for the owner
+  dispatched  True once an Agent/Task call was allowed for the task
   rounds      [{model, effort, ts}] one per allowed executor dispatch that marked the task
   diagnoses_done  count of allowed diagnoses of the task (hook-owned; read by the diagnosis cap, never from TaskUpdate)
   dispatch_pending_at, dispatched_at, finished_at   optional epoch floats, present only when set (see Pool)
+  pending_prompt  sha256 of the prompt of the launch being allowed, present only until its PostToolUse
+  agent_id, agent_name  the launch's agentId and name (PostToolUse Agent), present once it has posted
 Entries written before these keys existed load with the defaults (blockedBy [],
 metadata {}, dispatched False, rounds []). Ids not in state (deleted, or never seen) count
-as satisfied blockers. The running-executor state is these three time fields on each task
+as satisfied blockers. The running state is these time fields on each task
 (state file <TASK_GATE_STATE_DIR or ~/.claude/hooks/state/task-gate>/<session_id>.json).
+
+Owners: every executor task has owner "executor" and every review or diagnosis task has owner "reviewer",
+however many tasks share an owner. Ownership is per task id, never per agent type: an Agent call claims
+the task its description names ('· #<n>' or 'task #<n>', case-insensitive; the prompt is never read for
+the name), and that task alone.
 
 Definitions:
   open blocker  an id in blockedBy whose entry exists in state and is not completed
   ready         pending, no owner, no open blocker, metadata.dispatch is not False
   undispatched  in_progress, owner set, dispatched is not True
+  diagnosis     a task whose metadata has the key diagnoses (its value names the failed task)
 
 Gates (PreToolUse, main agent only):
   TaskUpdate    denied when the call's addBlockedBy / addBlocks edges would create a
                 cycle (self-edges included; all edges of one call are checked in order);
-                when status=in_progress is set on a task with open blockers; when
-                owner=X is set on an in_progress task while another task is already
-                in_progress with owner X.
+                when status=in_progress is set on a task with open blockers.
   Agent|Task    from a subagent (agent_id present): always denied, whatever subagent_type or model, and
                 whatever the kill switches say. Subagents report back to the main session instead.
-  Agent|Task    (main agent) subagent_type must be an executor, a reviewer, a diagnoser, an EXEMPT_TYPES entry or
+  Agent|Task    (main agent) subagent_type must be "executor", "reviewer", an EXEMPT_TYPES entry or
                 listed in model_gate.allow_types; anything else (general-purpose, fork, claude, a missing
-                subagent_type, an unknown name) is denied with a pointer to a Haiku executor. Logged as
-                "model-gate=type".
-  Agent|Task    reviewer agents (opus-reviewer, pr-reviewer-*) are denied unless model is
-                omitted, "opus" (the default), or starts with "claude-opus" (Sonnet and Haiku are denied
-                for reviewers), and effort is not low or
-                medium. This runs before the ownership check, so a denied call marks nothing
-                dispatched.
-                Otherwise allowed only if an in_progress task owned by the subagent has no open
-                blocker. On allow, dispatched=True on all its in_progress tasks.
-                Auto-claim (one Agent call is enough): when no in_progress task owned by the
-                subagent is unblocked and it owns no in_progress task at all, the task the call
-                names in its description ('· #<n>' or 'task #<n>', case-insensitive; the prompt
-                is never read) is claimed if ready
-                (pending, no owner, no open blocker, metadata.dispatch not False): status
-                in_progress, owner=subagent, dispatched=True, metadata.auto_claimed=True. The
-                call is then allowed. A named task that is not ready keeps the denial, with a
-                sentence saying why the auto-claim failed (e.g. "#7 is blocked by #3, #4").
-  Ad-hoc #new   (Agent|Task, main agent, executors only) a description naming '· #new' or 'task #new' (the same forms
+                subagent_type, an unknown name) is denied. Logged as "model-gate=type".
+  Agent|Task    reviewer: model is omitted, "opus" or starts with "claude-opus"; effort is omitted or one of
+                high, xhigh, max (low and medium are denied, as are other values). This runs before the
+                ownership check, so a denied call marks nothing dispatched.
+  Ownership     (Agent|Task, main agent) the description must name a task (or '· #new', below). Then:
+                - an in_progress task owned by the call's owner, unblocked and not running, is dispatched;
+                - a pending ready task with no owner is auto-claimed: status in_progress, owner=the call's
+                  owner, dispatched, metadata.auto_claimed=true;
+                - a task already running (its launch is pending or posted, and not finished) is denied: a
+                  second dispatch for it must wait for its report;
+                - any other state is denied with a sentence saying why (e.g. "#7 is blocked by #3").
+                A stale auto-claim (auto_claim_pending still set, so its call never posted) is retaken by
+                the same owner. On allow, dispatched=True on the task.
+  Ad-hoc #new   (Agent|Task, main agent, executor only) a description naming '· #new' or 'task #new' (the same forms
                 and case rules as '#<n>'; '#new' is never a number) creates a synthetic task adhoc-<n> (n one more than
-                the highest adhoc number in state): subject = the description, status in_progress, owner=subagent,
+                the highest adhoc number in state): subject = the description, status in_progress, owner "executor",
                 dispatched=True, metadata {"adhoc": true}, no blockers. The later gates then run as they would for a
-                claim (round cap, pool cap, background rule). An executor that already owns an in_progress task is
-                refused, and a refused call saves nothing, so no adhoc task is left behind. The call's PostToolUse
-                announces the id. When the executor's run ends (SubagentStop, agent_type = owner) its adhoc task is
-                marked completed and a completion log line is written. Adhoc tasks are never ready (task-gate and
-                dispatch-stop), cannot be blocked or used as a blocker (TaskUpdate edges denied), are not plan entries,
-                and count toward the pool while running. An adhoc task whose launch never posted (no dispatched_at once
-                its pending window has passed) is dropped by the next #new from its executor. Under
-                CLAUDE_REQUIRE_TASK=0 the ungated path creates nothing.
-  Model gate    (Agent|Task, main agent) an executor is a subagent whose agent file
-                <agents dir>/<name>.md has frontmatter model: haiku (agents dir ~/.claude/agents, or
-                TASK_GATE_AGENTS_DIR; the name must match [A-Za-z0-9_-]+, so no path is read outside it).
-                model omitted, empty, "haiku" or "claude-haiku*" is allowed (then the ownership gate runs).
-                Any other model is the escalation ladder: Haiku only unless model_gate.sonnet_fallback is true (default
-                false), and then Sonnet is the only non-Haiku model. It needs proof for the task the call is for (the
-                first unblocked in_progress task the executor owns, else its first owned task, else the task
-                the description names): (1) an earlier allowed Haiku round in rounds, and the task is not
-                completed; (2) metadata.escalate_reason, a non-empty string; (3) metadata.escalate_class,
-                exactly one of scale, verify, debug, coupled; (4) the model is in model_gate.escalate_to
-                (default ["sonnet"]; a name also matches "claude-<name>*"; opus is dropped from any local list).
-                Opus is never allowed for executors, whatever the class or rounds: Sonnet is the only
-                escalation. A refused call claims and
-                marks nothing, logged as "model-gate=escalation". An allowed non-Haiku call clears
-                escalate_reason and escalate_class on that task under the same lock that appends the round,
-                so each reason buys one round. Every allowed executor call appends {model, effort, ts} to
-                rounds on each task it marks dispatched (model is "haiku" when omitted). Reviewer calls are
-                not recorded.
-  Round cap     an executor call (Haiku or not) is refused when a task it would mark already has
-                len(rounds) >= model_gate.max_rounds (default 3; a non-int or value below 1 is ignored)
-                + metadata.allow_extra_rounds (a non-negative int, else 0). The refusal says to stop and
-                ask the user. Reviewers and exempt types are not capped.
-  Agent|Task    diagnoser agents (diagnoser-*, run on Opus) are denied unless model is omitted, "opus" or starts with
-                "claude-opus" and effort is not low (DIAGNOSER_DENY). Then the ownership gate runs: the diagnose task is
-                owned by the diagnoser (auto-claim included). Its metadata.diagnoses names the target task, which must
-                exist (not be the diagnose task itself) and have a Haiku round, metadata.escalate_reason and a valid
-                escalate_class, and not be completed. Caps from the config key diagnose_gate: max_per_task (default 2; the target's
-                hook-owned diagnoses_done must be below it), max_per_session (default 4; the session's count of allowed
-                diagnoses, state key _diagnoses) and one diagnoser running at once (no other diagnose task in_progress,
-                dispatched and not finished; the same task is refused too). A cap refusal says to stop and ask the user. On allow, under the same
-                lock: the target's escalate_reason and escalate_class are cleared, its diagnoses_done (mirrored to metadata.diagnosis_count) and the session
-                count go up, and the diagnose task is marked launched as an executor's is. Diagnosers do not count
-                toward the executor pool. Under CLAUDE_REQUIRE_TASK=0 (ungated mode) a diagnoser is denied: it has no
-                proof to check.
-  SendMessage   (PreToolUse, main agent) denied when `to` maps through _agents to a diagnoser-* type, or starts with
-                "diagnoser" (any case): diagnosers are one-shot. The kill switches do not lift this.
+                claim (round cap, pool cap, background rule). The call's PostToolUse announces the id. When the
+                executor's run ends (SubagentStop matched to the task) its adhoc task is marked completed and a
+                completion log line is written. Adhoc tasks are never ready (task-gate and dispatch-stop), cannot be
+                blocked or used as a blocker (TaskUpdate edges denied), are not plan entries, and count toward the
+                pool while running. An adhoc task whose launch never posted (no dispatched_at once its pending window
+                has passed) is dropped by the next executor dispatch. Under CLAUDE_REQUIRE_TASK=0 the ungated path
+                creates nothing.
+  Model gate    (Agent|Task, main agent) an executor-type call (subagent "executor", or a model_gate.allow_types
+                entry) needs its agent file <agents dir>/executor.md with frontmatter model: haiku (agents dir
+                ~/.claude/agents, or TASK_GATE_AGENTS_DIR). model omitted, empty, "haiku" or "claude-haiku*" is
+                allowed (then the ownership gate runs). Any other model is the escalation ladder: Haiku only unless
+                model_gate.sonnet_fallback is true (default false), and then Sonnet is the only non-Haiku model. It needs
+                proof for the task the call names: (1) an earlier allowed Haiku round in rounds, and the task is not
+                completed; (2) metadata.escalate_reason, a non-empty string; (3) metadata.escalate_class, exactly one of
+                scale, verify, debug, coupled; (4) the model is in model_gate.escalate_to (default ["sonnet"]; a name
+                also matches "claude-<name>*"; opus is dropped from any local list). Opus is never allowed for executors,
+                whatever the class or rounds. A refused call claims and marks nothing, logged as "model-gate=escalation".
+                An allowed non-Haiku call clears escalate_reason and escalate_class on that task under the same lock that
+                appends the round, so each reason buys one round. Every allowed executor call appends {model, effort, ts}
+                to rounds on the task it marks dispatched (model is "haiku" when omitted). Reviewer calls are not recorded.
+  Round cap     an executor call (Haiku or not) is refused when its task already has len(rounds) >= model_gate.max_rounds
+                (default 3; a non-int or value below 1 is ignored) + metadata.allow_extra_rounds (a non-negative int, else 0).
+                The refusal says to stop and ask the user. Reviewer calls and exempt types are not capped.
+  Diagnosis     (reviewer call naming a diagnosis task) the diagnosis rules: the diagnosis task names its target in
+                metadata.diagnoses, which must exist (not be the diagnosis task itself), have a Haiku round,
+                metadata.escalate_reason and a valid escalate_class, and not be completed. Caps from the config key
+                diagnose_gate: max_per_task (default 2; the target's hook-owned diagnoses_done must be below it),
+                max_per_session (default 4; the session's count of allowed diagnoses, state key _diagnoses) and one
+                diagnosis running at once (no other diagnosis task running; the same task is refused too). A cap
+                refusal says to stop and ask the user. On allow, under the same lock: the target's escalate_reason and
+                escalate_class are cleared, its diagnoses_done (mirrored to metadata.diagnosis_count) and the session
+                count go up, and the diagnosis task is marked launched as any other is. Diagnoses do not count toward
+                the executor pool. Under CLAUDE_REQUIRE_TASK=0 (ungated mode) a diagnosis is denied: it has no proof to check.
+  SendMessage   (PreToolUse, main agent) denied when `to` is the agentId or name of a diagnosis task's run: diagnosis runs
+                are one-shot. The kill switches do not lift this.
 
-Pool (executors run in parallel, up to a cap; executors are the names in the executors list below):
-  executors     config key "executors" (non-empty list of strings), else DEFAULT_EXECUTORS (ten names)
+Pool (executor runs in parallel, up to a cap):
   pool size     env TASK_GATE_POOL_SIZE, else config "pool_size", else 8
+  reviewers     env TASK_GATE_REVIEWER_MAX_CONCURRENT, else config "reviewer_max_concurrent", else 3: at most that
+                many reviewer-owned tasks (review and diagnosis) running at once
   stale         env TASK_GATE_RUNNING_STALE_SEC, else config "running_stale_sec", else 3600 s.
                 A malformed value (not a positive finite number) is skipped; the next source applies.
   require_background  config "require_background" (bool, default true). While on, an executor's Agent call
                 is refused when run_in_background is an explicit false (false, 0, "false" or "0") and any task is
                 ready (an omitted field counts as background). Env TASK_GATE_REQUIRE_BACKGROUND=0 turns it off, =1 on. It is always off
                 when env LOCAL_DISPATCH is non-empty (hybrid mode dispatches one executor at a time).
-  dispatch_pending_at  set on the executor's tasks when its Agent call is allowed (PreToolUse); the call's
-                PostToolUse turns it into dispatched_at and removes it
-  dispatched_at set on the owner's in_progress tasks by the executor's PostToolUse Agent: the launch time
-                (dispatch_pending_at when set, else now); finished_at is removed only when it is earlier
-  finished_at   set by SubagentStop (agent_type = owner) on in_progress tasks that have a start and no finish
+  dispatch_pending_at  set on the task when its Agent call is allowed (PreToolUse); the call's PostToolUse
+                turns it into dispatched_at and removes it
+  dispatched_at set on the call's task by its PostToolUse Agent: the launch time (dispatch_pending_at when set,
+                else now); finished_at is removed only when it is earlier than the launch (a SubagentStop that came first is kept)
+  finished_at   set by SubagentStop on the task its run matched (see Reports) when it has a start and no finish
   start(e)      the later of dispatched_at and dispatch_pending_at among those set; None if neither
   finished(e)   finished_at set and at or after start(e)
-  running       in_progress, owner an executor, start(e) set, not finished(e), and younger than its window:
+  running       in_progress, owner the call's owner, start(e) set, not finished(e), and younger than its window:
                 120 s when dispatch_pending_at is set and newer than dispatched_at (or dispatched_at unset),
                 else running_stale_sec
-  free          executors that own no in_progress task
-  Pool cap      an executor's Agent call (after the ownership and auto-claim logic) is refused when the running
-                executors other than its own number at least the pool size ("Executor pool full"), or when the
-                foreground rule above applies. A refused call saves nothing. On allow, the executor's tasks
-                get dispatch_pending_at = now. Reviewers and other subagents are not counted or capped, and
-                CLAUDE_REQUIRE_TASK=0 and CLAUDE_MAIN_WRITE=1 lift the pool cap (as they lift the DAG gates).
-  deficit       min(pool, running + ready) - running, capped by the free executors; never negative
+  Pool cap      an executor's Agent call (after the ownership logic) is refused when the running executor tasks other
+                than its own number at least the pool size ("Executor pool full"), or when the foreground rule above
+                applies. A reviewer's call is refused when the running reviewer tasks other than its own number at least
+                reviewer_max_concurrent. A refused call saves nothing. On allow, the task gets dispatch_pending_at = now.
+                CLAUDE_REQUIRE_TASK=0 and CLAUDE_MAIN_WRITE=1 lift the pool caps (as they lift the DAG gates).
+  deficit       min(pool, running + ready) - running, never negative
 
 Nudges (PostToolUse, main agent only):
   TaskUpdate status=completed  additionalContext listing the ready tasks, newly
@@ -133,17 +126,19 @@ Nudges (PostToolUse, main agent only):
                                task, first a sentence "Auto-claimed task #id for <type> ..."
                                (once, from the marker the PreToolUse claim left).
                                Both nudges end with the pool line "Pool: R/P executors running; N ready; dispatch
-                               K now: #a, #b (free: name1, name2)" when K > 0, else "Pool: R/P executors running;
-                               N ready."
-  SubagentStop (any agent)     agent_type's in_progress tasks with a start and no finish get finished_at = now.
-                               No output; fails open.
+                               K now: #a, #b" when K > 0, else "Pool: R/P executors running; N ready."
+  SubagentStop (any agent)     the matched task (see Reports) gets finished_at = now. No output; fails open.
 
-Executor REPORT: at SubagentStop of an executor, its final text (last_assistant_message, else the transcript's
-last assistant text) is parsed for the last REPORT ... END-REPORT block (parse_report). Its in_progress tasks
-get last_report {fail, failed_checks, scope, step}, where step is the next escalation rung (split; retry at
-effort high; or diagnoser-1 from the second round), or a request for a missing block. The main session's next
-task-gate PostToolUse hints once (last_report.hinted); a TaskUpdate completed on a failed task gets a warning.
-Never denies.
+Reports: at SubagentStop, the run is matched to ONE task. By agent_id: the task whose launch recorded that agentId
+(PostToolUse Agent stores it; a background run posts at once). A foreground run's SubagentStop can come before its
+PostToolUse, so when no task has the agentId and the run is an executor or reviewer run, the pending launches of its
+owner are the candidates: one in_progress task of that owner with a start, not finished, and no agent_id yet is the
+match; several are told apart by the run's prompt (the sha256 of the first user message of agent_transcript_path
+against the candidate's pending_prompt). When no single match exists, nothing is recorded and a line is logged
+(SUBAGENT-STOP-UNMATCHED). An executor's matched task gets last_report from the final REPORT ... END-REPORT block
+(parse_report): {fail, failed_checks, scope, step}, where step is the next escalation rung (split; retry at effort high;
+or a diagnosis from the second round), or a request for a missing block. The main session's next task-gate PostToolUse
+hints once (last_report.hinted); a TaskUpdate completed on a failed task gets a warning. Never denies.
 
 Payload shapes, probed on Claude Code 2.1.319:
   PreToolUse Agent:       tool_input {description, prompt, subagent_type, run_in_background}
@@ -159,14 +154,15 @@ Payload shapes, probed on Claude Code 2.1.319:
 Exemptions: CLAUDE_MAIN_WRITE=1, and sessions matched by exempt_env in the machine-local
 harness config (same file and rules as main-readonly.py: ~/.claude/hooks/harness.local.json,
 or the path in CLAUDE_HARNESS_CONFIG; see README.md, "Local config"). CLAUDE_REQUIRE_TASK=0
-is a kill switch for the task/DAG gates (ownership, round cap, escalation proof). Under it Agent calls still
-pass the type gate and the reviewer rule, and only Haiku executors run (Sonnet and Opus are denied), and diagnosers are denied.
-Agent|Task calls whose subagent_type is in EXEMPT_TYPES
-(read-only helper agents: web-fetch, claude-code-guide, Explore) are allowed
-without a task, only with an explicit haiku-family model (omitted or any other model is denied). They all apply to the gates only; recording always runs. Agent|Task from a subagent (agent_id present) is always denied; other subagent payloads are never gated. Fails open on any exception or unparseable input.
+is a kill switch for the task/DAG gates (ownership, round cap, escalation proof, pool caps). Under it Agent calls still
+pass the type gate and the reviewer rule, and only Haiku executors run (Sonnet and Opus are denied), and diagnoses are denied.
+Agent|Task calls whose subagent_type is in EXEMPT_TYPES (read-only helper agents: Explore, Plan, claude-code-guide,
+web-fetch; the same set plan-gate.py uses) are allowed without a task, only with an explicit haiku-family model
+(omitted or any other model is denied). They all apply to the gates only; recording always runs. Agent|Task from a
+subagent (agent_id present) is always denied; other subagent payloads are never gated. Fails open on any exception or
+unparseable input.
 Denials are logged to ~/.claude/hooks/task-gate.log (Agent denials tagged model-gate=type or
-model-gate=escalation when the model gate refused them). Plan is no longer exempt: it runs on the
-parent's model, so it is gated like any other non-executor type.
+model-gate=escalation when the model gate refused them).
 
 State writes are load-modify-save under <state dir>/<session>.lock: O_EXCL create,
 retry every 50 ms up to 3 s, a lock older than 10 s is stale and removed. If the lock
@@ -184,23 +180,28 @@ path (tests). A failed write is ignored and the hook still fails open.
 Escalation log: each allowed non-Haiku executor dispatch appends one line to the same file,
 {kind "escalation", ts, session_id, task_id, subagent, model, effort, escalate_reason, class}, where
 class is the escalate_class the round was bought with.
+Diagnosis log: each allowed diagnosis claim appends one line to the same file, {kind "diagnosis", ts, session_id,
+task_id (the diagnosis task), target, escalate_reason, class}.
 
 Harness config: the model_gate key of the same local file holds allow_types (extra allowed
 subagent types, default []), escalate_to (sonnet-family models an escalation may name, default ["sonnet"]; opus and others are refused)
 and max_rounds (executor rounds per task before the cap, default 3). sonnet_fallback (default false) turns
 Sonnet escalation on: while it is false, executors are Haiku-only and every non-Haiku model is denied, Opus always.
-diagnose_gate holds max_per_task (default 2) and max_per_session (default 4), the diagnoser caps.
-Diagnosis log: each allowed diagnoser claim appends one line to the same file, {kind "diagnosis", ts, session_id,
-task_id (the diagnose task), target, escalate_reason, class}.
+diagnose_gate holds max_per_task (default 2) and max_per_session (default 4), the diagnosis caps.
+reviewer_max_concurrent (default 3) and pool_size (default 8) cap the running reviewer and executor tasks.
 TASK_GATE_AGENTS_DIR overrides the agents dir (tests).
 """
-import fnmatch, json, math, os, re, sys, tempfile, time
+import fnmatch, hashlib, json, math, os, re, sys, tempfile, time
 
 HOME = os.path.expanduser("~")
 DISPATCH_TOOLS = {"Agent", "Task"}
 GATED_TOOLS = DISPATCH_TOOLS | {"TaskUpdate"}
 DEFAULT_SUBAGENT = "general-purpose"
-EXEMPT_TYPES = {"web-fetch", "claude-code-guide", "Explore"}
+EXECUTOR = "executor"
+REVIEWER = "reviewer"
+# read-only helper agents, shared with plan-gate.py: exempt from the task gates (they need an explicit haiku model)
+EXEMPT_TYPES = {"web-fetch", "claude-code-guide", "Explore", "Plan"}
+REVIEW_EFFORTS = ("", "high", "xhigh", "max")  # reviewer effort: omitted (None or empty), or high and above
 ESCALATE_DEFAULT = ["sonnet"]
 OPUS_DENY_TEXT = ("opus is never allowed for executors (Haiku first, Sonnet is the only escalation; "
                   "Opus is for the main session and reviewers)")
@@ -222,13 +223,16 @@ COMPLETION_LOG = (os.environ.get("TASK_GATE_COMPLETION_LOG")
 HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
                   or os.path.join(HOME, ".claude", "hooks", "harness.local.json"))
 
-
-DEFAULT_EXECUTORS = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexlor-ain",
-                     "nyxa-prell", "oomrak-zhee", "xilth-varo", "juun-ketrax", "plimm-oraxi"]
 DEFAULT_POOL = 8
+DEFAULT_REVIEWER_MAX = 3
 DEFAULT_STALE = 3600.0
 PENDING_WINDOW = 120.0
 TIME_FIELDS = ("dispatch_pending_at", "dispatched_at", "finished_at")
+
+
+def owner_of(subagent):
+    """The owner a call's task carries: "reviewer" for reviewer calls, "executor" for every other gated type."""
+    return REVIEWER if subagent == REVIEWER else EXECUTOR
 
 
 def load_config():
@@ -239,14 +243,6 @@ def load_config():
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def executors():
-    """Executor names: config key "executors" when it is a non-empty list of strings, else DEFAULT_EXECUTORS."""
-    v = load_config().get("executors")
-    if isinstance(v, list) and v and all(isinstance(x, str) and x for x in v):
-        return list(dict.fromkeys(v))
-    return list(DEFAULT_EXECUTORS)
 
 
 def _as_int(x):
@@ -278,6 +274,10 @@ def setting(env_name, key, default, conv):
 
 def pool_size():
     return int(setting("TASK_GATE_POOL_SIZE", "pool_size", DEFAULT_POOL, _as_int))
+
+
+def reviewer_max():
+    return int(setting("TASK_GATE_REVIEWER_MAX_CONCURRENT", "reviewer_max_concurrent", DEFAULT_REVIEWER_MAX, _as_int))
 
 
 def stale_sec():
@@ -379,6 +379,9 @@ def load_sonnet_fallback():
     return isinstance(raw, dict) and raw.get("sonnet_fallback") is True
 
 
+DIAGNOSE_DEFAULT = {"max_per_task": 2, "max_per_session": 4}
+
+
 def load_diagnose_gate():
     """(max_per_task, max_per_session) from diagnose_gate in HARNESS_CONFIG (defaults 2 and 4). A non-int, a bool
     or a value below 1 gives the default. Never raises."""
@@ -429,8 +432,8 @@ def is_haiku(model):
 
 
 def allowed_type(subagent, allow_types):
-    """An executor (agent file with model: haiku) or an explicit model_gate.allow_types entry."""
-    return is_haiku(agent_model(subagent)) or subagent in allow_types
+    """The executor type (agent file executor.md with model: haiku) or an explicit model_gate.allow_types entry."""
+    return (subagent == EXECUTOR and is_haiku(agent_model(subagent))) or subagent in allow_types
 
 
 def exempt_decision(subagent, raw, ts, sid):
@@ -452,28 +455,25 @@ def allow_types_decision(subagent, raw, ts, sid):
                 ts, sid[:36], subagent[:100], str(raw)[:100]))
 
 
-TYPE_DENY = ('Subagent type "%s" is not allowed from the main session. Dispatch a Haiku executor instead: '
-             'one whose agent file in ~/.claude/agents has model: haiku (qorvax-tel, zyrene-vosk, thal-ummir, '
-             '...), with a task it owns. general-purpose, fork, claude and other types are not dispatchable.')
+TYPE_DENY = ('Subagent type "%s" is not allowed from the main session. Dispatch the "executor" type (Haiku, with a '
+             'task it owns) or the "reviewer" type (Opus). general-purpose, fork, claude and other types are not dispatchable.')
 EXEMPT_DENY = ('Exempt type %s must run on Haiku: pass an explicit model: "haiku" (omitted is not enough: '
                'it inherits the parent model, e.g. Opus).')
 ALLOW_TYPES_DENY = ('Subagent type "%s" is listed in model_gate.allow_types, so it runs only with an explicit '
                     'model: haiku (omitted is not enough: it can inherit the parent model, e.g. Opus).')
-ESCALATE_HINT = ('Next step after a Haiku round fails: split the task into smaller Haiku tasks; for verify-only '
-                 'failures retry Haiku at effort high; for coupled or debug failures TaskUpdate metadata '
-                 '{escalate_reason, escalate_class: scale|verify|debug|coupled}, dispatch a diagnose task (owner '
-                 'diagnoser-1, metadata {diagnoses: "<failed task id>"}), then re-dispatch the failed task to Haiku '
-                 'with the spec. Opus is never used by executors.')
+ESCALATE_HINT = ('Next step after a Haiku round fails: split the task into smaller executor tasks; for verify-only '
+                 'failures retry the executor at effort high; for coupled or debug failures TaskUpdate metadata '
+                 '{escalate_reason, escalate_class: scale|verify|debug|coupled}, then dispatch a diagnosis (a task owned '
+                 'by "reviewer" with metadata {diagnoses: "<failed task id>"}, dispatched with a brief starting '
+                 '"MODE: diagnose"), then re-dispatch the failed task to the executor with the spec. Opus is never used by executors.')
 HAIKU_ONLY_TEXT = ('Executors are Haiku-only: model_gate.sonnet_fallback is not true in the local harness config, '
                    'so no Sonnet escalation')
-DIAGNOSE_DEFAULT = {"max_per_task": 2, "max_per_session": 4}
-DIAGNOSER_DENY = ('Diagnoser agents run on Opus: dispatch %s with model omitted or "opus" and effort other than low '
-                  '(got model=%r, effort=%r).')
-DIAGNOSER_UNGATED = ('Diagnoser agents need the task gate for their proof, and CLAUDE_REQUIRE_TASK=0 or '
-                     'CLAUDE_MAIN_WRITE=1 is set. Dispatch the diagnoser with the gate on.')
-DIAGNOSER_SEND = ('Diagnosers are one-shot: dispatch a new diagnose task with the prior spec and the new failing output.')
+DIAGNOSER_UNGATED = ('A diagnosis needs the task gate for its proof, and CLAUDE_REQUIRE_TASK=0 or '
+                     'CLAUDE_MAIN_WRITE=1 is set. Dispatch the diagnosis with the gate on.')
+DIAGNOSIS_SEND = ('Diagnosis runs are one-shot: dispatch a new diagnosis task with the prior spec and the new failing output.')
 DIAGNOSE_NO_TARGET = ('Diagnose task needs metadata.diagnoses naming the failed task id (TaskUpdate metadata '
                       '{diagnoses: "<id>"}).')
+NAME_TASK_TEXT = ('the description names no task (add "· #<id>" for a task owned by "%s", or "· #new" for an ad-hoc run)')
 
 
 def is_opus(model):
@@ -486,19 +486,15 @@ def is_sonnet(model):
 
 def escalation_problem(state, subagent, ti, model):
     """(problem, task id, escalate_reason, escalate_class). problem is None when the non-Haiku dispatch is proven:
-    the task has an earlier allowed Haiku round and is not completed; metadata.escalate_reason is set;
+    the task the call names has an earlier allowed Haiku round and is not completed; metadata.escalate_reason is set;
     metadata.escalate_class is one of ESCALATE_CLASSES; model is in model_gate.escalate_to; and the model is
-    never opus. The task is the first unblocked
-    in_progress task the executor owns, else its first owned task, else the task the call names. Read-only."""
+    never opus. Read-only."""
     _, escalate = load_model_gate()
-    owned = owned_status(state, subagent)[1]
-    tgt = next((k for k in owned if not open_among(state, state[k].get("blockedBy") or [])), None)
-    if tgt is None:
-        tgt = owned[0] if owned else task_ref(ti)
+    tgt = task_ref(ti)
     e = state.get(tgt) if tgt is not None else None
     if not isinstance(e, dict):
-        return ("Model %r denied: no in_progress task owned by %s or named in the description to escalate. %s"
-                % (model, subagent, ESCALATE_HINT)), tgt, None, None
+        return ("Model %r denied: the Agent call must name the task it escalates (add \"· #<id>\" to the description). %s"
+                % (model, ESCALATE_HINT)), tgt, None, None
     rounds = [r for r in e.get("rounds") or [] if isinstance(r, dict)]
     md = e.get("metadata") or {}
     missing = []
@@ -527,50 +523,35 @@ def escalation_problem(state, subagent, ti, model):
     return None, tgt, reason, cls
 
 
-def deny_reason(subagent, blocked=(), note=""):
-    text = ('No in_progress task owned by "%s". Before dispatching, TaskCreate a task for this work '
-            '(or reuse one) and TaskUpdate it to status="in_progress", owner="%s" (load '
-            'TaskCreate/TaskUpdate via ToolSearch if deferred), then retry the Agent call.'
-            % (subagent, subagent))
-    if blocked:
-        text += (" Its in_progress task(s) %s still have open blockers; finish those first "
-                 "(or remove the edge)." % ", ".join("#" + t for t in blocked))
+def deny_reason(subagent, note=""):
+    owner = owner_of(subagent)
+    text = ('No task to run this "%s" dispatch on. Name one in the description ("· #<id>"): a task that is in_progress '
+            'with owner "%s" (TaskUpdate status="in_progress", owner="%s") and not already running, or a pending '
+            'ready task (auto-claimed). TaskCreate one first if none fits (load TaskCreate/TaskUpdate via ToolSearch '
+            'if deferred), then retry the Agent call.' % (subagent, owner, owner))
     if note:
-        text += " " + note
+        text += " " + note[0].upper() + note[1:] if note[:1].islower() else " " + note
     return text
 
 
 REVIEWER_DENY = ('Reviewer agents run on Opus at high effort: dispatch %s with model omitted or "opus" '
-                 'and effort omitted or high+ (got model=%r, effort=%r). Sonnet and Haiku are not allowed for '
+                 'and effort omitted or high, xhigh or max (got model=%r, effort=%r). Sonnet and Haiku are not allowed for '
                  'reviewers; the haiku/medium default in CLAUDE.md is for executors only.')
 
 
-def is_reviewer(subagent):
-    return subagent == "opus-reviewer" or subagent.startswith("pr-reviewer-")
-
-
 def reviewer_ok(ti):
-    """True when a reviewer dispatch asks for Opus (or leaves the model unset) at high effort."""
+    """True when a reviewer dispatch asks for Opus (or leaves the model unset) at effort omitted, high, xhigh or max."""
     model, effort = ti.get("model"), ti.get("effort")
     if model not in (None, ""):
         m = str(model).lower()
         if not (m == "opus" or m.startswith("claude-opus")):
             return False
-    return str(effort).lower() not in ("low", "medium")
+    return ("" if effort is None else str(effort).lower()) in REVIEW_EFFORTS
 
 
-def is_diagnoser(subagent):
-    return isinstance(subagent, str) and fnmatch.fnmatchcase(subagent, "diagnoser-*")
-
-
-def diagnoser_ok(ti):
-    """True when a diagnoser dispatch asks for Opus (or leaves the model unset) at an effort other than low."""
-    model, effort = ti.get("model"), ti.get("effort")
-    if model not in (None, ""):
-        m = str(model).lower()
-        if not (m == "opus" or m.startswith("claude-opus")):
-            return False
-    return str(effort).lower() != "low"
+def is_diagnose_entry(e):
+    """True for a diagnosis task: a task whose metadata has the key diagnoses."""
+    return isinstance(e, dict) and "diagnoses" in (e.get("metadata") or {})
 
 
 # ---- state helpers -------------------------------------------------------
@@ -619,7 +600,7 @@ def clean_meta(v):
 
 
 def entries(state):
-    # keys starting with "_" hold bookkeeping (e.g. "_agents"), never tasks
+    # keys starting with "_" hold bookkeeping (e.g. "_autoclaims", "_diagnoses"), never tasks
     return [(k, v) for k, v in state.items() if isinstance(v, dict) and not k.startswith("_")]
 
 
@@ -706,6 +687,15 @@ def sweep():
         pass
 
 
+def log_line(line):
+    """Append one line to the task-gate log. Never raises."""
+    try:
+        with open(LOG, "a", encoding="utf-8", errors="replace") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
 def task_id_from(resp):
     """Structured tool_response.task.id first, else the first '#<digits>' in the response text."""
     if isinstance(resp, dict):
@@ -762,13 +752,12 @@ def is_finished(e):
     return s is not None and is_num(e.get("finished_at")) and e["finished_at"] >= s
 
 
-def is_running(e, now, execs=None, stale=None):
-    """True for an executor's in_progress task with a start that is not finished and is younger than its
+def is_running(e, now, owner=EXECUTOR, stale=None):
+    """True for an in_progress task owned by owner with a start that is not finished and is younger than its
     window: PENDING_WINDOW when dispatch_pending_at is set and (dispatched_at unset or dispatch_pending_at
     > dispatched_at), else stale."""
-    execs = executors() if execs is None else execs
     stale = stale_sec() if stale is None else stale
-    if e.get("status") != "in_progress" or e.get("owner") not in execs:
+    if e.get("status") != "in_progress" or e.get("owner") != owner:
         return False
     s = start_of(e)
     if s is None or is_finished(e):
@@ -778,41 +767,28 @@ def is_running(e, now, execs=None, stale=None):
     return now - s < (PENDING_WINDOW if pending_newer else stale)
 
 
-def running_ids(state, now, execs=None, stale=None, exclude=None):
-    """Sorted ids of running tasks, leaving out those owned by exclude."""
-    execs = executors() if execs is None else execs
-    stale = stale_sec() if stale is None else stale
+def running_ids(state, now, owner=EXECUTOR, exclude=None):
+    """Sorted ids of the running tasks of owner, leaving out the task exclude."""
+    stale = stale_sec()
     return sorted((k for k, e in entries(state)
-                   if e.get("owner") != exclude and is_running(e, now, execs, stale)), key=tkey)
-
-
-def free_executors(state, execs=None):
-    """Executors (in config order) that own no in_progress task."""
-    execs = executors() if execs is None else execs
-    return [x for x in execs
-            if not any(e.get("status") == "in_progress" and e.get("owner") == x for _, e in entries(state))]
+                   if k != exclude and is_running(e, now, owner, stale)), key=tkey)
 
 
 def deficit(state, now=None):
-    """How many more executors to dispatch now: min(pool, running + ready) - running, capped by the free
-    executors; never negative."""
+    """How many more executors to dispatch now: min(pool, running + ready) - running, never negative."""
     now = time.time() if now is None else now
     rc = len(running_ids(state, now))
-    k = min(pool_size(), rc + len(ready_ids(state))) - rc
-    return max(0, min(k, len(free_executors(state))))
+    return max(0, min(pool_size(), rc + len(ready_ids(state))) - rc)
 
 
 def pool_line(state, now=None):
-    """Pool status for nudges: running/pool, ready count, and when deficit > 0 the first K ready ids
-    with the first K free executor names."""
+    """Pool status for nudges: running/pool, ready count, and when deficit > 0 the first K ready ids."""
     now = time.time() if now is None else now
-    execs = executors()
     rdy = ready_ids(state)
-    head = "Pool: %d/%d executors running; %d ready" % (len(running_ids(state, now, execs)), pool_size(), len(rdy))
+    head = "Pool: %d/%d executors running; %d ready" % (len(running_ids(state, now)), pool_size(), len(rdy))
     k = deficit(state, now)
     if k > 0:
-        return "%s; dispatch %d now: %s (free: %s)" % (
-            head, k, ", ".join("#" + t for t in rdy[:k]), ", ".join(free_executors(state, execs)[:k]))
+        return "%s; dispatch %d now: %s" % (head, k, ", ".join("#" + t for t in rdy[:k]))
     return head + "."
 
 
@@ -854,13 +830,6 @@ def apply_edges(state, edges):
     return None, work
 
 
-def owned_status(state, subagent):
-    owned = sorted((k for k, e in entries(state)
-                    if e.get("status") == "in_progress" and e.get("owner") == subagent), key=tkey)
-    ok = any(not open_among(state, state[k].get("blockedBy") or []) for k in owned)
-    return ok, owned
-
-
 # ---- PreToolUse gates ----------------------------------------------------
 
 def check_task_update(sid, ti):
@@ -888,25 +857,19 @@ def check_task_update(sid, ti):
         if opn:
             return ("Task #%s is blocked by open task(s) %s; finish those first (or remove the edge)."
                     % (tid, ", ".join("#" + b for b in opn)))
-    owner = ti.get("owner")
-    if owner and (status or cur_status) == "in_progress":
-        for k, e in entries(state):
-            if k != tid and e.get("status") == "in_progress" and e.get("owner") == owner:
-                return ("Executor %s already owns in_progress task #%s; give parallel tasks distinct executor names."
-                        % (owner, k))
     return None
 
 
 # Only these forms name a task, and only in the description: '· #<n>' (middle dot, optional spaces)
 # or 'task #<n>' (case-insensitive). A '#<n>' elsewhere (e.g. "review PR #5") names nothing.
-TASK_REF = re.compile(r"(?:\u00b7\s*|\btask )#(\d+)\b", re.IGNORECASE)
+TASK_REF = re.compile(r"(?:·\s*|\btask )#(\d+)\b", re.IGNORECASE)
 # '#new' in the same forms: an ad-hoc dispatch that gets a synthetic adhoc-<n> task (see the docstring)
-ADHOC_REF = re.compile(r"(?:\u00b7\s*|\btask )#new\b", re.IGNORECASE)
+ADHOC_REF = re.compile(r"(?:·\s*|\btask )#new\b", re.IGNORECASE)
 ADHOC_PREFIX = "adhoc-"
 
 
 def task_ref(ti):
-    """Id named by an Agent call's description, or None. The prompt is never read."""
+    """Id named by an Agent call's description, or None. The prompt is never read for the name."""
     v = ti.get("description")
     m = TASK_REF.search(v) if isinstance(v, str) else None
     return m.group(1) if m else None
@@ -929,27 +892,20 @@ def next_adhoc_id(state):
     return "%s%d" % (ADHOC_PREFIX, max(nums, default=0) + 1)
 
 
-def adhoc_entry(subject, subagent):
+def adhoc_entry(subject):
     """A new ad-hoc task, already claimed by the executor (in_progress, dispatched, no blockers)."""
     e = new_entry(subject if isinstance(subject, str) else None)
-    e.update(status="in_progress", owner=subagent, dispatched=True, metadata={"adhoc": True})
+    e.update(status="in_progress", owner=EXECUTOR, dispatched=True, metadata={"adhoc": True})
     return e
 
 
-def prune_orphan_adhoc(state, subagent, now):
-    """Drop this executor's ad-hoc task whose Agent call never posted: no dispatched_at (PostToolUse sets it on
-    a launch that posted). Such a task is orphaned when its own pending auto-claim record is still saved (the
-    call never reached PostToolUse, the same signal is_stale_claim reads) or when its pending window has passed
-    (a call without a tool_use_id leaves no record). A launch that posted is never pruned, so a live background
-    run keeps its task. The pruned task's record is dropped with it."""
-    claims = state.get("_autoclaims")
-    claims = claims if isinstance(claims, dict) else {}
-    pending = {v.get("task") for v in claims.values() if isinstance(v, dict)}
+def prune_orphan_adhoc(state, now):
+    """Drop executor ad-hoc tasks whose Agent call never posted: no dispatched_at, and either no dispatch_pending_at
+    or its pending window has passed. A launch that posted keeps its task, so a live background run is never pruned.
+    The pruned task's auto-claim records are dropped with it."""
     for k, e in entries(state):
-        if (is_adhoc(e) and e.get("owner") == subagent and e.get("status") == "in_progress"
-                and not is_num(e.get("dispatched_at"))
-                and (k in pending or not is_num(e.get("dispatch_pending_at"))
-                     or now - e["dispatch_pending_at"] >= PENDING_WINDOW)):
+        if (is_adhoc(e) and e.get("status") == "in_progress" and not is_num(e.get("dispatched_at"))
+                and (not is_num(e.get("dispatch_pending_at")) or now - e["dispatch_pending_at"] >= PENDING_WINDOW)):
             state.pop(k)
             drop_autoclaim_records(state, k)
 
@@ -966,7 +922,7 @@ STUCK_HINT = ('; if that claim is stuck (its call was denied), reset it with Tas
 def claim_problem(state, tid):
     """Why #tid cannot be auto-claimed, or None when it is ready (the is_ready rules). An in_progress task
     is never taken here: a stale auto-claim (auto_claim_pending still set) is retaken only by its own
-    owner, in dispatch_gate. Any other executor is told how to reset it."""
+    owner, in dispatch_gate. Any other caller is told how to reset it."""
     e = state.get(tid)
     if not isinstance(e, dict):
         return "#%s is not in the task list" % tid
@@ -983,24 +939,23 @@ def claim_problem(state, tid):
     return None
 
 
-def claim(state, tid, subagent, tool_use_id):
-    """Auto-claim #tid for subagent (in memory; the caller saves). Leaves a pending marker
+def claim(state, tid, owner, tool_use_id):
+    """Auto-claim #tid for owner (in memory; the caller saves). Leaves a pending marker
     (metadata.auto_claim_pending) keyed by the call's tool_use_id; PostToolUse clears it. Without a
     tool_use_id nothing can be correlated, so no marker is stored (no shared key)."""
     e = state[tid]
     e["status"] = "in_progress"
-    e["owner"] = subagent
+    e["owner"] = owner
     e["dispatched"] = True
     e["metadata"]["auto_claimed"] = True
     e["metadata"].pop("auto_claim_pending", None)
     drop_autoclaim_records(state, tid)  # a retaken claim replaces its earlier call's record
     if tool_use_id:
         e["metadata"]["auto_claim_pending"] = tool_use_id
-        state.setdefault("_autoclaims", {})[tool_use_id] = {"task": tid, "subagent": subagent}
 
 
 def drop_autoclaim_records(state, tid):
-    """Forget every pending auto-claim record for #tid (its call's PostToolUse must not announce it)."""
+    """Forget every pending call record for #tid (its call's PostToolUse must not announce it)."""
     claims = state.get("_autoclaims")
     if not isinstance(claims, dict):
         return
@@ -1044,11 +999,20 @@ def clear_escalation(state, tid):
         e["metadata"] = md
 
 
-def capacity_problem(state, subagent, ti, now):
-    """Why an executor's dispatch is refused for pool capacity, or for an explicit foreground call (run_in_background
-    false) while other tasks are ready (require_background); None when it may proceed. Read-only."""
+def capacity_problem(state, subagent, ti, now, tid):
+    """Why a dispatch of task tid is refused for capacity, or (executors only) for an explicit foreground call
+    (run_in_background false) while other tasks are ready (require_background); None when it may proceed. A
+    reviewer call is held to reviewer_max_concurrent running reviewer tasks; an executor call to the pool size.
+    Read-only."""
+    if owner_of(subagent) == REVIEWER:
+        cap = reviewer_max()
+        others = running_ids(state, now, REVIEWER, exclude=tid)
+        if len(others) >= cap:
+            return ("Reviewer concurrency full: %d of %d reviewer tasks running (%s). Wait for a report, mark it "
+                    "completed, then dispatch." % (len(others), cap, ", ".join("#" + k for k in others)))
+        return None
     pool = pool_size()
-    others = running_ids(state, now, exclude=subagent)
+    others = running_ids(state, now, EXECUTOR, exclude=tid)
     if len(others) >= pool:
         return ("Executor pool full: %d of %d running (%s). Wait for a report, mark it completed, then dispatch."
                 % (len(others), pool, ", ".join("#" + k for k in others)))
@@ -1065,15 +1029,14 @@ def count_of(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
 
 
-def diagnosis_problem(state, sid, subagent, marked, now):
-    """(problem, record) for a diagnoser claim on the marked tasks. problem is None when the diagnosis is proven and
-    within its caps; record is then the completion-log line. The diagnose task is the first marked task whose
-    metadata has diagnoses, and that names the target. The target must exist (and not be the diagnose task) and have
-    a Haiku round, metadata.escalate_reason and a valid escalate_class. Caps: the target's hook-owned diagnoses_done against
-    max_per_task, the session's _diagnoses against max_per_session, no other diagnoser still running, and the diagnose
-    task itself not running again. A completed target is denied. Read-only."""
-    dtid = next((k for k in marked if isinstance(state.get(k), dict)
-                 and "diagnoses" in (state[k].get("metadata") or {})), None)
+def diagnosis_problem(state, sid, marked, now):
+    """(problem, record) for a reviewer claim on the marked tasks that is a diagnosis. problem is None when the
+    diagnosis is proven and within its caps; record is then the completion-log line. The diagnosis task is the first
+    marked task whose metadata has diagnoses, and that names the target. The target must exist (and not be the
+    diagnosis task) and have a Haiku round, metadata.escalate_reason and a valid escalate_class. Caps: the target's
+    hook-owned diagnoses_done against max_per_task, the session's _diagnoses against max_per_session, no other
+    diagnosis still running, and the diagnosis task itself not running again. A completed target is denied. Read-only."""
+    dtid = next((k for k in marked if is_diagnose_entry(state.get(k))), None)
     if dtid is None:
         return DIAGNOSE_NO_TARGET, None
     raw = state[dtid]["metadata"]["diagnoses"]
@@ -1106,14 +1069,14 @@ def diagnosis_problem(state, sid, subagent, marked, now):
     if done_session >= per_session:
         return ("This session already ran %d diagnoses (cap %d). Stop and ask the user before another diagnosis."
                 % (done_session, per_session)), None
-    running = sorted((k for k, x in entries(state) if is_diagnoser(x.get("owner"))
-                      and is_running(x, now, execs=[x.get("owner")])), key=tkey)
+    running = sorted((k for k, x in entries(state) if is_diagnose_entry(x) and is_running(x, now, REVIEWER)),
+                     key=tkey)
     busy = [k for k in running if k != dtid]
     if busy:
-        return ("Another diagnoser is still running on %s. One diagnoser at a time: wait for its report."
+        return ("Another diagnosis is still running on %s. One at a time: wait for its report."
                 % ", ".join("#" + k for k in busy)), None
     if dtid in running:
-        return ("Diagnose task #%s is already running under a diagnoser. Wait for its report; "
+        return ("Diagnose task #%s is already running. Wait for its report; "
                 "no second run of the same task." % dtid), None
     return None, {"kind": "diagnosis", "ts": utc_now(), "session_id": sid, "task_id": dtid, "target": tgt,
                   "escalate_reason": reason, "class": cls}
@@ -1131,21 +1094,31 @@ def apply_diagnosis(state, rec):
     state["_diagnoses"] = count_of(state.get("_diagnoses")) + 1
 
 
-def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_rec=None, diagnose=False):
-    """Dict {ok, owned, note, cap, model_problem, escalation}. cap is the round-cap refusal text (None otherwise);
-    the caller denies with it alone. model is the call's non-Haiku model (None when omitted
-    or Haiku). It is checked first, under the lock, by escalation_problem, so a refused call claims and marks
-    nothing. round_rec ({model, effort, ts}) is appended to each task an allowed call marks dispatched (None for
-    reviewers). escalation is the completion-log record of an allowed non-Haiku call. Otherwise: on allow, the
-    owner's in_progress tasks are marked dispatched. With no unblocked in_progress task of the owner, the task
-    the call names is auto-claimed when ready; note says why the auto-claim failed."""
+def prompt_key_of(text):
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def prompt_key(ti):
+    """sha256 of an Agent call's prompt (its launch is correlated by it), or None when there is no prompt."""
+    prompt = ti.get("prompt")
+    return prompt_key_of(prompt) if isinstance(prompt, str) and prompt.strip() else None
+
+
+def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_rec=None):
+    """Dict {ok, note, cap, pool, model_problem, escalation, diagnosis, diag_problem, adhoc_problem}. cap is the
+    round-cap refusal text (None otherwise); pool is the capacity refusal text. model is the call's non-Haiku model
+    (None when omitted or Haiku). It is checked first, under the lock, by escalation_problem, so a refused call claims
+    and marks nothing. round_rec ({model, effort, ts}) is appended to the task an allowed executor call marks dispatched
+    (None for reviewers). escalation is the completion-log record of an allowed non-Haiku call. The task is the one the
+    description names: an in_progress task of this call's owner (not running) is dispatched; a pending ready task is
+    auto-claimed; anything else is refused with note saying why. A diagnosis (reviewer call on a task with
+    metadata.diagnoses) also runs the diagnosis caps. On allow, the task is marked dispatched and its launch recorded
+    for PostToolUse (pending_prompt, dispatch_pending_at, and an _autoclaims record keyed by tool_use_id)."""
     ti = ti or {}
-    out = {"ok": False, "owned": [], "note": "", "cap": None, "pool": None, "model_problem": None, "escalation": None,
-           "diagnosis": None, "diag_problem": None,
-           "adhoc_problem": None}
-    note = ""
+    out = {"ok": False, "note": "", "cap": None, "pool": None, "model_problem": None, "escalation": None,
+           "diagnosis": None, "diag_problem": None, "adhoc_problem": None}
+    owner = owner_of(subagent)
     max_rounds = load_max_rounds()
-    execs = executors()
     now = time.time()
     with Lock(sid):
         state = load(sid)
@@ -1154,55 +1127,53 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
             out["model_problem"], tgt, reason, cls = escalation_problem(state, subagent, ti, model)
             if out["model_problem"]:
                 return out
-        if subagent in execs:
-            # every executor dispatch: an ad-hoc task whose launch never posted must not block it
-            prune_orphan_adhoc(state, subagent, now)
-        ok, owned = owned_status(state, subagent)
-        out["owned"] = owned
-        adhoc = subagent in execs and is_adhoc_request(ti)
+        if owner == EXECUTOR:
+            prune_orphan_adhoc(state, now)
+        adhoc = owner == EXECUTOR and is_adhoc_request(ti)
         tid = None if adhoc else task_ref(ti)
-        own = state.get(tid) if tid is not None else None
-        # a numbered dispatch claims its own task: a live ad-hoc run never satisfies it, so it is refused
-        live_adhoc = tid is not None and any(is_adhoc(state.get(k)) for k in owned)
-        if live_adhoc:
-            ok = False
-        claimed = None
-        adhoc_id = None
+        claimed, adhoc_id, ok, note = None, None, False, ""
         if adhoc:
-            # '#new': a synthetic in_progress task for this executor, unless it already owns one (refused)
-            if owned:
-                out["adhoc_problem"] = ("Ad-hoc #new refused: %s already owns in_progress %s; one in-progress task per "
-                                        "executor. Wait for it to finish, then retry."
-                                        % (subagent, ", ".join("#" + k for k in owned)))
-                ok = False
+            # '#new': a synthetic in_progress task for this executor run (its pool cap applies below)
+            adhoc_id = next_adhoc_id(state)
+            state[adhoc_id] = adhoc_entry(ti.get("description"))
+            claimed, ok = adhoc_id, True
+        elif tid is None:
+            note = "Add \"· #<id>\" to the description: %s" % NAME_TASK_TEXT % owner
+        else:
+            own = state.get(tid)
+            if not isinstance(own, dict):
+                note = "#%s is not in the task list" % tid
+            elif (tool_use_id and is_stale_claim(own) and own.get("owner") == owner
+                  and not open_among(state, own.get("blockedBy") or [])):
+                # the same owner re-dispatching its own stuck auto-claim (its earlier call was denied or never ran)
+                claim(state, tid, owner, tool_use_id)
+                claimed, ok = tid, True
+            elif own.get("status") == "in_progress" and own.get("owner") == owner:
+                opn = open_among(state, own.get("blockedBy") or [])
+                if opn:
+                    note = ("Task #%s is blocked by open task(s) %s; finish those first (or remove the edge)."
+                            % (tid, ", ".join("#" + b for b in opn)))
+                elif is_running(own, now, owner):
+                    note = ("#%s already has a running %s whose report is pending; wait for it before dispatching "
+                            "the task again." % (tid, owner))
+                else:
+                    ok = True
             else:
-                adhoc_id = next_adhoc_id(state)
-                state[adhoc_id] = adhoc_entry(ti.get("description"), subagent)
-                claimed, ok = adhoc_id, True
-        elif (tool_use_id and isinstance(own, dict) and is_stale_claim(own) and own.get("owner") == subagent
-                and not open_among(state, own.get("blockedBy") or []) and not live_adhoc):
-            # the same executor re-dispatching its own stuck auto-claim (its earlier call was denied or
-            # never ran): the new call's marker replaces the old one
-            claim(state, tid, subagent, tool_use_id)
-            claimed, ok = tid, True
-        elif not ok:
-            if tid is not None:
-                why = ("%s already owns in_progress %s" % (subagent, ", ".join("#" + k for k in owned))
-                       if owned else claim_problem(state, tid))
+                why = claim_problem(state, tid)
                 if why is None:
-                    claim(state, tid, subagent, tool_use_id)
+                    claim(state, tid, owner, tool_use_id)
                     claimed, ok = tid, True
                 else:
                     note = "Auto-claim of #%s failed: %s." % (tid, why)
         if ok:
-            marked = list(owned) + ([claimed] if claimed and claimed not in owned else [])
+            target = claimed or tid
             capped = None
             if round_rec:
-                capped = next((p for p in (cap_problem(state, k, max_rounds) for k in marked) if p), None)
-            pool_why = capacity_problem(state, subagent, ti, now) if (not capped and subagent in execs) else None
+                capped = cap_problem(state, target, max_rounds)
+            pool_why = capacity_problem(state, subagent, ti, now, target) if not capped else None
             diag_why, diag = (None, None)
-            if diagnose:
-                diag_why, diag = diagnosis_problem(state, sid, subagent, marked, now)
+            if owner == REVIEWER and is_diagnose_entry(state.get(target)):
+                diag_why, diag = diagnosis_problem(state, sid, [target], now)
             if capped:
                 ok, note = False, capped
                 out["cap"] = capped
@@ -1213,14 +1184,17 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
                 ok, note = False, diag_why
                 out["diag_problem"] = diag_why
             else:
-                for k in marked:
-                    state[k]["dispatched"] = True
-                    if subagent in execs or diagnose:
-                        state[k]["dispatch_pending_at"] = now
-                    if round_rec:
-                        state[k].setdefault("rounds", []).append(dict(round_rec))
-                if adhoc_id is not None and tool_use_id:
-                    state.setdefault("_autoclaims", {})[tool_use_id] = {"task": adhoc_id, "subagent": subagent}
+                e = state[target]
+                e["dispatched"] = True
+                e["dispatch_pending_at"] = now
+                e.pop("agent_id", None)
+                e.pop("agent_name", None)
+                e["pending_prompt"] = prompt_key(ti)
+                if round_rec:
+                    e.setdefault("rounds", []).append(dict(round_rec))
+                if tool_use_id:
+                    state.setdefault("_autoclaims", {})[tool_use_id] = {
+                        "task": target, "subagent": subagent, "claimed": claimed is not None}
                 if model is not None and round_rec:
                     # built before clear_escalation: the log keeps the reason and class this round was bought with
                     out["escalation"] = {"kind": "escalation", "ts": round_rec.get("ts"), "session_id": sid,
@@ -1238,28 +1212,52 @@ def dispatch_gate(sid, subagent, ti=None, tool_use_id=None, model=None, round_re
     return out
 
 
-def mark_launched(sid, subagent, now):
-    """PostToolUse Agent for an executor: its in_progress tasks get dispatched_at = the launch time
-    (dispatch_pending_at when set, else now); dispatch_pending_at is removed; finished_at is removed only
-    when it is earlier than the launch (a SubagentStop that came first is kept)."""
+def launch_post(sid, ti, tool_use_id, resp, now, subagent):
+    """PostToolUse for an executor-type or reviewer call. The call's task is its _autoclaims record's task, else the
+    task its description names; it must be owned by owner_of(subagent). That task gets its agentId and name from the
+    launch response, and when it is in_progress dispatched_at (its dispatch_pending_at when set, else now); the
+    dispatch_pending_at and pending_prompt go, and a finished_at earlier than the launch is removed. Returns the
+    record when the call auto-claimed its task and still holds it (for the nudge), else None."""
+    owner = owner_of(subagent)
+    aid = agent_id_from(resp)
+    name = ti.get("name")
+    name = name if isinstance(name, str) and name else None
     with Lock(sid):
         state = load(sid)
-        changed = False
-        for _, e in entries(state):
-            if e.get("status") == "in_progress" and e.get("owner") == subagent:
+        claims = state.get("_autoclaims")
+        rec = None
+        if isinstance(claims, dict) and tool_use_id:
+            rec = claims.pop(tool_use_id, None)
+            if not claims:
+                state.pop("_autoclaims", None)
+        tid = rec.get("task") if isinstance(rec, dict) else task_ref(ti)
+        e = state.get(tid) if tid is not None else None
+        held = isinstance(e, dict) and e.get("owner") == owner
+        changed = rec is not None
+        if held:
+            meta = e.get("metadata") or {}
+            if meta.get("auto_claim_pending") == tool_use_id:
+                meta.pop("auto_claim_pending", None)
+            if e.get("status") == "in_progress":
                 launch = e["dispatch_pending_at"] if is_num(e.get("dispatch_pending_at")) else now
                 e["dispatched_at"] = launch
                 e.pop("dispatch_pending_at", None)
+                e.pop("pending_prompt", None)
                 if is_num(e.get("finished_at")) and e["finished_at"] < launch:
                     e.pop("finished_at", None)
-                changed = True
+            if aid:
+                e["agent_id"] = aid
+            if name:
+                e["agent_name"] = name
+            changed = True
         if changed:
             save(sid, state)
+    return rec if isinstance(rec, dict) and rec.get("claimed") and held else None
 
 
 REPORT_NEXT_SPLIT = "split: create 2-3 smaller tasks"
 REPORT_NEXT_RETRY = "retry the same executor at effort high with FAILING-OUTPUT pasted"
-REPORT_NEXT_DIAGNOSE = "set metadata escalate_reason + escalate_class and dispatch diagnoser-1"
+REPORT_NEXT_DIAGNOSE = "set metadata escalate_reason + escalate_class and dispatch a reviewer diagnosis"
 REPORT_NEXT_NONE = "no REPORT block: ask the executor for it via SendMessage"
 
 
@@ -1367,6 +1365,32 @@ def executor_final_text(p):
         return ""
 
 
+def first_prompt_key(path):
+    """prompt_key_of the first user message of an agent transcript (the run's prompt), or None. Never raises."""
+    try:
+        if not isinstance(path, str) or not path:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or entry.get("type") != "user":
+                    continue
+                msg = entry.get("message")
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if isinstance(content, list):
+                    content = "\n".join(b["text"] for b in content
+                                        if isinstance(b, dict) and b.get("type") == "text"
+                                        and isinstance(b.get("text"), str))
+                if isinstance(content, str) and content.strip():
+                    return prompt_key_of(content)
+        return None
+    except Exception:
+        return None
+
+
 def report_what(lr):
     checks = ", ".join(lr.get("failed_checks") or [])
     if checks:
@@ -1391,25 +1415,62 @@ def last_report_of(text, rounds):
     return {"fail": True, "failed_checks": failed, "scope": scope, "step": step}
 
 
+def match_run_task(state, agent_type, p):
+    """(task id, None) for the one task a finished run belongs to, else (None, reason to log or None).
+    By agent_id: the task whose launch recorded it. Else, for an executor or reviewer run, the pending launches of
+    its owner (in_progress, a start, not finished, no agent_id yet): the only one, or the one whose pending_prompt is
+    the run's prompt when several are pending. Ambiguity records nothing."""
+    aid = p.get("agent_id")
+    aid = aid if isinstance(aid, str) and aid else None
+    if aid:
+        hits = [k for k, e in entries(state) if e.get("agent_id") == aid]
+        if len(hits) == 1:
+            return hits[0], None
+        if len(hits) > 1:
+            return None, "agent_id %s recorded on several tasks (%s)" % (aid, ", ".join("#" + h for h in hits))
+    if agent_type not in (EXECUTOR, REVIEWER):
+        return None, None
+    owner = owner_of(agent_type)
+    cands = sorted((k for k, e in entries(state)
+                    if e.get("status") == "in_progress" and e.get("owner") == owner
+                    and start_of(e) is not None and not is_finished(e) and not e.get("agent_id")), key=tkey)
+    if len(cands) == 1:
+        return cands[0], None
+    if not cands:
+        return None, "no pending %s launch" % owner
+    key = first_prompt_key(p.get("agent_transcript_path"))
+    hits = [k for k in cands if key and state[k].get("pending_prompt") == key]
+    if len(hits) == 1:
+        return hits[0], None
+    return None, "ambiguous: %d pending %s launches (%s), prompt matches %d" % (
+        len(cands), owner, ", ".join("#" + c for c in cands), len(hits))
+
+
 def finish_agent(sid, agent_type, now, p=None):
-    """SubagentStop: the in_progress tasks owned by agent_type that have a start and no finish get
-    finished_at = now. An executor's in_progress tasks also get last_report from its final REPORT block."""
-    final = executor_final_text(p or {}) if agent_type in executors() else None
+    """SubagentStop: the run's task (match_run_task) gets finished_at = now when it has a start and no finish. An
+    executor's task also gets last_report from its final REPORT block. An ad-hoc task ends with its run (completed,
+    completion log line). Nothing is recorded when the run matches no single task; the reason is logged."""
+    p = p if isinstance(p, dict) else {}
+    done = []
     with Lock(sid):
         state = load(sid)
+        tid, why = match_run_task(state, agent_type, p)
+        if tid is None:
+            if why:
+                log_line("%s SUBAGENT-STOP-UNMATCHED session=%s agent_type=%s agent_id=%s reason=%s" % (
+                    utc_now(), sid[:36], str(agent_type)[:100], str(p.get("agent_id"))[:100], why[:300]))
+            return
+        e = state[tid]
         changed = False
-        done = []
-        for k, e in entries(state):
-            if final is not None and e.get("owner") == agent_type and e.get("status") == "in_progress":
-                e["last_report"] = last_report_of(final, len(rounds_of(e)))
-                changed = True
-            if (e.get("owner") == agent_type and e.get("status") == "in_progress"
-                    and start_of(e) is not None and not is_finished(e)):
-                e["finished_at"] = now
-                changed = True
-                if is_adhoc(e):
-                    e["status"] = "completed"  # an ad-hoc task ends with its executor's run
-                    done.append(completion_record(sid, k, e, {"agent_type": agent_type}))
+        if e.get("owner") == EXECUTOR and e.get("status") == "in_progress":
+            e["last_report"] = last_report_of(executor_final_text(p), len(rounds_of(e)))
+            changed = True
+        if e.get("status") == "in_progress" and start_of(e) is not None and not is_finished(e):
+            e["finished_at"] = now
+            changed = True
+            if is_adhoc(e):
+                e["status"] = "completed"  # an ad-hoc task ends with its executor's run
+                done.append(completion_record(sid, tid, e, {"agent_type": agent_type}))
         if changed:
             save(sid, state)
     for rec in done:
@@ -1443,9 +1504,10 @@ def completion_text(state, done):
     newly = [t for t in ready if done in state[t].get("blockedBy", [])]
     order = newly + [t for t in ready if t not in newly]
     return ('Task #%s completed. Ready to dispatch now (no open blockers): %s. Dispatch ALL of them in '
-            'parallel: next message = one TaskUpdate per task (status=in_progress, owner=<distinct executor '
-            'name>), then the following message = one Agent call per task, all in that single message. '
-            'Mark a task metadata {"dispatch": false} if it is yours or the user\'s, not an executor\'s.'
+            'parallel: next message = one TaskUpdate per task (status=in_progress, owner="executor" for Haiku '
+            'executor work, owner="reviewer" for review or diagnosis), then the following message = one Agent call per '
+            'task, all in that single message, each description naming its task as "· #<id>". '
+            'Mark a task metadata {"dispatch": false} if it is yours or the user\'s, not an agent\'s.'
             % (done, ", ".join(fmt(state, t) for t in order))) + " " + pool_line(state)
 
 
@@ -1487,7 +1549,7 @@ def post_update(sid, ti, main_agent, p=None):
         return None
     tid = str(raw)
     if tid.startswith("_"):
-        return None  # hook bookkeeping (_agents, _diagnoses), never a task
+        return None  # hook bookkeeping (_autoclaims, _diagnoses), never a task
     status = ti.get("status")
     text = None
     record = None
@@ -1581,33 +1643,9 @@ AUTOCLAIM_TEXT = ("Auto-claimed task #%s for %s (gate state only; the TaskList U
                   "— no TaskUpdate needed until completion).")
 
 
-def pop_autoclaim(sid, tool_use_id):
-    """PostToolUse for a call: clears its pending marker and removes its auto-claim record. Returns the
-    record when the claim is still held by the subagent it was made for, else None."""
-    if not tool_use_id:
-        return None
-    with Lock(sid):
-        state = load(sid)
-        claims = state.get("_autoclaims")
-        if not isinstance(claims, dict) or tool_use_id not in claims:
-            return None
-        rec = claims.pop(tool_use_id)
-        if not claims:
-            state.pop("_autoclaims", None)
-        e = state.get(rec.get("task")) if isinstance(rec, dict) else None
-        held = False
-        if isinstance(e, dict):
-            meta = e.get("metadata") or {}
-            if meta.get("auto_claim_pending") == tool_use_id:
-                meta.pop("auto_claim_pending", None)
-            held = e.get("owner") == rec.get("subagent")
-        save(sid, state)
-    return rec if isinstance(rec, dict) and held else None
-
-
-def dispatch_post(sid, p):
-    """PostToolUse Agent|Task: the auto-claim note for this call, then the undispatched/ready nudge."""
-    claim_rec = pop_autoclaim(sid, (p or {}).get("tool_use_id"))
+def dispatch_post(sid, claim_rec):
+    """PostToolUse Agent|Task: the auto-claim note for this call (claim_rec from launch_post), then the
+    undispatched/ready nudge."""
     parts = []
     if claim_rec:
         parts.append(AUTOCLAIM_TEXT % (claim_rec.get("task"), claim_rec.get("subagent")))
@@ -1645,41 +1683,24 @@ def agent_id_from(resp):
     return None
 
 
-def record_agent(sid, ti, resp):
-    """PostToolUse Agent/Task: remember agentId and name -> subagent_type for SendMessage tracking."""
-    sub = str(ti.get("subagent_type") or DEFAULT_SUBAGENT)
-    keys = [k for k in (agent_id_from(resp), ti.get("name")) if isinstance(k, str) and k]
-    if not keys:
-        return
-    with Lock(sid):
-        state = load(sid)
-        ag = state.get("_agents")
-        if not isinstance(ag, dict):
-            ag = {}
-        for k in keys:
-            ag[k] = sub
-        state["_agents"] = ag
-        save(sid, state)
+def task_for_agent(state, to):
+    """The one task whose launch recorded agent_id or agent_name equal to `to`, else None."""
+    hits = [k for k, e in entries(state) if to in (e.get("agent_id"), e.get("agent_name"))]
+    return hits[0] if len(hits) == 1 else None
 
 
 def post_sendmessage(sid, ti):
-    """SendMessage resumes an existing executor: mark its in_progress tasks dispatched.
-    `to` is an agentId or a name (recorded at launch), or the executor name itself."""
+    """SendMessage resumes an existing run: mark the task that run belongs to dispatched. `to` is an agentId or a
+    name recorded at launch; an unknown `to` changes nothing."""
     to = ti.get("to")
     if not isinstance(to, str) or not to:
         return
     with Lock(sid):
         state = load(sid)
-        ag = state.get("_agents")
-        sub = ag.get(to) if isinstance(ag, dict) else None
-        if sub is None:
-            sub = to  # fallback: `to` is the executor name
-        changed = False
-        for k, e in entries(state):
-            if e.get("status") == "in_progress" and e.get("owner") == sub and e.get("dispatched") is not True:
-                e["dispatched"] = True
-                changed = True
-        if changed:
+        k = task_for_agent(state, to)
+        e = state.get(k) if k is not None else None
+        if isinstance(e, dict) and e.get("status") == "in_progress" and e.get("dispatched") is not True:
+            e["dispatched"] = True
             save(sid, state)
 
 
@@ -1688,8 +1709,6 @@ def post(sid, tool, ti, resp, main_agent, p=None):
         if main_agent:
             post_sendmessage(sid, ti)
         return None
-    if tool in DISPATCH_TOOLS and main_agent:
-        record_agent(sid, ti, resp)
     if tool == "TaskCreate":
         post_create(sid, ti, resp)
         return None
@@ -1697,33 +1716,27 @@ def post(sid, tool, ti, resp, main_agent, p=None):
         return post_update(sid, ti, main_agent, p)
     if tool in DISPATCH_TOOLS and main_agent:
         sub = str(ti.get("subagent_type") or DEFAULT_SUBAGENT)
-        if sub in executors() or is_diagnoser(sub):
-            mark_launched(sid, sub, time.time())
-        return dispatch_post(sid, p)
+        claim_rec = None
+        if sub not in EXEMPT_TYPES and (sub in (EXECUTOR, REVIEWER) or sub in load_model_gate()[0]):
+            claim_rec = launch_post(sid, ti, (p or {}).get("tool_use_id"), resp, time.time(), sub)
+        return dispatch_post(sid, claim_rec)
     return None
 
 
 def agent_gate(sid, ti, tool_use_id, ts):
     """Main-session Agent|Task decision: None to allow, else (reason, log_line). Order: exempt types; reviewers
-    (model/effort rule, then ownership); otherwise the type gate, the model gate, then ownership. A refused
-    call marks nothing."""
+    (model/effort rule, then ownership and the diagnosis caps); otherwise the type gate, the model gate, then
+    ownership. A refused call marks nothing."""
     subagent = str(ti.get("subagent_type") or DEFAULT_SUBAGENT)
     if subagent in EXEMPT_TYPES:
         return exempt_decision(subagent, ti.get("model"), ts, sid)
-    if is_reviewer(subagent):
+    if subagent == REVIEWER:
         if not reviewer_ok(ti):
             model, effort = ti.get("model"), ti.get("effort")
             return (REVIEWER_DENY % (subagent, model, effort),
                     "%s DENY Agent session=%s subagent=%s reviewer-model=%s effort=%s" % (
                         ts, sid[:36], subagent[:100], model, effort))
         res = dispatch_gate(sid, subagent, ti, tool_use_id)
-    elif is_diagnoser(subagent):
-        if not diagnoser_ok(ti):
-            model, effort = ti.get("model"), ti.get("effort")
-            return (DIAGNOSER_DENY % (subagent, model, effort),
-                    "%s DENY Agent session=%s subagent=%s diagnoser-model=%s effort=%s" % (
-                        ts, sid[:36], subagent[:100], model, effort))
-        res = dispatch_gate(sid, subagent, ti, tool_use_id, diagnose=True)
         if res["diag_problem"]:
             return (res["diag_problem"], "%s DENY Agent session=%s subagent=%s diagnosis" % (
                 ts, sid[:36], subagent[:100]))
@@ -1752,49 +1765,42 @@ def agent_gate(sid, ti, tool_use_id, ts):
     if res["ok"]:
         return None
     if res["pool"]:
-        # the pool refusal stands alone too: no ownership prefix, no blocker suffix
+        # the capacity refusal stands alone too: no ownership prefix, no blocker suffix
         return (res["pool"], "%s DENY Agent session=%s subagent=%s capacity=%s" % (
             ts, sid[:36], subagent[:100], res["pool"][:200]))
     if res["cap"]:
         # the cap refusal stands alone: no ownership prefix, no blocker suffix
         return (res["cap"], "%s DENY Agent session=%s subagent=%s" % (ts, sid[:36], subagent[:100]))
-    if res["adhoc_problem"]:
-        # the #new refusal stands alone too
-        return (res["adhoc_problem"], "%s DENY Agent session=%s subagent=%s adhoc=owned" % (
-            ts, sid[:36], subagent[:100]))
-    return (deny_reason(subagent, res["owned"], res["note"]),
+    return (deny_reason(subagent, res["note"]),
             "%s DENY Agent session=%s subagent=%s" % (ts, sid[:36], subagent[:100]))
 
 
-def emit_deny(reason, log_line):
-    try:
-        with open(LOG, "a", encoding="utf-8", errors="replace") as f:
-            f.write(log_line + "\n")
-    except Exception:
-        pass
+def emit_deny(reason, log_line_text):
+    log_line(log_line_text)
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
         "permissionDecisionReason": reason}}))
 
 
-def ungated_agent_decision(ti, ts, sid):
+def ungated_agent_decision(sid, ti, ts):
     """CLAUDE_REQUIRE_TASK=0 path for Agent calls from the main session: no DAG ownership gate, round cap or
     task-based escalation proof. The type gate and the reviewer rule still apply, and only Haiku executors run
-    (Sonnet and Opus are denied). None to allow, else (reason, log_line)."""
+    (Sonnet and Opus are denied). A diagnosis is denied: it has no proof to check. None to allow, else (reason, log_line)."""
     subagent = str(ti.get("subagent_type") or DEFAULT_SUBAGENT)
     if subagent in EXEMPT_TYPES:
         return exempt_decision(subagent, ti.get("model"), ts, sid)
-    if is_diagnoser(subagent):
-        return (DIAGNOSER_UNGATED, "%s DENY Agent session=%s subagent=%s diagnoser-ungated" % (
-            ts, sid[:36], subagent[:100]))
-    if is_reviewer(subagent):
-        if reviewer_ok(ti):
-            return None
-        model, effort = ti.get("model"), ti.get("effort")
-        return (REVIEWER_DENY % (subagent, model, effort),
-                "%s DENY Agent session=%s subagent=%s reviewer-model=%s effort=%s" % (
-                    ts, sid[:36], subagent[:100], model, effort))
+    if subagent == REVIEWER:
+        if not reviewer_ok(ti):
+            model, effort = ti.get("model"), ti.get("effort")
+            return (REVIEWER_DENY % (subagent, model, effort),
+                    "%s DENY Agent session=%s subagent=%s reviewer-model=%s effort=%s" % (
+                        ts, sid[:36], subagent[:100], model, effort))
+        named = task_ref(ti)
+        if named is not None and is_diagnose_entry(load(sid).get(named)):
+            return (DIAGNOSER_UNGATED, "%s DENY Agent session=%s subagent=%s diagnosis-ungated" % (
+                ts, sid[:36], subagent[:100]))
+        return None
     allow_types, _ = load_model_gate()
     if not allowed_type(subagent, allow_types):
         return (TYPE_DENY % subagent[:100],
@@ -1813,14 +1819,14 @@ def ungated_agent_decision(ti, ts, sid):
 
 def sendmessage_decision(sid, ti, ts):
     """PreToolUse SendMessage from the main session: None to allow, else (reason, log_line). `to` is denied when it
-    maps through the recorded _agents to a diagnoser-* type, or starts with "diagnoser" (any case)."""
+    is the agentId or name of a diagnosis task's run."""
     to = ti.get("to")
     if not isinstance(to, str) or not to:
         return None
-    ag = load(sid).get("_agents")
-    sub = ag.get(to) if isinstance(ag, dict) else None
-    if is_diagnoser(sub) or to.lower().startswith("diagnoser"):
-        return (DIAGNOSER_SEND, "%s DENY SendMessage session=%s to=%s model-gate=diagnoser" % (
+    state = load(sid)
+    k = task_for_agent(state, to)
+    if k is not None and is_diagnose_entry(state.get(k)):
+        return (DIAGNOSIS_SEND, "%s DENY SendMessage session=%s to=%s model-gate=diagnosis" % (
             ts, sid[:36], to[:100]))
     return None
 
@@ -1846,14 +1852,13 @@ def main():
             return
         if event == "SubagentStop":
             agent_type = p.get("agent_type")
-            if isinstance(agent_type, str) and agent_type:
-                finish_agent(sid, agent_type, time.time(), p)
+            finish_agent(sid, agent_type if isinstance(agent_type, str) else "", time.time(), p)
             return
         if event != "PreToolUse" or (tool not in GATED_TOOLS and tool != "SendMessage"):
             return
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         if tool == "SendMessage":
-            # a diagnoser is one-shot whatever the kill switches or exempt_env say; subagent messages are not gated
+            # a diagnosis run is one-shot whatever the kill switches or exempt_env say; subagent messages are not gated
             decision = sendmessage_decision(sid, ti, ts) if main_agent else None
             if decision:
                 emit_deny(decision[0], decision[1])
@@ -1877,16 +1882,16 @@ def main():
             reason = check_task_update(sid, ti)
             if reason is None:
                 return
-            log_line = "%s DENY TaskUpdate session=%s reason=%s" % (ts, sid[:36], reason[:200])
+            log_text = "%s DENY TaskUpdate session=%s reason=%s" % (ts, sid[:36], reason[:200])
         else:
-            decision = ungated_agent_decision(ti, ts, sid) if (killed or main_write) else agent_gate(
+            decision = ungated_agent_decision(sid, ti, ts) if (killed or main_write) else agent_gate(
                 sid, ti, p.get("tool_use_id"), ts)
             if decision is None:
                 return
-            reason, log_line = decision
+            reason, log_text = decision
     except Exception:
         return  # fail open
-    emit_deny(reason, log_line)
+    emit_deny(reason, log_text)
 
 
 if __name__ == "__main__":
