@@ -14,17 +14,16 @@ Definitions:
   ready         status pending, owner falsy, no open blocker, metadata.dispatch is not False
   start(e)      the later of dispatched_at and dispatch_pending_at among those set; None if neither
   finished(e)   finished_at set and finished_at >= start(e)
-  running(e)    status in_progress, owner in executors, start(e) set, not finished(e), and
+  running(e)    status in_progress, owner "executor", start(e) set, not finished(e), and
                 now - start(e) < window, where window is 120 when dispatch_pending_at is set and
                 (dispatched_at unset or dispatch_pending_at > dispatched_at), else running_stale_sec
+                (reviewer-owned tasks never count: they do not use an executor slot)
   R             number of running tasks
-  free          executors owning no in_progress task
   P             pool size
-  K             min(P, R + len(ready)) - R, capped at len(free), floor 0
+  K             min(P, R + len(ready)) - R, floor 0 (never more than P - R)
 
 Config: CLAUDE_HARNESS_CONFIG or ~/.claude/hooks/harness.local.json (missing or malformed means
 defaults). Parsed exactly as task-gate.py parses it:
-  executors          non-empty list of non-empty str (duplicates dropped); default: the ten executor names
   pool_size          integer above zero (bool and float are not accepted); env TASK_GATE_POOL_SIZE,
                      else this key, else 8
   running_stale_sec  finite number above zero (bool not accepted); env TASK_GATE_RUNNING_STALE_SEC,
@@ -57,8 +56,7 @@ LOG = (os.environ.get("DISPATCH_STOP_LOG")
        or os.path.join(HOME, ".claude", "hooks", "dispatch-stop.log"))
 HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
                   or os.path.join(HOME, ".claude", "hooks", "harness.local.json"))
-DEFAULT_EXECUTORS = ["qorvax-tel", "zyrene-vosk", "thal-ummir", "kreeva-osh", "vexlor-ain",
-                     "nyxa-prell", "oomrak-zhee", "xilth-varo", "juun-ketrax", "plimm-oraxi"]
+EXECUTOR_OWNER = "executor"
 DEFAULT_POOL = 8
 DEFAULT_STALE = 3600.0
 PENDING_WINDOW = 120.0
@@ -163,8 +161,8 @@ def is_finished(e):
     return s is not None and is_num(e.get("finished_at")) and e["finished_at"] >= s
 
 
-def is_running(e, now, executors, stale):
-    if e.get("status") != "in_progress" or e.get("owner") not in executors:
+def is_running(e, now, stale):
+    if e.get("status") != "in_progress" or e.get("owner") != EXECUTOR_OWNER:
         return False
     s = start_of(e)
     if s is None or is_finished(e):
@@ -209,39 +207,27 @@ def stale_sec(config):
     return setting("TASK_GATE_RUNNING_STALE_SEC", "running_stale_sec", DEFAULT_STALE, _as_float, config)
 
 
-def executors_from(config):
-    """Executor names: config key "executors" when it is a non-empty list of non-empty strings, else
-    DEFAULT_EXECUTORS. Same as task-gate.py."""
-    v = config.get("executors")
-    if isinstance(v, list) and v and all(isinstance(x, str) and x for x in v):
-        return list(dict.fromkeys(v))
-    return list(DEFAULT_EXECUTORS)
-
-
-def compute(state, executors, pool, stale, now):
-    """(K, R, ready ids sorted, free executor names)."""
+def compute(state, pool, stale, now):
+    """(K, R, ready ids sorted)."""
     ready = sorted((k for k in state if is_ready(state, k)), key=tkey)
-    running = sum(1 for e in state.values() if is_running(e, now, executors, stale))
-    busy = {e.get("owner") for e in state.values() if e.get("status") == "in_progress"}
-    free = [n for n in executors if n not in busy]
+    running = sum(1 for e in state.values() if is_running(e, now, stale))
     k = min(pool, running + len(ready)) - running
-    k = max(0, min(k, len(free)))
-    return k, running, ready, free
+    return max(0, k), running, ready
 
 
-def reason_text(state, k, running, pool, ready, free):
+def reason_text(state, k, running, pool, ready):
     items = "; ".join("#%s %s" % (tid, (state[tid].get("subject") or "")[:SUBJECT_MAX])
                       for tid in ready[:k])
     return ("Executor pool has %d free slot(s) (%d/%d running) and ready tasks are waiting: %s. "
-            "Dispatch them now in ONE message, one Agent call each to a free executor "
-            "(free: %s), description ending · #<id>. If a task is not executor work, "
+            "Dispatch them now in ONE message, one Agent call per ready task, "
+            "subagent_type \"executor\", description naming · #<id>. If a task is not executor work, "
             "TaskUpdate it with metadata {\"dispatch\": false}."
-            % (k, running, pool, items, ", ".join(free)))
+            % (k, running, pool, items))
 
 
-def log_block(sid, k, running, pool, ready, free):
+def log_block(sid, k, running, pool, ready):
     rec = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(), "session_id": sid,
-           "k": k, "running": running, "pool": pool, "ready": ready[:k], "free": free}
+           "k": k, "running": running, "pool": pool, "ready": ready[:k]}
     try:
         os.makedirs(os.path.dirname(LOG) or ".", exist_ok=True)
         with open(LOG, "a", encoding="utf-8") as f:
@@ -274,16 +260,15 @@ def main():
     state = load_state(sid)
     if not state:
         return
-    executors = executors_from(config)
     pool = pool_size(config)
     stale = stale_sec(config)
     now = time.time()
-    k, running, ready, free = compute(state, executors, pool, stale, now)
+    k, running, ready = compute(state, pool, stale, now)
     if k <= 0:
         return
-    log_block(sid, k, running, pool, ready, free)
+    log_block(sid, k, running, pool, ready)
     print(json.dumps({"decision": "block",
-                      "reason": reason_text(state, k, running, pool, ready, free)}))
+                      "reason": reason_text(state, k, running, pool, ready)}))
 
 
 if __name__ == "__main__":

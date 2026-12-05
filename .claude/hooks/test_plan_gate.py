@@ -361,7 +361,7 @@ def test_27_post_invalid_plan_writes_nothing(hook):
 
 # ---- Agent|Task dispatch ---------------------------------------------------
 
-def dispatch(hook, sub="juun-ketrax", sid=SID):
+def dispatch(hook, sub="executor", sid=SID):
     return hook.tool("Agent", {"subagent_type": sub, "description": "work · #1", "prompt": "p"}, sid=sid)
 
 
@@ -401,11 +401,25 @@ def test_31_dispatch_allowed_when_task_list_matches_plan(hook):
 
 
 def test_32_gated_types_only(hook):
+    # replaces the pr-reviewer-*/diagnoser-* exemptions: only the four exempt types pass; executor and
+    # reviewer are gated like any other agent type
     hook.make_plan_json(wide_plan())
-    assert dispatch(hook, sub="Explore") == ""
-    assert dispatch(hook, sub="pr-reviewer-1") == ""
-    assert dispatch(hook, sub="diagnoser-1") == ""
+    for sub in ("Explore", "Plan", "claude-code-guide", "web-fetch"):
+        assert dispatch(hook, sub=sub) == ""
+    assert decision(dispatch(hook, sub="executor")) == "deny"
+    assert decision(dispatch(hook, sub="reviewer")) == "deny"
     assert decision(dispatch(hook, sub="general-purpose")) == "deny"
+
+
+def test_32b_exempt_types_exact_set():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("plan_gate_module", HOOK)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.EXEMPT_TYPES == {"Explore", "Plan", "claude-code-guide", "web-fetch"}
+    assert not mod.gated_type("Plan")
+    assert mod.gated_type("executor")
+    assert mod.gated_type("reviewer")
 
 
 # ---- TaskUpdate edge checks ------------------------------------------------
@@ -449,7 +463,7 @@ def test_37_no_plan_json_means_no_edge_or_dispatch_checks(hook):
 
 def test_38_subagent_dispatch_never_gated(hook):
     hook.make_plan_json(wide_plan())
-    out = hook.tool("Agent", {"subagent_type": "juun-ketrax", "description": "d"}, agent_id="ag9")
+    out = hook.tool("Agent", {"subagent_type": "executor", "description": "d"}, agent_id="ag9")
     assert out == ""
 
 
