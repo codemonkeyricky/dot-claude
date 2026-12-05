@@ -111,6 +111,87 @@ function legendSpans(): HTMLElement[] {
   return [...doc().querySelectorAll<HTMLElement>("#opdLegend span")];
 }
 
+// One cubic segment of a path: its start point (the M or the previous C's end), two control points and its end.
+interface Cubic {
+  start: number[];
+  c1: number[];
+  c2: number[];
+  end: number[];
+}
+function cubics(d: string): Cubic[] {
+  const out: Cubic[] = [];
+  let at: number[] = [];
+  for (const cmd of d.match(/[MC][^MC]*/g) ?? []) {
+    const n = (cmd.slice(1).match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number);
+    if (cmd[0] === "M") {
+      at = n.slice(0, 2);
+    } else {
+      out.push({ start: at, c1: n.slice(0, 2), c2: n.slice(2, 4), end: n.slice(4, 6) });
+      at = n.slice(4, 6);
+    }
+  }
+  return out;
+}
+
+// A segment is flat when its endpoints and control points share one y, to the path's rounding.
+function isFlat(c: Cubic): boolean {
+  const ys = [c.start[1], c.c1[1], c.c2[1], c.end[1]];
+  return Math.max(...ys) - Math.min(...ys) < 0.1;
+}
+
+// Rises from 10k to 20k across the bucket at -3 buckets, then falls to 7.5k; a bucket is missing at -2 buckets.
+function riseFallGap(id: string): LiveSession {
+  return sessionWith(id, "Smooth", [
+    bucket(T0 - 4 * BUCKET, 1000, 0.1),
+    bucket(T0 - 3 * BUCKET, 3000, 0.1),
+    bucket(T0 - BUCKET, 500, 0.4),
+  ]);
+}
+
+test("the cumulative overlay is drawn as smooth C segments, one M across a gap, with no NaN or Infinity", async () => {
+  await livePage;
+  push(snapshotWith([riseFallGap("smooth-a")]));
+  const [line] = seriesPaths();
+  assert.ok(cubics(line.d).length > 0, "the line is made of C segments");
+  assert.equal((line.d.match(/M/g) ?? []).length, 1, "one M across the gap");
+  assert.doesNotMatch(line.d, /NaN|Infinity/);
+});
+
+test("the cumulative overlay never overshoots: each C's control points lie between its end points", async () => {
+  await livePage;
+  push(snapshotWith([riseFallGap("smooth-b")]));
+  const cs = cubics(seriesPaths()[0].d);
+  assert.ok(cs.length >= 3, "rise and fall give several segments");
+  for (const c of cs) {
+    const lo = Math.min(c.start[1], c.end[1]) - 0.1;
+    const hi = Math.max(c.start[1], c.end[1]) + 0.1;
+    for (const y of [c.c1[1], c.c2[1]]) {
+      assert.ok(y >= lo && y <= hi, `control y ${y} lies outside the segment ${c.start[1]}..${c.end[1]}`);
+    }
+  }
+});
+
+test("a gap between buckets stays flat: its segment's end points and control points share one y", async () => {
+  await livePage;
+  push(snapshotWith([riseFallGap("smooth-c")]));
+  const cs = cubics(seriesPaths()[0].d);
+  assert.ok(
+    cs.some((c, i) => i > 0 && i < cs.length - 1 && isFlat(c) && !isFlat(cs[i - 1]) && !isFlat(cs[i + 1])),
+    "a flat segment sits between two rising or falling segments",
+  );
+});
+
+test("a single bucket with no outBase still draws a visible segment", async () => {
+  await livePage;
+  push(snapshotWith([sessionWith("one-a", "One", [bucket(T0 - BUCKET, 1000, 0.02)])]));
+  const paths = seriesPaths();
+  assert.equal(paths.length, 1);
+  assert.doesNotMatch(paths[0].d, /NaN|Infinity/);
+  const cs = cubics(paths[0].d);
+  assert.equal(cs.length, 1, "the first bucket is one flat segment");
+  assert.ok(cs[0].end[0] - cs[0].start[0] > 1, "the segment is wider than a pixel");
+});
+
 test("the out/$ overlay draws one step line per session and a hit column per bucket", async () => {
   await livePage;
   push(
@@ -222,7 +303,7 @@ test("a missing bucket does not break the cumulative line: the value is held, so
   const [line] = seriesPaths();
   assert.equal(line.id, "gap-a");
   assert.equal((line.d.match(/M/g) ?? []).length, 1, "the held value bridges the gap");
-  assert.ok(line.d.includes("L"), "the held run joins the buckets on either side");
+  assert.ok(line.d.includes("C"), "the curve joins the buckets on either side");
 
   const solid = sessionWith("gap-b", "Solid", [bucket(T0 - 3 * BUCKET), bucket(T0 - 2 * BUCKET), bucket(T0 - BUCKET)]);
   push(snapshotWith([solid]));

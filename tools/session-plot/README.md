@@ -34,15 +34,16 @@ http://127.0.0.1:4395/live shows usage as it happens:
 - Under the branch graph, a cumulative out/$ plot shows the session's output tokens over its list-price
   dollars, both counted from session start (main and subagents) through each moment, on the same 8 h
   window and time axis. The 8 h window only limits what is drawn: the running sums include everything
-  before it. The 5-minute buckets are drawn as a continuous step line, held across gaps and to the
-  window's end. Its y scale is per row, set to that row's peak value, and the head gives the latest
+  before it. The 5-minute buckets are drawn as a smooth monotone curve: each bucket's value is reached
+  at the end of its bucket, and the curve never overshoots a value. A gap with no bucket is drawn flat
+  (no ramp across idle time), and the last value is held to the window's end. Its y scale is per row, set to that row's peak value, and the head gives the latest
   value (`cumulative out/$ · <value>`). Hovering a bucket shows its time, the cumulative out/$, and the
   cumulative output tokens and cost.
 
 Under "Tokens per minute" an overlay chart, "cumulative out/$ over time (last 8 h, recent sessions)", draws
-the cumulative out/$ step line of up to 6 recent sessions on one 8 h linear time axis, ending at the newest
+the cumulative out/$ smooth curve of up to 6 recent sessions on one 8 h linear time axis, ending at the newest
 minute. Each line starts at the window's start if the session already has a value there, otherwise at its
-first bucket, and is held across gaps and to the window's end. Sessions keep the order of the snapshot
+first bucket, and is flat across gaps and to the window's end. Sessions keep the order of the snapshot
 (newest activity first) and must have at least one 5-minute bucket with out/$ in the window. Each session
 keeps its colour (`var(--m1)`..`var(--m6)`) while it stays drawn, and the legend lists the sessions with
 their titles. Hovering a 5-minute column shows its time and each session's cumulative out/$ as of that

@@ -797,7 +797,7 @@ function branchesSvg(x: LiveSession, ax: RowAxis): string {
   );
 }
 
-// out/$ over time: a cumulative out/$ step line on the fork graph's axis (see rowAxis). The value at t is the
+// out/$ over time: a cumulative out/$ smooth curve (monotone cubic, see opdPath) on the fork graph's axis (see rowAxis). The value at t is the
 // session's output tokens over its list-price dollars from session start through t; the 8 h window only limits
 // what is drawn.
 const OPD_H = 32; // viewBox height
@@ -841,39 +841,114 @@ function valueAt(c: CumOpd, t: number): number | null {
   return v;
 }
 
-// The cumulative value over [x0, x1] as runs of one value each. The value in effect at x0 starts the first run
-// at x0 (held from the window start), each bucket starting inside the window starts a new run, and the last value
-// is held to x1. Only a null value draws nothing, so a missing bucket does not break the line.
-interface OpdRun {
-  t0: number;
-  t1: number;
+// A knot of the cumulative line: the value v at time t.
+interface OpdKnot {
+  t: number;
   v: number;
 }
-function opdRuns(c: CumOpd, x0: number, x1: number): OpdRun[] {
-  const runs: OpdRun[] = [];
-  let cur = valueAt(c, x0);
-  let from = x0;
+
+// The cumulative value over [x0, x1] as knots, in subpaths split where the value is null. A bucket's value belongs
+// at its end (min(t + 5 min, x1)); at its start the previous value still holds. So each bucket in the window adds
+// a start knot (max(t, x0), previous value) and an end knot (min(t + 5 min, x1), its value). The value in effect at
+// x0 starts the line at x0, and the last value is held to x1. A missing bucket is therefore a flat stretch between
+// the previous bucket's end and the next bucket's start. A first bucket with no previous value starts at its own
+// value, so it is drawn as a flat segment. Duplicate knots are dropped.
+function opdKnots(c: CumOpd, x0: number, x1: number): OpdKnot[][] {
+  const subpaths: OpdKnot[][] = [];
+  let cur: OpdKnot[] = [];
+  const add = (t: number, v: number): void => {
+    const last = cur[cur.length - 1];
+    if (last && last.t === t && last.v === v) return;
+    cur.push({ t, v });
+  };
+  const start = valueAt(c, x0);
+  if (start !== null) add(x0, start);
+  let before: number | null = c.base;
   for (const p of c.points) {
-    if (p.t <= x0 || p.t >= x1) continue;
-    if (cur !== null) runs.push({ t0: from, t1: p.t, v: cur });
-    from = p.t;
-    cur = p.v;
+    const prev = before;
+    before = p.v;
+    if (p.t + OPD_BUCKET_MS <= x0 || p.t >= x1) continue;
+    if (p.v === null) {
+      if (cur.length > 0) subpaths.push(cur);
+      cur = [];
+      continue;
+    }
+    // A bucket that is in effect at x0 already has its value in the first knot.
+    if (p.t > x0) add(p.t, prev ?? p.v);
+    add(Math.min(p.t + OPD_BUCKET_MS, x1), p.v);
   }
-  if (cur !== null && x1 > from) runs.push({ t0: from, t1: x1, v: cur });
-  return runs;
+  const end = valueAt(c, x1);
+  if (cur.length > 0 && end !== null) add(x1, end);
+  if (cur.length > 0) subpaths.push(cur);
+  return subpaths;
 }
 
-// The step path of runs on the given scales. A run that starts where the previous one ended continues the same
-// subpath (its vertical step is drawn from the previous end); a null gap starts a new subpath.
-function opdPath(runs: OpdRun[], X: (t: number) => number, Y: (v: number) => number, f: (n: number) => string): string {
+// The largest value among the knots, 0 when there are none.
+function opdPeak(subpaths: OpdKnot[][]): number {
+  let peak = 0;
+  for (const knots of subpaths) for (const k of knots) if (k.v > peak) peak = k.v;
+  return peak;
+}
+
+// Screen widths below this are treated as a vertical jump: the segment gets zero tangents and no slope.
+const OPD_MIN_DX = 1e-6;
+
+// The smooth path through the knots on the given scales: one M per subpath, then a cubic C per segment. The knots
+// are mapped to screen coordinates first, so the row plot's compressed idle time is kept. Tangents are monotone
+// (Fritsch-Carlson): zero at flat segments and at local extrema, and limited so that no segment overshoots its
+// two knots.
+function opdPath(
+  subpaths: OpdKnot[][],
+  X: (t: number) => number,
+  Y: (v: number) => number,
+  f: (n: number) => string,
+): string {
   let d = "";
-  let prevEnd: number | null = null;
-  for (const r of runs) {
-    const xs = X(r.t0);
-    const xe = X(r.t1);
-    const y = Y(r.v);
-    d += prevEnd === r.t0 ? `L${f(xs)} ${f(y)}L${f(xe)} ${f(y)}` : `M${f(xs)} ${f(y)}L${f(xe)} ${f(y)}`;
-    prevEnd = r.t1;
+  for (const knots of subpaths) {
+    if (knots.length < 2) continue;
+    const xs = knots.map((k) => X(k.t));
+    const ys = knots.map((k) => Y(k.v));
+    const n = xs.length;
+    const w: number[] = [];
+    const s: number[] = [];
+    for (let i = 0; i < n - 1; i++) {
+      const dx = xs[i + 1] - xs[i];
+      const dy = ys[i + 1] - ys[i];
+      w.push(dx);
+      s.push(dx > OPD_MIN_DX ? dy / dx : 0);
+    }
+    // Interior tangents: zero where the slope changes sign or is flat, else the harmonic mean of the two slopes.
+    const m: number[] = new Array<number>(n).fill(0);
+    m[0] = s[0];
+    m[n - 1] = s[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      const a = s[i - 1];
+      const b = s[i];
+      m[i] = a * b > 0 ? (2 * a * b) / (a + b) : 0;
+    }
+    // Limit each segment's tangents so that (a, b) = (m / slope) stays inside the circle of radius 3.
+    for (let i = 0; i < n - 1; i++) {
+      if (s[i] === 0) {
+        m[i] = 0;
+        m[i + 1] = 0;
+        continue;
+      }
+      const a = m[i] / s[i];
+      const b = m[i + 1] / s[i];
+      const r = a * a + b * b;
+      if (r > 9) {
+        const tau = 3 / Math.sqrt(r);
+        m[i] = tau * a * s[i];
+        m[i + 1] = tau * b * s[i];
+      }
+    }
+    d += `M${f(xs[0])} ${f(ys[0])}`;
+    for (let i = 0; i < n - 1; i++) {
+      const third = w[i] / 3;
+      const c1y = ys[i] + m[i] * third;
+      const c2y = ys[i + 1] - m[i + 1] * third;
+      d += `C${f(xs[i] + third)} ${f(c1y)} ${f(xs[i + 1] - third)} ${f(c2y)} ${f(xs[i + 1])} ${f(ys[i + 1])}`;
+    }
   }
   return d;
 }
@@ -884,9 +959,8 @@ function opdBlock(x: LiveSession, ax: RowAxis): string {
   const f = (n: number): string => n.toFixed(2);
   const mid = OPD_H / 2;
   const c = cumulativeOpd(x);
-  const runs = opdRuns(c, x0, x1);
-  let peak = 0;
-  for (const r of runs) if (r.v > peak) peak = r.v;
+  const subpaths = opdKnots(c, x0, x1);
+  const peak = opdPeak(subpaths);
   const scale = peak > 0 ? peak : 1;
   const Y = (v: number): number => OPD_H - 1 - (v / scale) * (OPD_H - 2);
   const latest = valueAt(c, Number.POSITIVE_INFINITY);
@@ -901,9 +975,10 @@ function opdBlock(x: LiveSession, ax: RowAxis): string {
         `fill="none" stroke-width="1" style="stroke:var(--muted)" vector-effect="non-scaling-stroke"/>`,
     );
   }
-  if (runs.length > 0) {
+  const lineD = opdPath(subpaths, X, Y, f);
+  if (lineD !== "") {
     parts.push(
-      `<path class="opd-line" d="${opdPath(runs, X, Y, f)}" fill="none" stroke-width="1.5" style="stroke:var(--fg)" ` +
+      `<path class="opd-line" d="${lineD}" fill="none" stroke-width="1.5" style="stroke:var(--fg)" ` +
         `vector-effect="non-scaling-stroke"/>`,
     );
   }
@@ -948,7 +1023,7 @@ function renderOpdChart(s: LiveSnapshot): void {
   const x0 = now - OPD_WINDOW_MS;
   const x1 = now;
   // Sessions in the given order (newest activity first), kept when a bucket in the window has out/$ of its own.
-  const drawn: { session: LiveSession; cum: CumOpd; runs: OpdRun[] }[] = [];
+  const drawn: { session: LiveSession; cum: CumOpd; knots: OpdKnot[][] }[] = [];
   for (const session of s.sessions) {
     if (drawn.length >= OPD_MAX_SESSIONS) break;
     const active = (session.outSeries ?? []).some(
@@ -956,7 +1031,7 @@ function renderOpdChart(s: LiveSnapshot): void {
     );
     if (!active) continue;
     const cum = cumulativeOpd(session);
-    drawn.push({ session, cum, runs: opdRuns(cum, x0, x1) });
+    drawn.push({ session, cum, knots: opdKnots(cum, x0, x1) });
   }
 
   // Colour slots: drop the sessions that are no longer drawn, then give each new one the lowest free slot.
@@ -983,7 +1058,7 @@ function renderOpdChart(s: LiveSnapshot): void {
 
   // Peak of every drawn value, held starting values included.
   let peak = 0;
-  for (const d of drawn) for (const r of d.runs) if (r.v > peak) peak = r.v;
+  for (const d of drawn) peak = Math.max(peak, opdPeak(d.knots));
   const W = Math.max(280, Math.round(box.clientWidth || 343));
   const H = 220;
   const LEFT = 52;
@@ -1025,10 +1100,10 @@ function renderOpdChart(s: LiveSnapshot): void {
     out.push(`<text class="tick" x="${f(x)}" y="${H - 6}" text-anchor="middle">${hhmm(tickT)}</text>`);
   }
 
-  // One step line per drawn session, in its colour slot. Held across gaps and from the window start.
-  for (const { session, runs } of drawn) {
+  // One smooth line per drawn session, in its colour slot. Flat across gaps and from the window start.
+  for (const { session, knots } of drawn) {
     const slot = opdSlots.get(session.id) ?? 0;
-    const d = opdPath(runs, X, Y, f);
+    const d = opdPath(knots, X, Y, f);
     if (d !== "") {
       out.push(
         `<path class="opd-series" data-id="${esc(session.id)}" d="${d}" fill="none" stroke-width="2" ` +
