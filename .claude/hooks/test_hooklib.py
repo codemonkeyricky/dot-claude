@@ -576,6 +576,17 @@ class TaskGraphTests(unittest.TestCase):
         pending = self._task(status="pending", owner="executor", dispatched_at=now - 1)
         self.assertFalse(_hooklib.is_running(pending, now, 100.0))
 
+    def test_designer_tasks_not_in_executor_pool(self):
+        now = 1000.0
+        self.assertEqual(_hooklib.DESIGNER_TYPE, "designer")
+        des = self._task(status="in_progress", owner="designer", dispatched_at=now - 1)
+        self.assertFalse(_hooklib.is_running(des, now, 100.0))
+        self.assertTrue(_hooklib.is_running(des, now, 100.0, owner="designer"))
+        state = {"1": des}
+        _, running, _ = _hooklib.pool_slots(state, 1, 100.0, now)
+        self.assertEqual(running, 0)
+        self.assertEqual(_hooklib.running_ids(state, now, 100.0, owner="designer"), ["1"])
+
     def test_pool_slots_fills_free_capacity_only(self):
         now = 1000.0
         run = {"owner": "executor", "status": "in_progress", "dispatched_at": now - 1}

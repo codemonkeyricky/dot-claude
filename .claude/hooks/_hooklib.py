@@ -437,7 +437,7 @@ def is_diagnose_prompt(text):
 
 def task_gate_diagnose(p, state_dir):
     """True when the task-gate state file for the payload's session (in state_dir) holds a task whose
-    agent_id is this run's and whose metadata.diagnoses is set."""
+    agent_id is this run's and whose metadata.diagnoses is set (a designer diagnosis run, any agent type)."""
     agent_id = p.get("agent_id")
     if not isinstance(agent_id, str) or not agent_id:
         return False
@@ -472,8 +472,11 @@ EXECUTOR_OWNER = "executor"
 # counting as running. task-gate and dispatch-stop both use 120.
 PENDING_WINDOW = 120.0
 # Read-only helper agent types, exempt from the task gates (they need an explicit haiku model there).
-# task-gate.py uses this set as is; plan-gate.py adds "reviewer" on top of it.
+# task-gate.py uses this set as is; plan-gate.py adds "reviewer" and "designer" on top of it.
 READ_ONLY_HELPER_TYPES = frozenset({"web-fetch", "claude-code-guide", "Explore", "Plan"})
+# The designer agent type: Opus design and diagnosis runs. Its diagnosis runs are the ones marked by a task whose
+# metadata has diagnoses (task_gate_diagnose matches on that, whatever the agent type), so it needs no type filter.
+DESIGNER_TYPE = "designer"
 
 
 def is_num(v):

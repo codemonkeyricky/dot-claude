@@ -1306,6 +1306,16 @@ class Pool(unittest.TestCase):
         self.edit(lambda st: st["1"].update(dispatch_pending_at=time.time() - 200))
         self.assertEqual(self.pre("executor", env=env, tid=2).stdout, "")
 
+    def test_designers_not_counted_in_executor_pool(self):
+        env = self.pool(1)
+        for i in (1, 2, 3):
+            self.create(i)
+        self.start(1, "executor", env)  # pool of 1 is full for executors
+        self.update(2, status="in_progress", owner="designer")
+        # #3 is ready, so a foreground executor call would be refused; a designer is not counted against the pool
+        self.assertEqual(self.pre("designer", env=env, tid=2, ti_extra={"run_in_background": False}).stdout, "")
+        self.assertIsInstance(self.sA_state()["2"]["dispatch_pending_at"], float)
+
     def test_reviewers_not_counted_or_capped(self):
         env = self.pool(1)
         for i in (1, 2, 3):
@@ -1567,7 +1577,7 @@ class Pool(unittest.TestCase):
 
 
 class DiagnoserGate(unittest.TestCase):
-    """Diagnoser gate (Agent from the main session, subagent_type diagnoser-*): an Opus diagnosis of a task whose
+    """Diagnoser gate (Agent from the main session, subagent_type designer, MODE: diagnose): an Opus diagnosis of a task whose
     Haiku round failed. Proven by a Haiku round, metadata.escalate_reason and escalate_class on the target, and a
     diagnose task whose metadata.diagnoses names the target. Caps and one-at-a-time run under the lock.
     Borrows T's harness helpers without inheriting its test methods (no duplicate runs)."""
@@ -1615,7 +1625,7 @@ class DiagnoserGate(unittest.TestCase):
         self.create(tid, sid=sid)
         self.update(tid, sid=sid, metadata=({"diagnoses": str(target)} if md is None else md))
 
-    def dispatch_diag(self, sub="reviewer", tid=2, model="opus", effort="high", sid="sA", env=None):
+    def dispatch_diag(self, sub="designer", tid=2, model="opus", effort="high", sid="sA", env=None):
         ti = {"description": "task #%d" % tid, "run_in_background": True}
         if model is not None:
             ti["model"] = model
@@ -1632,7 +1642,7 @@ class DiagnoserGate(unittest.TestCase):
         r = self.dispatch_diag()
         self.assertEqual(decision(r), "allow", r.stdout)
         st = self.sA_state()
-        self.assertEqual(st["2"]["owner"], "reviewer")
+        self.assertEqual(st["2"]["owner"], "designer")
         self.assertTrue(st["2"]["dispatched"])
         self.assertFalse(st["1"]["metadata"].get("escalate_reason"))
         self.assertFalse(st["1"]["metadata"].get("escalate_class"))
@@ -1720,16 +1730,16 @@ class DiagnoserGate(unittest.TestCase):
         self.target(1)
         self.target(3, ex="executor")
         self.make_diag(2, 1)
-        self.assertEqual(decision(self.dispatch_diag(sub="reviewer", tid=2)), "allow")
+        self.assertEqual(decision(self.dispatch_diag(sub="designer", tid=2)), "allow")
         self.make_diag(4, 3)
-        r = self.dispatch_diag(sub="reviewer", tid=4)
+        r = self.dispatch_diag(sub="designer", tid=4)
         self.assertEqual(decision(r), "deny")
         self.assertIn("Another diagnosis is still running", self.reason(r))
 
     def test_dg12_ungated_mode_denies_diagnoser(self):
         self.target(1)
         self.make_diag(2, 1)
-        r = self.pre("reviewer", tid=2, ti_extra={"model": "opus", "effort": "high"},
+        r = self.pre("designer", tid=2, ti_extra={"model": "opus", "effort": "high"},
                      env={"CLAUDE_REQUIRE_TASK": "0"})
         self.assertEqual(decision(r), "deny")
         self.assertIn("CLAUDE_REQUIRE_TASK=0", self.reason(r))
@@ -1738,7 +1748,7 @@ class DiagnoserGate(unittest.TestCase):
         self.target(1)
         self.make_diag(2, 1)
         self.assertEqual(decision(self.dispatch_diag(tid=2)), "allow")
-        self.post("Agent", {"description": "task #2", "prompt": "p", "subagent_type": "reviewer"},
+        self.post("Agent", {"description": "task #2", "prompt": "p", "subagent_type": "designer"},
                   {"agentId": "dg-run-1"})  # the diagnosis run's agentId, recorded on #2 at launch
         r = self.pre(tool="SendMessage", omit_subagent=True, ti_extra={"to": "dg-run-1", "message": "more"})
         self.assertEqual(decision(r), "deny")
@@ -1822,6 +1832,68 @@ class DiagnoserGate(unittest.TestCase):
             else:
                 self.assertEqual(decision(r), "deny")
                 self.assertIn("This session already ran 4 diagnoses (cap 4)", self.reason(r))
+
+    def test_dg23_designer_diagnosis_without_haiku_round_denied(self):
+        self.target(1, haiku=False)
+        self.make_diag(2, 1)
+        r = self.dispatch_diag(sub="designer", tid=2)
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("no Haiku round", self.reason(r))
+
+    def test_dg24_reviewer_claiming_diagnosis_denied(self):
+        self.target(1)
+        self.make_diag(2, 1)
+        r = self.dispatch_diag(sub="reviewer", tid=2)
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("dispatch designer with MODE: diagnose", self.reason(r))
+        self.assertFalse(self.sA_state()["2"].get("owner"))
+        self.assertFalse(self.sA_state()["2"].get("dispatched"))
+
+    def test_dg25_designer_effort_medium_denied(self):
+        self.target(1)
+        self.make_diag(2, 1)
+        r = self.dispatch_diag(sub="designer", tid=2, effort="medium")
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("Reviewer agents run on Opus", self.reason(r))
+
+    def test_dg26_sendmessage_to_design_run_allowed(self):
+        self.create(1)
+        self.assertEqual(decision(self.pre("designer", tid=1)), "allow")
+        self.post("Agent", {"description": "task #1", "prompt": "p", "subagent_type": "designer"},
+                  {"agentId": "dz-run-1"})  # the design run's agentId, recorded on #1 at launch
+        r = self.pre(tool="SendMessage", omit_subagent=True, ti_extra={"to": "dz-run-1", "message": "more"})
+        self.assertEqual(decision(r), "allow")
+
+    def test_dg27_design_run_needs_no_prior_round(self):
+        self.create(1)
+        r = self.pre("designer", tid=1)
+        self.assertEqual(decision(r), "allow", r.stdout)
+        self.assertEqual(self.sA_state()["1"]["owner"], "designer")
+        self.assertTrue(self.sA_state()["1"]["dispatched"])
+
+    def test_dg28_designer_concurrency_capped_apart_from_reviewers(self):
+        for i in range(1, 5):
+            self.create(i)
+            self.update(i, status="in_progress", owner="designer")
+        for i in (1, 2, 3):
+            self.assertEqual(decision(self.pre("designer", tid=i, ti_extra={"model": "opus"})), "allow", i)
+        r = self.pre("designer", tid=4, ti_extra={"model": "opus"})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("Designer concurrency full: 3 of 3 designer tasks running", self.reason(r))
+        # the reviewer cap is separate: a reviewer is still allowed while three designers run
+        self.create(5)
+        self.update(5, status="in_progress", owner="reviewer")
+        self.assertEqual(decision(self.pre("reviewer", tid=5, ti_extra={"model": "opus"})), "allow")
+
+    def test_dg29_designer_cap_from_env(self):
+        env = {"TASK_GATE_DESIGNER_MAX_CONCURRENT": "1"}
+        for i in (1, 2):
+            self.create(i)
+            self.update(i, status="in_progress", owner="designer")
+        self.assertEqual(decision(self.pre("designer", tid=1, env=env, ti_extra={"model": "opus"})), "allow")
+        r = self.pre("designer", tid=2, env=env, ti_extra={"model": "opus"})
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("Designer concurrency full: 1 of 1 designer tasks running", self.reason(r))
 
 
 class AdHoc(unittest.TestCase):
@@ -2105,7 +2177,7 @@ class ReportGate(unittest.TestCase):
         self.stop(report_block([("lint", "FAIL")]))
         self.assertEqual(self.pre("executor", ti_extra={"description": "task #1"}).stdout, "")  # round 2
         self.stop(report_block([("lint", "FAIL")]))
-        self.assertIn("reviewer", self.ctx(self.create(9)))
+        self.assertIn("designer", self.ctx(self.create(9)))
 
     def test_no_edits_scope_says_split(self):
         self.dispatch(1)
