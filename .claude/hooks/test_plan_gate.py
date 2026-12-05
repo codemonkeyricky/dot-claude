@@ -415,10 +415,28 @@ def test_32b_exempt_types_exact_set():
     spec = importlib.util.spec_from_file_location("plan_gate_module", HOOK)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.EXEMPT_TYPES == {"Explore", "Plan", "claude-code-guide", "web-fetch", "reviewer"}
+    assert mod.EXEMPT_TYPES == {"Explore", "Plan", "claude-code-guide", "web-fetch", "reviewer", "designer"}
     assert not mod.gated_type("Plan")
     assert mod.gated_type("executor")
     assert not mod.gated_type("reviewer")
+
+
+def test_32c_designer_exempt(hook):
+    # designer is exempt like reviewer; a type that only starts with "designer" is still gated
+    hook.make_plan_json(wide_plan())
+    assert dispatch(hook, sub="designer") == ""
+    assert decision(dispatch(hook, sub="designer-x")) == "deny"
+
+
+def test_32d_designer_gated_type_exact_match():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("plan_gate_designer_module", HOOK)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert "designer" in mod.EXEMPT_TYPES
+    assert not mod.gated_type("designer")
+    assert mod.gated_type("designer-x")
+    assert mod.gated_type("Designer")
 
 
 # ---- TaskUpdate edge checks ------------------------------------------------

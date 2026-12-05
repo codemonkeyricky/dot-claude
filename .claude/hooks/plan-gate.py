@@ -131,8 +131,8 @@ HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
                   or os.path.join(HOME, ".claude", "hooks", "harness.local.json"))
 DISPATCH_TOOLS = {"Agent", "Task"}
 DEFAULT_SUBAGENT = "general-purpose"
-# The read-only helpers shared with task-gate.py, plus "reviewer": plan-gate exempts reviewers, task-gate does not.
-EXEMPT_TYPES = set(_hooklib.READ_ONLY_HELPER_TYPES) | {"reviewer"}
+# The read-only helpers shared with task-gate.py, plus "reviewer" and "designer": plan-gate exempts them, task-gate does not.
+EXEMPT_TYPES = set(_hooklib.READ_ONLY_HELPER_TYPES) | {"reviewer", "designer"}
 DEFAULT_MAX_WRITES = 8
 DEFAULT_PLAN_TTL = 86400
 PLAN_WRITE_TOOLS = {"Write", "Edit", "MultiEdit"}

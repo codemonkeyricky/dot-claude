@@ -7,7 +7,7 @@ writes to paths that are not code. Code is anything inside a git work tree (a .g
 directory or a linked worktree's .git file). Fails open on unparseable input.
 Disable for the main session with CLAUDE_MAIN_WRITE=1 (this does not lift reviewer rules).
 Reviewer subagents (payload `agent_id` set and `agent_type` exactly `reviewer`, which also does failure
-diagnosis) get the read-only rules of the reviewer kind (is_reviewer), and may start a shell command with `cd <path> &&`
+diagnosis) and designer subagents (`agent_type` exactly `designer`) get the read-only rules of the reviewer kind (is_reviewer), and may start a shell command with `cd <path> &&`
 (or a plain `cd <path>`). Reviewers never get main's git/gh allowances (rules 6, 7 and 9 below).
 Reviewer writes are limited to temp roots (the job tmp dir and /tmp/claude-UID): no plans dirs, no memory dir.
 Other subagents, including `executor`, are unrestricted.
@@ -18,7 +18,7 @@ CLAUDE_HARNESS_CONFIG, or ~/.claude/hooks/harness.local.json. See README.md, "Lo
   exempt_env        {"VAR": ["glob", ...]}: a session is exempt (this hook does not
                     restrict it) when some VAR is non-empty and matches one glob.
   main_allow_commands  ["glob", ...]: extra single simple commands allowed for the MAIN session only
-                    (never reviewers). A glob (fnmatch.fnmatchcase) must match the command's words joined
+                    (never reviewers or designers). A glob (fnmatch.fnmatchcase) must match the command's words joined
                     by single spaces, quotes removed. BAD_CHARS, the '$'/'{' rule, the redirect rule and
                     BANNED_WORDS still apply, and a command with an unquoted pipe never matches.
 A missing, unreadable or malformed file, or a malformed entry, means no scripts, no exemptions
@@ -51,7 +51,7 @@ unrecognised subcommand, are refused. Rule 7 (_gh_main): gh is allowed except fo
 (it may be an alias or extension), pr merge and pr checkout, repo delete and sync, alias set and import, extension
 install and exec, and the api forms refused by _gh_api_main. Rule 9: a script that main runs (its file operands, see
 _run_targets) has its text scanned for git and gh calls, and each call gets the same decision as a command line.
-Reviewers get neither rule: their git is the read-only allowlist and their gh is limited to REVIEWER_GH.
+Reviewers and designers get neither rule: their git is the read-only allowlist and their gh is limited to REVIEWER_GH.
 
 Write rules: the main session may write any path that is not code. A path is code when it lies inside
 a git work tree, checked as typed and as its realpath (code_root). Protected paths (_protected) are never
@@ -60,7 +60,7 @@ checked as typed and by realpath, through the Write tools and shell writes alike
 root (cwd/.claude/plans, ~/.claude/plans, the job tmp dir, /tmp/claude-UID, or the memory dir) is allowed
 when it is not protected, as long as the lexical path and the realpath are both under the root and no root
 guard path is a symlink. Other code outside those roots is denied for the main session. Reviewer and
-reviewer writes stay limited to the temp roots (tmp_only). Delete rules (main session only, rule 5): rm -r/-R
+designer writes stay limited to the temp roots (tmp_only). Delete rules (main session only, rule 5): rm -r/-R
 (and long-option prefixes of --recursive) and find -delete or find -exec rm are allowed only when every target
 is strictly under a scratch root (the job tmp dir or /tmp/claude-UID), checked lexically and by realpath; a
 variable, an unmatched glob, an xargs-supplied target or a relative target after a cd in the same command is
@@ -106,7 +106,7 @@ def _root_candidates(cwd, tmp_only=False):
     """[(root, guard)]: root is an unresolved directory; the root counts only when no guard
     path is a symlink. The cwd and HOME plans roots are guarded against symlinked .claude,
     .claude/plans and plans; the job tmp and scratchpad roots are guarded by their own path.
-    tmp_only drops the plans roots (reviewers may write to temp roots only)."""
+    tmp_only drops the plans roots (reviewers and designers may write to temp roots only)."""
     base = cwd or os.getcwd()
     cwd_claude = os.path.join(base, ".claude")
     home_plans = os.path.join(HOME, ".claude", "plans")
@@ -183,7 +183,7 @@ def _protected(path):
 def _in_allowed_root(typed, real, cwd, tmp_only):
     """True when a write lands under an allowed root: (a) the lexical (normalized, unresolved) target is under
     the lexical root, (b) the realpath of the target is under the realpath of the root, (c) no guard path of
-    that root is a symlink. Main also gets the memory dir. tmp_only (reviewers) gets the temp roots only."""
+    that root is a symlink. Main also gets the memory dir. tmp_only (reviewers and designers) gets the temp roots only."""
     for root, guard in _root_candidates(cwd, tmp_only):
         if any(os.path.islink(g) for g in guard):
             continue
@@ -195,7 +195,7 @@ def _in_allowed_root(typed, real, cwd, tmp_only):
 def write_denial(path, cwd, tmp_only=False):
     """None when a write to path is allowed, else the reason it is denied. A write under an allowed root is
     always allowed (see _in_allowed_root). Otherwise the main session may write anything that is not code
-    (code_root); reviewers (tmp_only) are denied outside the temp roots."""
+    (code_root); reviewers and designers (tmp_only) are denied outside the temp roots."""
     if not path or not isinstance(path, str):
         return "no file path"
     full = os.path.join(cwd or os.getcwd(), path)
@@ -205,7 +205,8 @@ def write_denial(path, cwd, tmp_only=False):
     if _in_allowed_root(typed, real, cwd, tmp_only):
         return None
     if tmp_only:
-        return "reviewer agents may write only temp roots (job tmp dir, /tmp/claude-UID)"
+        return ("reviewer agents may write only temp roots (job tmp dir, /tmp/claude-UID); "
+                "the rule covers reviewer and designer agents alike")
     repo = code_root(path, cwd)
     if repo:
         return "main may not edit code in a git repo/worktree (%s); delegate to an executor" % repo
@@ -1097,10 +1098,12 @@ def _extra_allowed(cmd):
     return _pattern_allowed(tokens) or is_job_script_command(cmd)
 
 
-# The subagent type `reviewer` (PR review and failure diagnosis) gets the read-only reviewer rules
-# (plus `cd <path> &&`). Every other agent_type, including `executor`, is not a reviewer.
+# The subagent type `reviewer` (PR review and failure diagnosis) and the subagent type `designer` get the
+# read-only reviewer rules (plus `cd <path> &&`). Every other agent_type, including `executor`, is not a reviewer.
 REVIEWER_TYPE = "reviewer"
-REVIEWER_READ_ONLY = "The reviewer agent is read-only: report findings, never edit/commit/push."
+DESIGNER_TYPE = "designer"
+REVIEWER_READ_ONLY = ("The reviewer agent is read-only: report findings, never edit/commit/push. "
+                       "The designer agent is held to the same read-only rules as the reviewer agent.")
 # A leading `cd <path>` (plain, or followed by `&&`). The path is one bare word or one quoted
 # word; quotes, $, backticks, braces and shell operators are excluded so the match stays simple.
 # Reviewers only: plain `gh pr view|diff|checks` with bare words and options (no quotes, pipes or redirects).
@@ -1109,8 +1112,9 @@ _CD_PREFIX = re.compile(r"""\s*cd\s+('[^']*'|"[^"$`]*"|[^\s;&|<>$`{}'"\\]+)\s*(?
 
 
 def is_reviewer(agent_type):
-    """True only when a subagent's agent_type is exactly 'reviewer' (the reviewer also diagnoses failures)."""
-    return agent_type == REVIEWER_TYPE
+    """True only when a subagent's agent_type is exactly 'reviewer' (the reviewer also diagnoses failures) or
+    exactly 'designer'. Exact equality only: no prefix or pattern match."""
+    return agent_type in (REVIEWER_TYPE, DESIGNER_TYPE)
 
 
 def strip_reviewer_cd(cmd):
@@ -2189,7 +2193,7 @@ def main():
             if ok:
                 return
         if reviewer:
-            deny("Shell is disabled for reviewer agents. " + REVIEWER_READ_ONLY + " "
+            deny("Shell is disabled for reviewer and designer agents. " + REVIEWER_READ_ONLY + " "
                  "Read-only commands (git diff/log/show, gh pr view, cat/grep/ls, cd <path> && ...) are allowed."
                  + (" Rejected because: " + why if why else ""), tool, str(ti.get("command", "")))
         # main session: the read-only allowlist did not accept the command, so apply the shell policy

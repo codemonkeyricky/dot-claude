@@ -197,6 +197,12 @@ class T(unittest.TestCase):
         for at in ["Explore", "reviewer"]:
             self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type=at)), "allow", at)
 
+    def test_designer_treated_like_reviewer(self):
+        self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type="designer")), "allow")
+        self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type="reviewer")), "allow")
+        self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type="designer-x")), "deny")
+        self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type="Designer")), "deny")
+
     def test_executor_not_exempt(self):
         self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type="reviewer")), "allow")
         self.assertEqual(self.decide(self.sh("rm a", self.main, agent_type="executor")), "deny")

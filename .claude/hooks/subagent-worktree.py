@@ -7,7 +7,8 @@ main-readonly.py's job; this file never restricts it.
 Exempt (allowed everything): env CLAUDE_SUBAGENT_ANYWHERE=1, env CLAUDE_MAIN_WRITE=1,
 a session matched by `exempt_env` in the local harness config (harness.local.json, the
 same mapping main-readonly.py and task-gate.py read), and agent types Explore, Plan,
-claude-code-guide, statusline-setup, or the reviewer type (exactly `reviewer`, which also diagnoses failures).
+claude-code-guide, statusline-setup, or the reviewer and designer types (exactly `reviewer`, which also diagnoses
+failures, and exactly `designer`).
 The executor type is not exempt.
 
 Allowed location for a write target, a shell working directory or a file-operation path:
@@ -87,7 +88,7 @@ WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path",
                "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 SHELL_TOOLS = {"Bash", "PowerShell", "Monitor"}
 EXEMPT_AGENT_TYPES = {"Explore", "Plan", "claude-code-guide",
-                      "statusline-setup", "reviewer"}
+                      "statusline-setup", "reviewer", "designer"}
 NAV_CMDS = {"cd", "set-location", "sl", "pushd", "popd"}
 GENERIC_READ = {"ls", "dir", "cat", "type", "head", "tail", "wc", "grep", "egrep",
                 "rg", "find", "pwd", "echo", "printf", "which", "where", "file",
