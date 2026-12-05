@@ -68,6 +68,12 @@ denied. mv of a directory that is a git work tree, or holds .git within 3 levels
 strictly under scratch.
 """
 import fnmatch, json, os, posixpath, re, shlex, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import _hooklib
+except Exception:  # a missing or broken _hooklib.py must not let this gate pass silently
+    sys.stderr.write("main-readonly: _hooklib.py could not be loaded; rerun deploy.sh\n")
+    sys.exit(2)
 
 HOME = os.path.expanduser("~")
 WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path",
@@ -261,24 +267,13 @@ CURL_FLAGS = {"-s", "-S", "-sS", "-I", "-L", "-f", "-sL", "-sI", "--silent", "--
 #    "main_allow_commands": ["glob", ...]}
 # A script path must be absolute, with no '..' as typed. A single entry must fullmatch both its
 # os.path.normpath and its os.path.realpath, and that entry's flags must permit every given flag.
-HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
-                  or os.path.join(HOME, ".claude", "hooks", "harness.local.json"))
-
-
-def _read_config():
-    """The parsed HARNESS_CONFIG object, or {} when missing, unreadable or not a JSON object."""
-    try:
-        with open(HARNESS_CONFIG, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
+HARNESS_CONFIG = _hooklib.harness_config_path()
 
 
 def load_scripts():
     """Return [(compiled_regex, frozenset(flags))] from readonly_scripts. Never raises: a missing,
     unreadable or malformed file yields [], and a bad entry is skipped."""
-    entries = _read_config().get("readonly_scripts", [])
+    entries = _hooklib.read_json_object(HARNESS_CONFIG).get("readonly_scripts", [])
     if not isinstance(entries, list):
         return []
     out = []
@@ -949,7 +944,7 @@ def is_readonly_command(cmd, allow_extra=False):
 def load_main_allow_commands():
     """fnmatch globs from main_allow_commands. Never raises: a missing, unreadable or malformed file,
     or a value that is not a list, yields []; non-string and blank entries are skipped."""
-    raw = _read_config().get("main_allow_commands", [])
+    raw = _hooklib.read_json_object(HARNESS_CONFIG).get("main_allow_commands", [])
     if not isinstance(raw, list):
         return []
     return [p for p in raw if isinstance(p, str) and p.strip()]
@@ -1100,28 +1095,6 @@ def _extra_allowed(cmd):
     if not tokens or any(t in BANNED_WORDS for t in tokens):
         return False
     return _pattern_allowed(tokens) or is_job_script_command(cmd)
-
-
-def load_exempt_env():
-    """{var: [glob, ...]} from exempt_env. Never raises: a missing, unreadable or malformed
-    file yields {}, and a malformed entry is skipped."""
-    raw = _read_config().get("exempt_env", {})
-    if not isinstance(raw, dict):
-        return {}
-    out = {}
-    for var, pats in raw.items():
-        if isinstance(var, str) and var and isinstance(pats, list) and all(isinstance(p, str) for p in pats):
-            out[var] = pats
-    return out
-
-
-def env_exempt():
-    """True when some exempt_env variable is non-empty and matches one of its globs."""
-    for var, pats in load_exempt_env().items():
-        val = os.environ.get(var, "")
-        if val and any(fnmatch.fnmatchcase(val, p) for p in pats):
-            return True
-    return False
 
 
 # The subagent type `reviewer` (PR review and failure diagnosis) gets the read-only reviewer rules
@@ -2195,7 +2168,7 @@ def main():
     if not reviewer:
         if os.environ.get("CLAUDE_MAIN_WRITE") == "1":
             return  # kill switch: main session only; reviewers stay read-only
-        if env_exempt():
+        if _hooklib.env_exempt(_hooklib.read_json_object(HARNESS_CONFIG)):
             return  # session matched by exempt_env in the local harness config: not restricted
         if p.get("agent_id"):
             return  # subagent (not a reviewer): unrestricted

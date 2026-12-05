@@ -33,6 +33,11 @@ Log:   <CLAUDE_HOOK_LOG_DIR or ~/.claude/hooks>/main-dirty-check.log
 Fails open: any exception or bad input exits 0 silently.
 """
 import fnmatch, json, os, re, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import _hooklib
+except Exception:
+    sys.exit(0)  # fails open like every internal error in this hook: exit 0 silently
 
 HOME = os.path.expanduser("~")
 HOOK_DIR = os.path.join(HOME, ".claude", "hooks")
@@ -55,8 +60,7 @@ GIT_READ_SUBS = {"log", "status", "diff", "show"}
 READ_CMDS = {"ls", "cat", "head", "tail", "grep", "rg", "wc", "pwd", "which", "echo"}
 FIND_WRITE = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 GH_WRITE = {"checkout", "clone", "download", "install", "upgrade", "extension", "sync", "merge"}
-HARNESS_CONFIG = (os.environ.get("CLAUDE_HARNESS_CONFIG")
-                  or os.path.join(HOOK_DIR, "harness.local.json"))
+HARNESS_CONFIG = _hooklib.harness_config_path()
 MSYS_DRIVE = re.compile(r"^/([A-Za-z])(/.*)?$")
 # Literal targets only: a quoted or bare word after `cd`, `git -C`, or an absolute path token.
 CD_RE = re.compile(r"""(?<![\w.\-])cd\s+("[^"]*"|'[^']*'|[^\s;&|()<>"']+)""")
@@ -70,30 +74,6 @@ SEG_SPLIT = re.compile(r"&&|\|\||[;&|\n]")
 NEUTRAL_CMDS = {"cd", "pushd", "popd"}
 # The standard commit-message form "$(cat <<'EOF' ... EOF)" (quoted delimiter or no $ or backtick in the body).
 MSG_SUBST = re.compile(r'"\$\(\s*cat\s+<<(-?)\s*([\x27"]?)([A-Za-z_]\w*)\2[^\n]*\n(.*?)\n[ \t]*\3[ \t]*\n?\s*\)"', re.S)
-
-
-def _read_config():
-    """The parsed HARNESS_CONFIG object, or {} when missing, unreadable or not a JSON object."""
-    try:
-        with open(HARNESS_CONFIG, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def env_exempt(cfg):
-    """True when some exempt_env variable is non-empty and matches one of its globs (same rule as the other hooks)."""
-    raw = cfg.get("exempt_env", {})
-    if not isinstance(raw, dict):
-        return False
-    for var, pats in raw.items():
-        if not (isinstance(var, str) and var and isinstance(pats, list)):
-            continue
-        val = os.environ.get(var, "")
-        if val and any(isinstance(p, str) and fnmatch.fnmatchcase(val, p) for p in pats):
-            return True
-    return False
 
 
 def _unquote(tok):
@@ -585,8 +565,8 @@ def main():
     sid, tid = payload.get("session_id"), payload.get("tool_use_id")
     if not isinstance(sid, str) or not sid or not isinstance(tid, str) or not tid:
         return
-    cfg = _read_config()
-    if cfg.get("dirty_check") is False or env_exempt(cfg):
+    cfg = _hooklib.read_json_object(HARNESS_CONFIG)
+    if cfg.get("dirty_check") is False or _hooklib.env_exempt_lenient(cfg):
         return
     event = payload.get("hook_event_name")
     if event == "PostToolUse":

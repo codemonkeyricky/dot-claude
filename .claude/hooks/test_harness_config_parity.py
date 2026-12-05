@@ -1,29 +1,44 @@
-"""Parity between the copies of the harness.local.json exempt_env loader.
+"""Harness config reading and exempt_env matching, shared through _hooklib.py.
 
-main-readonly.py, task-gate.py, subagent-worktree.py, plan-gate.py and dispatch-stop.py each carry
-their own load_exempt_env() and env_exempt(), because hooks run under `python3 -I` and cannot import
-a shared module. dispatch-stop.py passes its config in, so it is called with load_config() (see call_load). This
-test loads every hook file in HOOK_FILES from this repo and checks that, for every case below,
-each one loads the same mapping and makes the same exemption decision as main-readonly.py, and
-that they all match the expected result.
+main-readonly.py and subagent-worktree.py read harness.local.json and apply exempt_env through the
+shared helpers (read_json_object, harness_config_path, load_exempt_env, env_exempt). main-dirty-check.py
+uses the lenient variant env_exempt_lenient. task-gate.py, plan-gate.py and dispatch-stop.py still carry
+their own copies (they are outside this change), so they are checked here against the same expectations.
 
-Each case writes its own config file and loads both hooks fresh, since each hook reads
+This file checks:
+  1. the library loader and matcher give the expected result for every case in CASES;
+  2. the three migrated hooks read the same config file and call the library (no local copy is left);
+  3. task-gate.py, plan-gate.py and dispatch-stop.py still agree with CASES;
+  4. main-readonly.py and subagent-worktree.py exit 2 when _hooklib.py is missing or broken, and
+     main-dirty-check.py exits 0 in that case (its fail-open rule).
+
+Each case writes its own config file and loads the hooks fresh, since each hook reads
 CLAUDE_HARNESS_CONFIG once, at import time.
 """
 import importlib.util
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
 HOOKS = os.path.dirname(os.path.abspath(__file__))
-HOOK_FILES = {"main-readonly": "main-readonly.py", "task-gate": "task-gate.py",
-              "subagent-worktree": "subagent-worktree.py", "plan-gate": "plan-gate.py",
-              "dispatch-stop": "dispatch-stop.py"}
+sys.path.insert(0, HOOKS)
+import _hooklib  # noqa: E402
+
+MIGRATED = {"main-readonly": "main-readonly.py", "subagent-worktree": "subagent-worktree.py",
+            "main-dirty-check": "main-dirty-check.py"}
+LOCAL_COPIES = {"task-gate": "task-gate.py", "plan-gate": "plan-gate.py", "dispatch-stop": "dispatch-stop.py"}
+# Call sites that must stay in the migrated hooks (source-level check that they use the library).
+LIBRARY_CALLS = {"main-readonly": "_hooklib.env_exempt(_hooklib.read_json_object(HARNESS_CONFIG))",
+                 "subagent-worktree": "_hooklib.env_exempt(_hooklib.read_json_object(HARNESS_CONFIG))",
+                 "main-dirty-check": "_hooklib.env_exempt_lenient(cfg)"}
 VAR = "HARNESS_PARITY_ROLE"
 VALID = json.dumps({"exempt_env": {VAR: ["bot", "bot-*"]}})
 MISSING = None  # no file is written for this case
+MIXED_PATTERNS = "pattern list holds a non-string"
 
 # (name, config text or MISSING, value of VAR in the environment, expected loader result, expected exempt)
 CASES = [
@@ -36,13 +51,16 @@ CASES = [
     ("top-level value is not an object", '["exempt_env"]', "bot", {}, False),
     ("exempt_env missing", "{}", "bot", {}, False),
     ("exempt_env is a list", json.dumps({"exempt_env": ["bot"]}), "bot", {}, False),
-    ("pattern list holds a non-string", json.dumps({"exempt_env": {VAR: ["bot-*", 3]}}), "bot-1", {}, False),
+    (MIXED_PATTERNS, json.dumps({"exempt_env": {VAR: ["bot-*", 3]}}), "bot-1", {}, False),
     ("pattern is not a list", json.dumps({"exempt_env": {VAR: "bot*"}}), "bot-1", {}, False),
     ("empty var name is skipped", json.dumps({"exempt_env": {"": ["*"]}}), "x", {}, False),
     ("empty var value never exempts", json.dumps({"exempt_env": {VAR: ["*"]}}), "", {VAR: ["*"]}, False),
     ("broad glob matches any non-empty value", json.dumps({"exempt_env": {VAR: ["*"]}}), "anything",
      {VAR: ["*"]}, True),
 ]
+# The lenient rule (main-dirty-check) differs from the strict one only where a pattern list holds a
+# non-string: lenient ignores that pattern and still matches the string ones.
+LENIENT_DIFFERS = {MIXED_PATTERNS: True}
 
 
 def load_hook(name, filename):
@@ -54,7 +72,7 @@ def load_hook(name, filename):
 
 
 def call_load(stem, mod):
-    # dispatch-stop takes the parsed config as an argument; the other hooks read HARNESS_CONFIG themselves.
+    # dispatch-stop takes the parsed config as an argument; task-gate and plan-gate read HARNESS_CONFIG themselves.
     if stem == "dispatch-stop":
         return mod.load_exempt_env(mod.load_config())
     return mod.load_exempt_env()
@@ -80,7 +98,7 @@ class HarnessConfigParityTest(unittest.TestCase):
             else:
                 os.environ[key] = value
 
-    def _load_both(self, case_no, config_text):
+    def _write_config(self, config_text):
         path = os.path.join(self.tmp, "harness.local.json")
         if config_text is MISSING:
             path = os.path.join(self.tmp, "missing.json")  # never created
@@ -88,25 +106,102 @@ class HarnessConfigParityTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(config_text)
         os.environ["CLAUDE_HARNESS_CONFIG"] = path
+        return path
+
+    def _load_hooks(self, case_no, filenames):
         return {
             stem: load_hook("%s_case%d" % (stem.replace("-", "_"), case_no), filename)
-            for stem, filename in HOOK_FILES.items()
+            for stem, filename in filenames.items()
         }
 
-    def test_loaders_agree_on_every_case(self):
+    def test_library_loader_and_matcher_on_every_case(self):
         for case_no, (name, config_text, value, expected_load, expected_exempt) in enumerate(CASES):
             with self.subTest(case=name):
                 os.environ[VAR] = value
-                mods = self._load_both(case_no, config_text)
-                loads = {stem: call_load(stem, m) for stem, m in mods.items()}
-                exempts = {stem: call_exempt(stem, m) for stem, m in mods.items()}
-                for stem in HOOK_FILES:
-                    self.assertEqual(loads[stem], loads["main-readonly"],
-                                     "load_exempt_env in %s differs from main-readonly" % stem)
-                    self.assertEqual(exempts[stem], exempts["main-readonly"],
-                                     "env_exempt in %s differs from main-readonly" % stem)
-                self.assertEqual(loads["main-readonly"], expected_load)
-                self.assertEqual(exempts["main-readonly"], expected_exempt)
+                cfg = _hooklib.read_json_object(self._write_config(config_text))
+                self.assertEqual(_hooklib.load_exempt_env(cfg), expected_load)
+                self.assertEqual(_hooklib.env_exempt(cfg), expected_exempt)
+                self.assertEqual(_hooklib.env_exempt_lenient(cfg),
+                                 LENIENT_DIFFERS.get(name, expected_exempt))
+
+    def test_migrated_hooks_read_the_config_and_use_the_library(self):
+        for case_no, (name, config_text, value, expected_load, expected_exempt) in enumerate(CASES):
+            with self.subTest(case=name):
+                os.environ[VAR] = value
+                path = self._write_config(config_text)
+                mods = self._load_hooks(case_no, MIGRATED)
+                for stem, mod in mods.items():
+                    self.assertEqual(mod.HARNESS_CONFIG, path, "%s reads another config file" % stem)
+                    self.assertIs(mod._hooklib, _hooklib, "%s does not import _hooklib" % stem)
+                self.assertEqual(_hooklib.load_exempt_env(_hooklib.read_json_object(path)), expected_load)
+                strict = _hooklib.read_json_object(mods["main-readonly"].HARNESS_CONFIG)
+                self.assertEqual(mods["main-readonly"]._hooklib.env_exempt(strict), expected_exempt)
+                self.assertEqual(mods["subagent-worktree"]._hooklib.env_exempt(
+                    _hooklib.read_json_object(mods["subagent-worktree"].HARNESS_CONFIG)), expected_exempt)
+                self.assertEqual(_hooklib.env_exempt_lenient(_hooklib.read_json_object(path)),
+                                 LENIENT_DIFFERS.get(name, expected_exempt))
+
+    def test_migrated_hooks_have_no_local_copy_and_call_the_library(self):
+        for stem, filename in MIGRATED.items():
+            with self.subTest(hook=stem):
+                with open(os.path.join(HOOKS, filename), encoding="utf-8") as f:
+                    src = f.read()
+                self.assertIn("import _hooklib", src)
+                for local in ("def load_exempt_env(", "def env_exempt(", "def _read_config("):
+                    self.assertNotIn(local, src, "%s still has a local %s" % (stem, local))
+                self.assertIn(LIBRARY_CALLS[stem], src, "%s does not call the library exemption" % stem)
+
+    def test_local_copies_still_agree_with_every_case(self):
+        # task-gate.py, plan-gate.py and dispatch-stop.py keep their own copies; they must match the library.
+        for case_no, (name, config_text, value, expected_load, expected_exempt) in enumerate(CASES):
+            with self.subTest(case=name):
+                os.environ[VAR] = value
+                self._write_config(config_text)
+                mods = self._load_hooks(case_no, LOCAL_COPIES)
+                for stem, mod in mods.items():
+                    self.assertEqual(call_load(stem, mod), expected_load,
+                                     "load_exempt_env in %s differs from the library" % stem)
+                    self.assertEqual(call_exempt(stem, mod), expected_exempt,
+                                     "env_exempt in %s differs from the library" % stem)
+
+
+class GateWithoutLibraryTest(unittest.TestCase):
+    """Step 3: a gate copied alone (or next to a broken _hooklib.py) must not pass silently."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hooklib-missing-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self._n = 0
+
+    def _run_alone(self, filename, library_text=None):
+        self._n += 1
+        d = os.path.join(self.tmp, "run%d" % self._n, "hooks")
+        os.makedirs(d)
+        shutil.copy(os.path.join(HOOKS, filename), d)
+        if library_text is not None:
+            with open(os.path.join(d, "_hooklib.py"), "w", encoding="utf-8") as f:
+                f.write(library_text)
+        return subprocess.run([sys.executable, "-I", os.path.join(d, filename)], input=b"{}",
+                              capture_output=True, timeout=60)
+
+    def test_blocking_gates_exit_2_when_hooklib_is_missing_or_broken(self):
+        for stem in ("main-readonly", "subagent-worktree"):
+            for label, library_text in (("alone", None), ("broken _hooklib.py", "def (:\n")):
+                with self.subTest(gate=stem, case=label):
+                    r = self._run_alone(MIGRATED[stem], library_text)
+                    self.assertEqual(r.returncode, 2, r.stderr.decode("utf-8", "replace"))
+                    lines = r.stderr.decode("utf-8", "replace").splitlines()
+                    self.assertEqual(len(lines), 1, lines)
+                    self.assertIn("_hooklib.py could not be loaded", lines[0])
+                    self.assertIn("rerun deploy.sh", lines[0])
+
+    def test_dirty_check_fails_open_when_hooklib_is_missing_or_broken(self):
+        for label, library_text in (("alone", None), ("broken _hooklib.py", "def (:\n")):
+            with self.subTest(case=label):
+                r = self._run_alone(MIGRATED["main-dirty-check"], library_text)
+                self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+                self.assertEqual(r.stdout, b"")
+                self.assertEqual(r.stderr, b"")
 
 
 if __name__ == "__main__":
