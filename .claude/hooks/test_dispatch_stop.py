@@ -464,3 +464,124 @@ def test_block_log_carries_ready_wait_sec(env):
     blocked(env.run())
     rec = json.loads(env.log.read_text(encoding="utf-8").splitlines()[-1])
     assert rec["ready_wait_sec"]["1"] >= 59
+
+
+def finished_task(owner="executor", subject="finished work", **extra):
+    """An in_progress task whose agent finished after its launch (finished(e) is true)."""
+    return task("in_progress", owner, subject=subject, dispatched_at=fresh(60), finished_at=fresh(5), **extra)
+
+
+@pytest.mark.parametrize("owner", ["executor", "designer", "reviewer"])
+def test_finished_in_progress_task_blocks_for_any_owner(env, owner):
+    env.write_state({"1": finished_task(owner)})
+    out = blocked(env.run())
+    assert out["decision"] == "block"
+    assert "#1 finished work (owner %s)" % owner in out["reason"]
+    assert "no further notification will come" in out["reason"]
+    assert "metadata.hold" in out["reason"]
+    assert "(block 1 of 3 for this unclosed set)" in out["reason"]
+    assert "free slot" not in out["reason"]
+    assert "Executor pool" not in out["reason"]
+
+
+@pytest.mark.parametrize("owner", ["executor", "designer", "reviewer"])
+def test_still_running_task_does_not_block(env, owner):
+    env.write_state({"1": task("in_progress", owner, dispatched_at=fresh(10))})
+    assert env.run() == ""
+    # a re-dispatch after an older finish is running again, not unclosed
+    env.write_state({"1": task("in_progress", owner, dispatched_at=fresh(5), finished_at=fresh(60))})
+    assert env.run() == ""
+
+
+@pytest.mark.parametrize("extra", [
+    {"metadata": {"hold": "waiting on the user"}},
+    {"metadata": {"dispatch": False}},
+])
+def test_held_or_not_dispatched_finished_task_exempt(env, extra):
+    env.write_state({"1": finished_task(**extra)})
+    assert env.run() == ""
+
+
+@pytest.mark.parametrize("diag_value", ["1", 1])
+def test_open_diagnosis_exempts_finished_task(env, diag_value):
+    env.write_state({"1": finished_task(),
+                     "2": task("in_progress", "designer", subject="diagnose",
+                               dispatched_at=fresh(10), metadata={"diagnoses": diag_value})})
+    assert env.run() == ""
+
+
+def test_pending_diagnosis_exempts_finished_task_but_is_itself_ready(env):
+    env.write_state({"1": finished_task(),
+                     "2": task(subject="diagnose", metadata={"diagnoses": "1"})})
+    out = blocked(env.run())
+    assert "#2 diagnose" in out["reason"]
+    assert "Unclosed" not in out["reason"]
+
+
+def test_completed_diagnosis_does_not_exempt(env):
+    env.write_state({"1": finished_task(),
+                     "2": task("completed", "designer", subject="diagnose", metadata={"diagnoses": "1"})})
+    out = blocked(env.run())
+    assert "#1 finished work (owner executor)" in out["reason"]
+
+
+def test_hybrid_mode_blocks_on_unclosed_not_on_ready(env):
+    env.write_state({"1": finished_task(), "2": task(subject="ready next")})
+    out = blocked(env.run(extra={"LOCAL_DISPATCH": "subagents"}))
+    assert "#1 finished work (owner executor)" in out["reason"]
+    assert "#2" not in out["reason"]
+    assert "free slot" not in out["reason"]
+
+
+def test_hybrid_mode_ready_only_stays_silent(env):
+    env.write_state({"1": task(subject="ready")})
+    assert env.run(extra={"LOCAL_DISPATCH": "subagents"}) == ""
+
+
+def test_claude_local_silences_unclosed(env):
+    env.write_state({"1": finished_task()})
+    assert env.run(extra={"CLAUDE_LOCAL": "1"}) == ""
+
+
+def test_combined_reason_names_unclosed_and_ready(env):
+    env.write_state({"1": finished_task(), "2": task(subject="ready next")})
+    reason = blocked(env.run())["reason"]
+    assert "#1 finished work (owner executor)" in reason
+    assert "#2 ready next" in reason
+    assert "no further notification will come" in reason
+    assert "1 free slot(s) (0/8 running)" in reason
+    assert "(block 1 of 3 for this ready set)" in reason
+    assert "metadata.hold" in reason
+
+
+def test_unclosed_repeat_limit_and_reset_on_change(env):
+    t = time.time()
+    done = task("in_progress", "executor", subject="done one", dispatched_at=t - 60, finished_at=t - 5)
+    env.write_state({"1": done})
+    for n in (1, 2, 3):
+        assert "(block %d of 3 for this unclosed set)" % n in blocked(env.run({"stop_hook_active": True}))["reason"]
+    assert env.run({"stop_hook_active": True}) == ""
+    rec = json.loads(env.log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["ignored"].startswith("repeat limit")
+    assert rec["unclosed"] == ["1"]
+    assert env.run() == ""
+    # a second unclosed task (older start, so the last dispatch start is unchanged) resets the counter
+    second = task("in_progress", "reviewer", subject="second", dispatched_at=t - 120, finished_at=t - 100)
+    env.write_state({"1": done, "2": second})
+    assert "(block 1 of 3" in blocked(env.run())["reason"]
+
+
+def test_old_format_counter_without_unclosed_key_is_accepted(env):
+    env.write_state({"1": task(subject="ready")})
+    counter_path(env).write_text(json.dumps({"ready": ["1"], "last": None, "repeats": 1}), encoding="utf-8")
+    # not broken: the count continues (block 2 of 3) even though stop_hook_active is true
+    assert "(block 2 of 3" in blocked(env.run({"stop_hook_active": True}))["reason"]
+    assert json.loads(counter_path(env).read_text(encoding="utf-8"))["unclosed"] == []
+
+
+def test_unclosed_ids_logged_on_block(env):
+    env.write_state({"1": finished_task()})
+    blocked(env.run())
+    rec = json.loads(env.log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["unclosed"] == ["1"]
+    assert "ignored" not in rec
