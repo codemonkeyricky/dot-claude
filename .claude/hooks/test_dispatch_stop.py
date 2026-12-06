@@ -585,3 +585,51 @@ def test_unclosed_ids_logged_on_block(env):
     rec = json.loads(env.log.read_text(encoding="utf-8").splitlines()[-1])
     assert rec["unclosed"] == ["1"]
     assert "ignored" not in rec
+
+
+TASK_GATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "task-gate.py")
+RUN_AID = "ad131687c5a508974"
+
+
+def gate_run(env, body):
+    """One task-gate.py invocation on env's state dir (same session, same state file as dispatch-stop)."""
+    e = {k: v for k, v in os.environ.items() if k not in CLEARED}
+    e["TASK_GATE_STATE_DIR"] = str(env.state_dir)
+    e["CLAUDE_HARNESS_CONFIG"] = str(env.config)
+    e["TASK_GATE_LOG"] = str(env.tmp / "task-gate.log")
+    e["TASK_GATE_COMPLETION_LOG"] = str(env.tmp / "completed-work.jsonl")
+    e["TASK_GATE_AGENTS_DIR"] = str(env.tmp / "agents")
+    body = dict({"session_id": SID}, **body)
+    proc = subprocess.run([sys.executable, "-I", TASK_GATE], input=json.dumps(body).encode("utf-8"),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e, timeout=30)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    return proc.stdout.decode("utf-8")
+
+
+def test_sendmessage_resumes_run_clock_end_to_end(env):
+    """task-gate then dispatch-stop on one state dir: a finished in_progress task blocks the stop; a SendMessage
+    resumes its run (the stop is silent while it runs); the resumed run's SubagentStop blocks again."""
+    (env.tmp / "agents").mkdir()
+    (env.tmp / "agents" / "executor.md").write_text("---\nname: executor\nmodel: haiku\n---\nbody\n", encoding="utf-8")
+    ti = {"description": "d · #1", "prompt": "p", "subagent_type": "executor", "run_in_background": True}
+    gate_run(env, {"hook_event_name": "PostToolUse", "tool_name": "TaskCreate", "tool_use_id": "t0",
+                   "tool_input": {"subject": "probe", "description": "d"},
+                   "tool_response": {"task": {"id": "1", "subject": "probe", "description": "d"}}})
+    gate_run(env, {"hook_event_name": "PostToolUse", "tool_name": "TaskUpdate", "tool_use_id": "t1",
+                   "tool_input": {"taskId": "1", "status": "in_progress", "owner": "executor"},
+                   "tool_response": {"success": True, "taskId": "1", "updatedFields": ["status", "owner"],
+                                     "statusChange": {}}})
+    assert gate_run(env, {"hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_use_id": "a1",
+                          "tool_input": ti}) == ""
+    gate_run(env, {"hook_event_name": "PostToolUse", "tool_name": "Agent", "tool_use_id": "a1",
+                   "tool_input": ti, "tool_response": {"isAsync": True, "agentId": RUN_AID}})
+    gate_run(env, {"hook_event_name": "SubagentStop", "agent_type": "executor", "agent_id": RUN_AID})
+    assert blocked(env.run())["decision"] == "block"  # the run ended and nothing closed the task
+    gate_run(env, {"hook_event_name": "PostToolUse", "tool_name": "SendMessage", "tool_use_id": "s1",
+                   "tool_input": {"to": RUN_AID, "message": "report please", "summary": "s"},
+                   "tool_response": {"success": True}})
+    assert env.run() == ""  # the resumed run is running: nothing to report, no duplicate dispatch
+    gate_run(env, {"hook_event_name": "SubagentStop", "agent_type": "executor", "agent_id": RUN_AID})
+    out = blocked(env.run())
+    assert out["decision"] == "block"
+    assert "#1" in out["reason"]

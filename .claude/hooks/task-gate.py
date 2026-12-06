@@ -107,7 +107,8 @@ Pool (executor runs in parallel, up to a cap):
   dispatch_pending_at  set on the task when its Agent call is allowed (PreToolUse); the call's PostToolUse
                 turns it into dispatched_at and removes it
   dispatched_at set on the call's task by its PostToolUse Agent: the launch time (dispatch_pending_at when set,
-                else now); finished_at is removed only when it is earlier than the launch (a SubagentStop that came first is kept)
+                else now); finished_at is removed only when it is earlier than the launch (a SubagentStop that came first is kept).
+                Also set by a successful SendMessage that resumes the run of an in_progress task (its run clock restarts)
   finished_at   set by SubagentStop on the task its run matched (see Reports) when it has a start and no finish
   start(e)      the later of dispatched_at and dispatch_pending_at among those set; None if neither
   finished(e)   finished_at set and at or after start(e)
@@ -132,6 +133,8 @@ Nudges (PostToolUse, main agent only):
                                Both nudges end with the pool line "Pool: R/P executors running; N ready; dispatch
                                K now: #a, #b" when K > 0, else "Pool: R/P executors running; N ready."
   SubagentStop (any agent)     the matched task (see Reports) gets finished_at = now. No output; fails open.
+  SendMessage (main agent)     the in_progress task whose run `to` names gets dispatched_at = now (the run clock restarts,
+                               so it is running until its next SubagentStop); any other match changes nothing.
 
 Reports: at SubagentStop, the run is matched to ONE task. By agent_id: the task whose launch recorded that agentId
 (PostToolUse Agent stores it; a background run posts at once). A foreground run's SubagentStop can come before its
@@ -1704,8 +1707,11 @@ def task_for_agent(state, to):
 
 
 def post_sendmessage(sid, ti):
-    """SendMessage resumes an existing run: mark the task that run belongs to dispatched. `to` is an agentId or a
-    name recorded at launch; an unknown `to` changes nothing."""
+    """SendMessage resumes an existing run. `to` is an agentId or a name recorded at launch; an unknown `to`, or a
+    task that is not in_progress, changes nothing. For the in_progress task the resumed run belongs to: it is marked
+    dispatched and its run clock restarts (dispatched_at = now). The old finished_at is then earlier than the start,
+    so the task is running again; the resumed run's SubagentStop sets finished_at again (finish_agent). PostToolUse
+    runs only for a SendMessage that succeeded, so a failed send changes nothing."""
     to = ti.get("to")
     if not isinstance(to, str) or not to:
         return
@@ -1713,8 +1719,9 @@ def post_sendmessage(sid, ti):
         state = load(sid)
         k = task_for_agent(state, to)
         e = state.get(k) if k is not None else None
-        if isinstance(e, dict) and e.get("status") == "in_progress" and e.get("dispatched") is not True:
+        if isinstance(e, dict) and e.get("status") == "in_progress":
             e["dispatched"] = True
+            e["dispatched_at"] = time.time()
             save(sid, state)
 
 
