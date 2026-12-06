@@ -41,7 +41,7 @@ class T(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
-    def pre(self, subagent="executor", sid="sA", tool="Agent", agent_id=None, env=None, omit_subagent=False, ti_extra=None, tuid="toolu_x", omit_bg=False, tid=1):
+    def pre(self, subagent="executor", sid="sA", tool="Agent", agent_id=None, env=None, omit_subagent=False, ti_extra=None, tuid="toolu_x", omit_bg=False, tid=1, agent_type=None):
         ti = {"description": "d · #%s" % tid, "prompt": "p", "run_in_background": False}
         if not omit_subagent:
             ti["subagent_type"] = subagent
@@ -52,6 +52,8 @@ class T(unittest.TestCase):
              "tool_input": ti, "tool_use_id": tuid, "cwd": self.root}
         if agent_id:
             p["agent_id"] = agent_id
+        if agent_type:
+            p["agent_type"] = agent_type
         return self._run(json.dumps(p), env)
 
     def post(self, tool, ti, resp, sid="sA", env=None, extra=None):
@@ -1112,6 +1114,39 @@ class ModelGate(unittest.TestCase):
             r = self.pre("executor", agent_id="agent-9", ti_extra={"model": "haiku"}, env=env)
             self.assertEqual(decision(r), "deny", env)
             self.assertIn("Subagents may not dispatch agents", self.reason(r))
+
+    def test_mg31_designer_explore_on_haiku_allowed_from_subagent(self):
+        for model in ["haiku", "claude-haiku-5-5"]:
+            r = self.pre("Explore", agent_id="agent-d", agent_type="designer", ti_extra={"model": model})
+            self.assertEqual(decision(r), "allow", model)
+        self.assertNotIn("DENY", self.log_text())
+
+    def test_mg32_designer_explore_without_haiku_model_denied(self):
+        for ti_extra in [{}, {"model": "opus"}, {"model": "sonnet"}]:
+            r = self.pre("Explore", agent_id="agent-d", agent_type="designer", ti_extra=ti_extra)
+            self.assertEqual(decision(r), "deny", ti_extra)
+            self.assertIn("Subagents may not dispatch agents", self.reason(r))
+            self.assertIn("Exception: a designer may dispatch Explore with an explicit model: haiku.", self.reason(r))
+
+    def test_mg33_only_designer_explore_on_haiku_is_excepted_from_subagent_deny(self):
+        cases = [("executor", "designer", {"model": "haiku"}),
+                 ("general-purpose", "designer", {"model": "haiku"}),
+                 ("designer", "designer", {"model": "opus"}),
+                 ("Explore", "reviewer", {"model": "haiku"}),
+                 ("Explore", "executor", {"model": "haiku"}),
+                 ("Explore", None, {"model": "haiku"})]
+        for sub, agent_type, ti_extra in cases:
+            r = self.pre(sub, agent_id="agent-d", agent_type=agent_type, ti_extra=ti_extra)
+            self.assertEqual(decision(r), "deny", (sub, agent_type, ti_extra))
+            self.assertIn("Subagents may not dispatch agents", self.reason(r))
+
+    def test_mg34_designer_explore_exception_ignores_kill_switch(self):
+        off = {"CLAUDE_REQUIRE_TASK": "0"}
+        r = self.pre("Explore", agent_id="agent-d", agent_type="designer", ti_extra={"model": "haiku"}, env=off)
+        self.assertEqual(decision(r), "allow")
+        r = self.pre("executor", agent_id="agent-d", agent_type="designer", ti_extra={"model": "haiku"}, env=off)
+        self.assertEqual(decision(r), "deny")
+        self.assertIn("Subagents may not dispatch agents", self.reason(r))
 
     def test_mg30_opus_executor_denied_with_require_task_off(self):
         off = {"CLAUDE_REQUIRE_TASK": "0"}
