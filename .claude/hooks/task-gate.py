@@ -36,6 +36,8 @@ Gates (PreToolUse, main agent only):
                 when status=in_progress is set on a task with open blockers.
   Agent|Task    from a subagent (agent_id present): always denied, whatever subagent_type or model, and
                 whatever the kill switches say. Subagents report back to the main session instead.
+                Exception: a designer (agent_type exactly "designer") may dispatch Explore with an explicit
+                haiku-family model (designer_explore_ok).
   Agent|Task    (main agent) subagent_type must be "executor", "reviewer", "designer", an EXEMPT_TYPES entry or
                 listed in model_gate.allow_types; anything else (general-purpose, fork, claude, a missing
                 subagent_type, an unknown name) is denied. Logged as "model-gate=type".
@@ -166,7 +168,8 @@ pass the type gate and the reviewer rule, and only Haiku executors run (Sonnet a
 Agent|Task calls whose subagent_type is in EXEMPT_TYPES (read-only helper agents: Explore, Plan, claude-code-guide,
 web-fetch; the same set plan-gate.py uses) are allowed without a task, only with an explicit haiku-family model
 (omitted or any other model is denied). They all apply to the gates only; recording always runs. Agent|Task from a
-subagent (agent_id present) is always denied; other subagent payloads are never gated. Fails open on any exception or
+subagent (agent_id present) is always denied, except a designer subagent (agent_type exactly "designer") dispatching
+Explore with an explicit haiku-family model, which is allowed; other subagent payloads are never gated. Fails open on any exception or
 unparseable input.
 Denials are logged to ~/.claude/hooks/task-gate.log (Agent denials tagged model-gate=type or
 model-gate=escalation when the model gate refused them).
@@ -218,7 +221,7 @@ ESCALATE_DEFAULT = ["sonnet"]
 OPUS_DENY_TEXT = ("opus is never allowed for executors (Haiku first, Sonnet is the only escalation; "
                   "Opus is for the main session, reviewers and designers)")
 SUBAGENT_DENY = ("Subagents may not dispatch agents (prevents unreviewed Opus/Sonnet spend); "
-                 "report back to the main session instead.")
+                 "report back to the main session instead. Exception: a designer may dispatch Explore with an explicit model: haiku.")
 ESCALATE_CLASSES = ("scale", "verify", "debug", "coupled")
 MAX_ROUNDS_DEFAULT = 3
 AGENT_NAME = re.compile(r"[A-Za-z0-9_-]+")
@@ -429,6 +432,13 @@ def model_in(model, names):
 
 def is_haiku(model):
     return model_in(model, ["haiku"])
+
+
+def designer_explore_ok(p, ti):
+    """True only for a designer subagent (payload agent_type exactly "designer") dispatching Explore (subagent_type
+    exactly "Explore") with an explicit haiku-family model. The only subagent Agent|Task call that is allowed."""
+    return (p.get("agent_type") == "designer" and str(ti.get("subagent_type") or "") == "Explore"
+            and is_haiku(ti.get("model")))
 
 
 def allowed_type(subagent, allow_types):
@@ -1893,6 +1903,8 @@ def main():
                 emit_deny(decision[0], decision[1])
             return
         if tool in DISPATCH_TOOLS and not main_agent:
+            if designer_explore_ok(p, ti):
+                return  # a designer's Explore dispatch on Haiku: allowed, nothing claimed or recorded
             # exempt nothing: neither a kill switch nor an exempt_env session lets a subagent dispatch
             sub = str(ti.get("subagent_type") or DEFAULT_SUBAGENT)
             emit_deny(SUBAGENT_DENY, "%s DENY Agent session=%s subagent=%s subagent-dispatch" % (
