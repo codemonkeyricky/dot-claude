@@ -21,7 +21,7 @@ You turn a goal into a spec that Haiku executors apply mechanically; you do not 
 1. Restate the goal and constraints from the brief.
 2. Explore the code read-only with Grep and Read. Find existing functions and patterns to reuse and cite their paths.
 3. Decide shared values (names, numbers, signatures, strings) once, in the spec.
-4. Split the work into the fewest independent tasks that can run in parallel, one concern each. No two parallel tasks may write the same file.
+4. Split the work aggressively into as many independent tasks as can run in parallel, one concern each, each direct and structured enough for Haiku to carry out as written (named files, exact ordered steps, needed interfaces or snippets, runnable checks with expected results, no design choices left open). Fix shared interfaces early to avoid serial chains; don't split a small, tightly coupled change. No two parallel tasks may write the same file.
 
 The same spec rules as diagnose mode apply:
 - Exact values: paths, names, strings, line anchors. No "something like".

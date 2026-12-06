@@ -464,3 +464,172 @@ def test_block_log_carries_ready_wait_sec(env):
     blocked(env.run())
     rec = json.loads(env.log.read_text(encoding="utf-8").splitlines()[-1])
     assert rec["ready_wait_sec"]["1"] >= 59
+
+
+def finished_task(owner="executor", subject="finished work", **extra):
+    """An in_progress task whose agent finished after its launch (finished(e) is true)."""
+    return task("in_progress", owner, subject=subject, dispatched_at=fresh(60), finished_at=fresh(5), **extra)
+
+
+@pytest.mark.parametrize("owner", ["executor", "designer", "reviewer"])
+def test_finished_in_progress_task_blocks_for_any_owner(env, owner):
+    env.write_state({"1": finished_task(owner)})
+    out = blocked(env.run())
+    assert out["decision"] == "block"
+    assert "#1 finished work (owner %s)" % owner in out["reason"]
+    assert "no further notification will come" in out["reason"]
+    assert "metadata.hold" in out["reason"]
+    assert "(block 1 of 3 for this unclosed set)" in out["reason"]
+    assert "free slot" not in out["reason"]
+    assert "Executor pool" not in out["reason"]
+
+
+@pytest.mark.parametrize("owner", ["executor", "designer", "reviewer"])
+def test_still_running_task_does_not_block(env, owner):
+    env.write_state({"1": task("in_progress", owner, dispatched_at=fresh(10))})
+    assert env.run() == ""
+    # a re-dispatch after an older finish is running again, not unclosed
+    env.write_state({"1": task("in_progress", owner, dispatched_at=fresh(5), finished_at=fresh(60))})
+    assert env.run() == ""
+
+
+@pytest.mark.parametrize("extra", [
+    {"metadata": {"hold": "waiting on the user"}},
+    {"metadata": {"dispatch": False}},
+])
+def test_held_or_not_dispatched_finished_task_exempt(env, extra):
+    env.write_state({"1": finished_task(**extra)})
+    assert env.run() == ""
+
+
+@pytest.mark.parametrize("diag_value", ["1", 1])
+def test_open_diagnosis_exempts_finished_task(env, diag_value):
+    env.write_state({"1": finished_task(),
+                     "2": task("in_progress", "designer", subject="diagnose",
+                               dispatched_at=fresh(10), metadata={"diagnoses": diag_value})})
+    assert env.run() == ""
+
+
+def test_pending_diagnosis_exempts_finished_task_but_is_itself_ready(env):
+    env.write_state({"1": finished_task(),
+                     "2": task(subject="diagnose", metadata={"diagnoses": "1"})})
+    out = blocked(env.run())
+    assert "#2 diagnose" in out["reason"]
+    assert "Unclosed" not in out["reason"]
+
+
+def test_completed_diagnosis_does_not_exempt(env):
+    env.write_state({"1": finished_task(),
+                     "2": task("completed", "designer", subject="diagnose", metadata={"diagnoses": "1"})})
+    out = blocked(env.run())
+    assert "#1 finished work (owner executor)" in out["reason"]
+
+
+def test_hybrid_mode_blocks_on_unclosed_not_on_ready(env):
+    env.write_state({"1": finished_task(), "2": task(subject="ready next")})
+    out = blocked(env.run(extra={"LOCAL_DISPATCH": "subagents"}))
+    assert "#1 finished work (owner executor)" in out["reason"]
+    assert "#2" not in out["reason"]
+    assert "free slot" not in out["reason"]
+
+
+def test_hybrid_mode_ready_only_stays_silent(env):
+    env.write_state({"1": task(subject="ready")})
+    assert env.run(extra={"LOCAL_DISPATCH": "subagents"}) == ""
+
+
+def test_claude_local_silences_unclosed(env):
+    env.write_state({"1": finished_task()})
+    assert env.run(extra={"CLAUDE_LOCAL": "1"}) == ""
+
+
+def test_combined_reason_names_unclosed_and_ready(env):
+    env.write_state({"1": finished_task(), "2": task(subject="ready next")})
+    reason = blocked(env.run())["reason"]
+    assert "#1 finished work (owner executor)" in reason
+    assert "#2 ready next" in reason
+    assert "no further notification will come" in reason
+    assert "1 free slot(s) (0/8 running)" in reason
+    assert "(block 1 of 3 for this ready set)" in reason
+    assert "metadata.hold" in reason
+
+
+def test_unclosed_repeat_limit_and_reset_on_change(env):
+    t = time.time()
+    done = task("in_progress", "executor", subject="done one", dispatched_at=t - 60, finished_at=t - 5)
+    env.write_state({"1": done})
+    for n in (1, 2, 3):
+        assert "(block %d of 3 for this unclosed set)" % n in blocked(env.run({"stop_hook_active": True}))["reason"]
+    assert env.run({"stop_hook_active": True}) == ""
+    rec = json.loads(env.log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["ignored"].startswith("repeat limit")
+    assert rec["unclosed"] == ["1"]
+    assert env.run() == ""
+    # a second unclosed task (older start, so the last dispatch start is unchanged) resets the counter
+    second = task("in_progress", "reviewer", subject="second", dispatched_at=t - 120, finished_at=t - 100)
+    env.write_state({"1": done, "2": second})
+    assert "(block 1 of 3" in blocked(env.run())["reason"]
+
+
+def test_old_format_counter_without_unclosed_key_is_accepted(env):
+    env.write_state({"1": task(subject="ready")})
+    counter_path(env).write_text(json.dumps({"ready": ["1"], "last": None, "repeats": 1}), encoding="utf-8")
+    # not broken: the count continues (block 2 of 3) even though stop_hook_active is true
+    assert "(block 2 of 3" in blocked(env.run({"stop_hook_active": True}))["reason"]
+    assert json.loads(counter_path(env).read_text(encoding="utf-8"))["unclosed"] == []
+
+
+def test_unclosed_ids_logged_on_block(env):
+    env.write_state({"1": finished_task()})
+    blocked(env.run())
+    rec = json.loads(env.log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["unclosed"] == ["1"]
+    assert "ignored" not in rec
+
+
+TASK_GATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "task-gate.py")
+RUN_AID = "ad131687c5a508974"
+
+
+def gate_run(env, body):
+    """One task-gate.py invocation on env's state dir (same session, same state file as dispatch-stop)."""
+    e = {k: v for k, v in os.environ.items() if k not in CLEARED}
+    e["TASK_GATE_STATE_DIR"] = str(env.state_dir)
+    e["CLAUDE_HARNESS_CONFIG"] = str(env.config)
+    e["TASK_GATE_LOG"] = str(env.tmp / "task-gate.log")
+    e["TASK_GATE_COMPLETION_LOG"] = str(env.tmp / "completed-work.jsonl")
+    e["TASK_GATE_AGENTS_DIR"] = str(env.tmp / "agents")
+    body = dict({"session_id": SID}, **body)
+    proc = subprocess.run([sys.executable, "-I", TASK_GATE], input=json.dumps(body).encode("utf-8"),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e, timeout=30)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    return proc.stdout.decode("utf-8")
+
+
+def test_sendmessage_resumes_run_clock_end_to_end(env):
+    """task-gate then dispatch-stop on one state dir: a finished in_progress task blocks the stop; a SendMessage
+    resumes its run (the stop is silent while it runs); the resumed run's SubagentStop blocks again."""
+    (env.tmp / "agents").mkdir()
+    (env.tmp / "agents" / "executor.md").write_text("---\nname: executor\nmodel: haiku\n---\nbody\n", encoding="utf-8")
+    ti = {"description": "d · #1", "prompt": "p", "subagent_type": "executor", "run_in_background": True}
+    gate_run(env, {"hook_event_name": "PostToolUse", "tool_name": "TaskCreate", "tool_use_id": "t0",
+                   "tool_input": {"subject": "probe", "description": "d"},
+                   "tool_response": {"task": {"id": "1", "subject": "probe", "description": "d"}}})
+    gate_run(env, {"hook_event_name": "PostToolUse", "tool_name": "TaskUpdate", "tool_use_id": "t1",
+                   "tool_input": {"taskId": "1", "status": "in_progress", "owner": "executor"},
+                   "tool_response": {"success": True, "taskId": "1", "updatedFields": ["status", "owner"],
+                                     "statusChange": {}}})
+    assert gate_run(env, {"hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_use_id": "a1",
+                          "tool_input": ti}) == ""
+    gate_run(env, {"hook_event_name": "PostToolUse", "tool_name": "Agent", "tool_use_id": "a1",
+                   "tool_input": ti, "tool_response": {"isAsync": True, "agentId": RUN_AID}})
+    gate_run(env, {"hook_event_name": "SubagentStop", "agent_type": "executor", "agent_id": RUN_AID})
+    assert blocked(env.run())["decision"] == "block"  # the run ended and nothing closed the task
+    gate_run(env, {"hook_event_name": "PostToolUse", "tool_name": "SendMessage", "tool_use_id": "s1",
+                   "tool_input": {"to": RUN_AID, "message": "report please", "summary": "s"},
+                   "tool_response": {"success": True}})
+    assert env.run() == ""  # the resumed run is running: nothing to report, no duplicate dispatch
+    gate_run(env, {"hook_event_name": "SubagentStop", "agent_type": "executor", "agent_id": RUN_AID})
+    out = blocked(env.run())
+    assert out["decision"] == "block"
+    assert "#1" in out["reason"]

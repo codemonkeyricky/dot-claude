@@ -10,9 +10,10 @@ id mapping to {status, owner, subject, blockedBy, metadata, dispatch_pending_at?
 finished_at?, created_at?, ready_at?}. A missing or unreadable state file means nothing to do.
 
 Block counter: <STATE_DIR>/<safe session id>.stop.json, written only by this hook (never the state
-file): {"ready": [ids], "last": <latest task start or null>, "repeats": n}. It counts the blocks in a
-row for the same ready set with no dispatch in between; a changed ready set or a newer dispatch
-start resets it.
+file): {"ready": [ids], "last": <latest task start or null>, "repeats": n, "unclosed": [ids]}. It counts
+the blocks in a row for the same ready set and unclosed set with no dispatch in between; a changed ready
+set, a changed unclosed set or a newer dispatch start resets it. A counter file without the "unclosed"
+key (written before it existed) counts as an empty list.
 
 Definitions:
   open blocker  an id in blockedBy whose entry exists in state and status != completed
@@ -21,6 +22,10 @@ Definitions:
                 not adhoc, not held
   start(e)      the later of dispatched_at and dispatch_pending_at among those set; None if neither
   finished(e)   finished_at set and finished_at >= start(e)
+  unclosed      status in_progress, finished(e), not held, metadata.dispatch is not False, and no other
+                task whose status is not completed has metadata.diagnoses equal to this id (compared as
+                strings). Any owner: the agent has finished and nothing will report again, so the model
+                must close the task, re-dispatch it or hold it.
   running(e)    status in_progress, owner "executor", start(e) set, not finished(e), and
                 now - start(e) < window, where window is 120 when dispatch_pending_at is set and
                 (dispatched_at unset or dispatch_pending_at > dispatched_at), else running_stale_sec
@@ -39,18 +44,21 @@ defaults). Parsed exactly as task-gate.py parses it:
                      allowed in a row for the same ready set.
 A value that does not convert or is not usable is skipped and the next source applies.
 
-Behaviour (Stop event): prints {"decision": "block", "reason": ...} and exits 0 only when K > 0 and
-the block counter allows another block. Silent (no output, exit 0) when: stdin is unparseable; any
+Behaviour (Stop event): prints {"decision": "block", "reason": ...} and exits 0 when K > 0 or there are
+unclosed tasks, and the block counter allows another block. The reason names the unclosed tasks, the
+ready tasks, or both (one reason text). Silent (no output, exit 0) when: stdin is unparseable; any
 exception; the payload has an agent_id (subagent); CLAUDE_DISPATCH_STOP=0, CLAUDE_REQUIRE_TASK=0 or
-CLAUDE_MAIN_WRITE=1; env CLAUDE_LOCAL or LOCAL_DISPATCH is non-empty (local and hybrid modes dispatch
-one executor at a time, so there is no pool to fill); an exempt_env match in the harness config;
-K == 0.
-stop_hook_active does not silence the hook. The same ready set is blocked at most stop_max_repeats
-times in a row; the next stop passes and logs an "ignored" line. The count resets when the ready set
-changes or a task is dispatched after the last block. If the counter file cannot be read or written,
-a stop with stop_hook_active true passes (the old once-only rule) and a stop without it blocks.
+CLAUDE_MAIN_WRITE=1; env CLAUDE_LOCAL is non-empty; an exempt_env match in the harness config; nothing
+to report (K == 0 and no unclosed task).
+Hybrid mode (env LOCAL_DISPATCH non-empty, CLAUDE_LOCAL unset) turns off only the ready rule: K is taken
+as 0 and the ready set is empty. Unclosed tasks still block there, since their agents have finished.
+stop_hook_active does not silence the hook. The same ready and unclosed sets are blocked at most
+stop_max_repeats times in a row; the next stop passes and logs an "ignored" line. The count resets when
+the ready set or the unclosed set changes, or a task is dispatched after the last block. If the counter
+file cannot be read or written, a stop with stop_hook_active true passes (the old once-only rule) and a
+stop without it blocks.
 Each block appends one line to DISPATCH_STOP_LOG (default ~/.claude/hooks/dispatch-stop.log), and so
-does each ignored stop.
+does each ignored stop. A line carries "unclosed": [ids] when there are unclosed tasks.
 
 Hooks run with python -I, so the helpers here are copies of task-gate.py's, not imports.
 """
@@ -135,6 +143,31 @@ start_of = _hooklib.start_of
 is_finished = _hooklib.is_finished
 
 
+def diagnosis_open(state, tid):
+    """True when another task whose status is not completed has metadata.diagnoses equal to tid (as strings)."""
+    want = str(tid)
+    for k, e in state.items():
+        if k == tid or e.get("status") == "completed":
+            continue
+        d = e["metadata"].get("diagnoses")
+        if d is not None and str(d) == want:
+            return True
+    return False
+
+
+def is_unclosed(state, tid):
+    """True for a finished in_progress task (any owner) that is not held, not dispatch false, and has no open
+    diagnosis (see diagnosis_open): its agent is done and nothing will report, so the model must close it."""
+    e = state[tid]
+    return (e.get("status") == "in_progress" and is_finished(e) and not _hooklib.is_held(e)
+            and e["metadata"].get("dispatch") is not False and not diagnosis_open(state, tid))
+
+
+def unclosed_ids(state):
+    """Sorted ids (_hooklib.task_key order) of the unclosed tasks."""
+    return sorted((k for k in state if is_unclosed(state, k)), key=_hooklib.task_key)
+
+
 def _as_int(x):
     if isinstance(x, (bool, float)):
         raise ValueError(x)
@@ -190,8 +223,9 @@ def last_start(state):
 
 
 def read_counter(sid):
-    """(counter dict or None when missing, broken flag). A file that is not a JSON object with a list ready and
-    a non-negative integer repeats is broken; an unreadable one too."""
+    """(counter dict or None when missing, broken flag). A file that is not a JSON object with a list ready, a
+    non-negative integer repeats and, when present, a list unclosed is broken; an unreadable one too. A file
+    without unclosed is an old-format counter: its unclosed set is empty."""
     try:
         with open(stop_path(sid), encoding="utf-8") as f:
             data = json.load(f)
@@ -200,19 +234,20 @@ def read_counter(sid):
     except Exception:
         return None, True
     reps = data.get("repeats") if isinstance(data, dict) else None
+    unc = data.get("unclosed", []) if isinstance(data, dict) else None
     ok = (isinstance(data, dict) and isinstance(data.get("ready"), list)
-          and isinstance(reps, int) and not isinstance(reps, bool) and reps >= 0)
+          and isinstance(reps, int) and not isinstance(reps, bool) and reps >= 0 and isinstance(unc, list))
     return (data, False) if ok else (None, True)
 
 
-def write_counter(sid, ready, last, repeats):
+def write_counter(sid, ready, last, repeats, unclosed):
     """Atomic write of the block counter. False when it cannot be written; never raises."""
     tmp = None
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".stop-", suffix=".json")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"ready": ready, "last": last, "repeats": repeats}, f)
+            json.dump({"ready": ready, "last": last, "repeats": repeats, "unclosed": unclosed}, f)
         os.replace(tmp, stop_path(sid))
         return True
     except Exception:
@@ -237,6 +272,30 @@ def reason_text(state, k, running, pool, ready, repeats, limit):
             % (k, running, pool, items, repeats, limit))
 
 
+def unclosed_text(state, ids):
+    """The unclosed part of a reason (no counter): each task with its owner, what to do, and why."""
+    items = "; ".join("#%s %s (owner %s)" % (tid, (state[tid].get("subject") or "")[:SUBJECT_MAX],
+                                            state[tid].get("owner") or "none")
+                      for tid in ids)
+    return ("Unclosed task(s) still in_progress after their agent finished: %s. Each agent has finished, so "
+            "nothing is running for them and no further notification will come. Check the result (a task "
+            "notification or the agent output; it may have arrived while you were busy), then TaskUpdate the "
+            "task to completed, or re-dispatch it, or, if it is deliberately waiting (on the user, or on a "
+            "follow-up you sent the agent), set metadata.hold: \"<reason>\" (TaskUpdate metadata "
+            "{\"hold\": \"<reason>\"})." % items)
+
+
+def block_reason(state, k, running, pool, ready, repeats, limit, unclosed):
+    """The one reason text for a block: the unclosed part, the ready part, or both (unclosed first). The
+    ready-only text is reason_text, unchanged."""
+    if not unclosed:
+        return reason_text(state, k, running, pool, ready, repeats, limit)
+    body = unclosed_text(state, unclosed)
+    if k > 0:
+        return body + " " + reason_text(state, k, running, pool, ready, repeats, limit)
+    return body + " (block %d of %d for this unclosed set)." % (repeats, limit)
+
+
 def ready_wait_map(state, ready, now):
     """{task id: seconds since ready_at} for the ready tasks whose ready_at is known; {} when none."""
     out = {}
@@ -247,7 +306,7 @@ def ready_wait_map(state, ready, now):
     return out
 
 
-def log_stop(sid, k, running, pool, ready, repeats, ignored=None, waits=None):
+def log_stop(sid, k, running, pool, ready, repeats, ignored=None, waits=None, unclosed=None):
     """One line to DISPATCH_STOP_LOG: a block, or an ignored stop when ignored holds the reason. Never raises."""
     rec = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(), "session_id": sid,
            "k": k, "running": running, "pool": pool, "ready": ready[:k], "repeats": repeats}
@@ -255,6 +314,8 @@ def log_stop(sid, k, running, pool, ready, repeats, ignored=None, waits=None):
         rec["ignored"] = ignored
     if waits:
         rec["ready_wait_sec"] = waits
+    if unclosed:
+        rec["unclosed"] = unclosed
     try:
         os.makedirs(os.path.dirname(LOG) or ".", exist_ok=True)
         with open(LOG, "a", encoding="utf-8") as f:
@@ -275,8 +336,10 @@ def main():
     if (os.environ.get("CLAUDE_DISPATCH_STOP") == "0" or os.environ.get("CLAUDE_REQUIRE_TASK") == "0"
             or os.environ.get("CLAUDE_MAIN_WRITE") == "1"):
         return
-    if os.environ.get("CLAUDE_LOCAL") or os.environ.get("LOCAL_DISPATCH"):
+    if os.environ.get("CLAUDE_LOCAL"):
         return
+    # Hybrid mode (LOCAL_DISPATCH, CLAUDE_LOCAL unset) runs one executor at a time: the ready rule is off.
+    hybrid = bool(os.environ.get("LOCAL_DISPATCH"))
     config = load_config()
     if env_exempt(config):
         return
@@ -289,7 +352,10 @@ def main():
     stale = stale_sec(config)
     now = time.time()
     k, running, ready = compute(state, pool, stale, now)
-    if k <= 0:
+    if hybrid:
+        k, ready = 0, []
+    unclosed = unclosed_ids(state)
+    if k <= 0 and not unclosed:
         return
     active = payload.get("stop_hook_active") is True
     limit = stop_max(config)
@@ -297,21 +363,24 @@ def main():
     cnt, broken = read_counter(sid)
     if broken:
         if active:  # old rule when the counter is unusable: a continued stop passes
-            log_stop(sid, k, running, pool, ready, 0, ignored="counter unreadable")
+            log_stop(sid, k, running, pool, ready, 0, ignored="counter unreadable", unclosed=unclosed)
             return
         reps = 0
     else:
-        same = cnt is not None and cnt["ready"] == ready and cnt.get("last") == last
+        same = (cnt is not None and cnt["ready"] == ready and cnt.get("last") == last
+                and cnt.get("unclosed", []) == unclosed)
         reps = cnt["repeats"] if same else 0
     if reps >= limit:
-        log_stop(sid, k, running, pool, ready, reps, ignored="repeat limit %d reached" % limit)
+        log_stop(sid, k, running, pool, ready, reps, ignored="repeat limit %d reached" % limit,
+                 unclosed=unclosed)
         return
-    if not write_counter(sid, ready, last, reps + 1) and active:
-        log_stop(sid, k, running, pool, ready, reps, ignored="counter unwritable")
+    if not write_counter(sid, ready, last, reps + 1, unclosed) and active:
+        log_stop(sid, k, running, pool, ready, reps, ignored="counter unwritable", unclosed=unclosed)
         return
-    log_stop(sid, k, running, pool, ready, reps + 1, waits=ready_wait_map(state, ready[:k], now))
+    log_stop(sid, k, running, pool, ready, reps + 1, waits=ready_wait_map(state, ready[:k], now),
+             unclosed=unclosed)
     print(json.dumps({"decision": "block",
-                      "reason": reason_text(state, k, running, pool, ready, reps + 1, limit)}))
+                      "reason": block_reason(state, k, running, pool, ready, reps + 1, limit, unclosed)}))
 
 
 if __name__ == "__main__":

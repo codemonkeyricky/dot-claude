@@ -520,6 +520,46 @@ class SendMessageTracking(T):
         self.send("executor")
         self.assertFalse(self.state_of()["1"]["dispatched"])
 
+    def stop_run(self, sid="sA"):
+        """SubagentStop of the run AID (the executor's run ended)."""
+        return self._run(json.dumps({"session_id": sid, "hook_event_name": "SubagentStop",
+                                     "agent_type": "executor", "agent_id": self.AID}))
+
+    def is_finished_1(self, sid="sA"):
+        """_hooklib.is_finished (dispatch-stop's rule) for task 1."""
+        if os.path.dirname(HOOK) not in sys.path:
+            sys.path.insert(0, os.path.dirname(HOOK))
+        import _hooklib
+        return _hooklib.is_finished(self.state_of(sid)["1"])
+
+    def test_sendmessage_restarts_run_clock_of_finished_task(self):
+        self.create(1)
+        self.update(1, status="in_progress", owner="executor")
+        self.pre("executor")
+        self.launch()
+        self.stop_run()
+        self.assertTrue(self.is_finished_1())
+        self.send(self.AID)  # the resumed run is running again
+        self.assertFalse(self.is_finished_1())
+        st = self.state_of()["1"]
+        self.assertGreater(st["dispatched_at"], st["finished_at"])
+        self.stop_run()  # the resumed run's SubagentStop sets finished_at again
+        self.assertTrue(self.is_finished_1())
+        st = self.state_of()["1"]
+        self.assertGreater(st["finished_at"], st["dispatched_at"])
+
+    def test_sendmessage_to_completed_or_unmatched_run_changes_no_timestamps(self):
+        self.create(1)
+        self.update(1, status="in_progress", owner="executor")
+        self.pre("executor")
+        self.launch()
+        self.stop_run()
+        self.update(1, status="completed")
+        before = self.state_of()
+        self.send(self.AID)  # matched, but its task is completed
+        self.send("no-such-run")  # matches no task
+        self.assertEqual(self.state_of(), before)
+
     def test_sendmessage_unknown_target_changes_nothing(self):
         self.setup_undispatched()
         before = self.state_of()
